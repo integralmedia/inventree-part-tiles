@@ -157,6 +157,8 @@ Click **Filters** to open the filter panel. Each filter has three states:
 
 Available filters: **Active**, **Assembly**, **Component**, **Purchaseable**, **Salable**, **Trackable**, **Virtual**, **Has Stock**, **Templates only**.
 
+Set **Opened filament only** to **Yes** to show filaments with on-hand stock in the configured opened-filament location or its sublocations. Templates count opened stock from their filament variants. Set it to **Any** to turn the filter off.
+
 Multiple filters can be active simultaneously. Filters combine with any active search.
 
 ### Categories and Clear all

@@ -32,11 +32,12 @@ class PartTilePlugin(SettingsMixin, UrlsMixin, UserInterfaceMixin, InvenTreePlug
     }
 
     def setup_urls(self):
-        from .opened_filament import OpenedFilamentView
+        from .opened_filament import OpenedFilamentPartList, OpenedFilamentView
         from .preferences import TilePreferencesView
 
         return [
             path("opened-filament/", OpenedFilamentView.as_view(plugin=self), name="opened-filament"),
+            path("opened-filament/parts/", OpenedFilamentPartList.as_view(plugin=self), name="opened-filament-parts"),
             path("preferences/", TilePreferencesView.as_view(), name="preferences"),
         ]
 

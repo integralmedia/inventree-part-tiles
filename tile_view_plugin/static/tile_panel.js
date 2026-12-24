@@ -8,6 +8,8 @@ const TV_PAGE_SIZE = 48;
 const TV_DEBOUNCE_MS = 350;
 const TV_OPENED_SETTING = '/api/plugins/tileview/settings/OPENED_FILAMENT_LOCATION/';
 const TV_OPENED_SUMMARY = '/plugin/tileview/opened-filament/';
+const TV_OPENED_PARTS = '/plugin/tileview/opened-filament/parts/';
+const TV_OPENED_FILTER = 'opened_filament';
 const TV_ACCOUNT_PREFS = '/plugin/tileview/preferences/';
 const TV_OPENED_BATCH = 100;
 const TV_DEFAULT_FIELDS = ['name', 'IPN', 'in_stock'];
@@ -719,9 +721,13 @@ class TileView {
         ++this.openedGeneration;
         this.openedFilament = {};
         this.openedError.hidden = true;
-        this.redrawExisting();
         this.popover.hidden = true;
         this._popCurrentPk = null;
+        if (this.state.filters[TV_OPENED_FILTER]) {
+          this.reset();
+          return;
+        }
+        this.redrawExisting();
         await this.loadOpenedFilament([...this.parts]);
         this.redrawExisting();
       });
@@ -779,6 +785,7 @@ class TileView {
       { key: 'trackable',   label: 'Trackable' },
       { section: 'Inventory' },
       { key: 'has_stock',   label: 'Has stock' },
+      { key: TV_OPENED_FILTER, label: 'Opened filament only' },
     ];
 
     filterDefs.forEach(def => {
@@ -789,7 +796,8 @@ class TileView {
       const sel  = document.createElement('select');
       sel.className = 'tv-opt-select';
       sel.setAttribute('aria-label', label);
-      const opts = [['', 'Any'], ['true', 'Yes'], ['false', 'No']];
+      const opts = [['', 'Any'], ['true', 'Yes']];
+      if (key !== TV_OPENED_FILTER) opts.push(['false', 'No']);
       opts.forEach(([val, txt]) => {
         const opt = document.createElement('option');
         opt.value = val; opt.textContent = txt;
@@ -1256,13 +1264,7 @@ class TileView {
     const grouped = this.prefs.groupVariants || this.prefs.groupByCategory;
     try {
       const fetchCat = async (catPk) => {
-        const p = new URLSearchParams({ limit: 500, cascade: 'true', category: catPk });
-        if (this.state.search) p.set('search', this.state.search);
-        p.set('ordering', this.state.ordering);
-        Object.entries(this.state.filters).forEach(([k, v]) => p.set(k, v ? 'true' : 'false'));
-        const resp = await fetch(`/api/part/?${p}`, { credentials: 'include' });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const json = await resp.json();
+        const json = await tvFetchJson(this.buildUrl(true, catPk));
         return Array.isArray(json) ? json : (json.results ?? []);
       };
       const batches = await Promise.all(this.state.categoryFilters.map(fetchCat));
@@ -1511,21 +1513,16 @@ class TileView {
     }
   }
 
-  buildUrl(grouped = false) {
+  buildUrl(grouped = false, category = this.state.categoryFilters[0] ?? this.categoryId) {
     const limit = grouped ? 500 : TV_PAGE_SIZE;
     const p = new URLSearchParams({ limit, offset: this.state.offset });
-    // Category: use categoryFilters if set, otherwise fall back to context categoryId
-    if (this.state.categoryFilters.length === 1) {
-      p.set('category', this.state.categoryFilters[0]);
-    } else if (this.state.categoryFilters.length === 0 && this.categoryId) {
-      p.set('category', this.categoryId);
-    }
-    // length > 1 is handled by loadMultiCategoryPage()
+    if (category) p.set('category', category);
     p.set('cascade', 'true');
     if (this.state.search) p.set('search', this.state.search);
     p.set('ordering', this.state.ordering);
-    Object.entries(this.state.filters).forEach(([k, v]) => p.set(k, v ? 'true' : 'false'));
-    return `/api/part/?${p}`;
+    const { [TV_OPENED_FILTER]: openedOnly, ...filters } = this.state.filters;
+    Object.entries(filters).forEach(([key, value]) => p.set(key, String(value)));
+    return `${openedOnly ? TV_OPENED_PARTS : '/api/part/'}?${p}`;
   }
 
   async loadPage() {
@@ -1539,9 +1536,7 @@ class TileView {
     const grouped = this.prefs.groupVariants || this.prefs.groupByCategory;
 
     try {
-      const resp = await fetch(this.buildUrl(grouped), { credentials: 'include' });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const json = await resp.json();
+      const json = await tvFetchJson(this.buildUrl(grouped));
 
       const results = Array.isArray(json) ? json : (json.results ?? []);
       const total   = json.count ?? results.length;

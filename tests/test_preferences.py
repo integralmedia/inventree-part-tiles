@@ -12,7 +12,7 @@ class TilePreferencesTests(TestCase):
         self.user = get_user_model().objects.create_user(username="tile-preferences")
         self.url = "/plugin/tileview/preferences/"
         self.selection = {
-            "filters": {"active": False, "assembly": True},
+            "filters": {"active": False, "assembly": True, "opened_filament": True},
             "categoryFilters": [10, 20],
             "fields": [],
             "groupVariants": True,
@@ -52,6 +52,7 @@ class TilePreferencesTests(TestCase):
         for invalid in (
             {"filters": {"not_a_filter": True}},
             {"filters": {"active": "false"}},
+            {"filters": {"opened_filament": False}},
             {"categoryFilters": [0]},
             {"fields": ["invalid"]},
             {"paramTemplates": [-1]},
