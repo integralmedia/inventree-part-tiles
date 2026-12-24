@@ -120,11 +120,17 @@ rm -rf /path/to/inventree/data/inventree-data/inventree-part-tiles
 
 ## Features & Usage
 
-Navigate to any **Part Category** in InvenTree. The **Tile View** panel appears alongside the standard panels. All preferences are saved per-browser in `localStorage` and restored automatically on your next visit.
+Navigate to any **Part Category** in InvenTree. The **Tile View** panel appears alongside the standard panels. Display preferences are saved per browser in `localStorage`; the opened-filament location is saved on the server.
 
 ### Tile Grid
 
 Parts are displayed as image cards in a responsive grid. Each card shows the part image (or a placeholder if none is set), and whichever fields are enabled in the **Display** panel. Clicking a card or its image navigates to the part detail page.
+
+### Opened Filament
+
+Tiles with opened stock under **3D Printing Filaments** (category ID `120`) show one badge with the total on-hand amount in kg. Hover over the tile or activate the badge to see separate spool and refill amounts. The **With Spool** checkbox identifies spools; unchecked or missing values count as refills. Template totals include all their filament variants, even those hidden by the current view.
+
+In the Tile View toolbar, open **Settings** to choose the opened stock location from the stock location tree. The saved location is selected and expanded when the dialog opens; type in the filter box to show matching locations and their parents. The default is **Opened & In-Use Filamenets** (ID `875`). Stock in the selected location or any of its descendants is included. Staff can save the selection for the entire instance. The **Enable URL Integration** plugin option in InvenTree must be enabled for totals to load.
 
 ### Search
 

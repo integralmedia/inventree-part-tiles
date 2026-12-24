@@ -6,6 +6,32 @@
 const TV_PREFS_KEY = 'inventree_tileview_prefs';
 const TV_PAGE_SIZE = 48;
 const TV_DEBOUNCE_MS = 350;
+const TV_OPENED_SETTING = '/api/plugins/tileview/settings/OPENED_FILAMENT_LOCATION/';
+const TV_OPENED_SUMMARY = '/plugin/tileview/opened-filament/';
+const TV_OPENED_BATCH = 100;
+const TV_FILAMENT_ICONS = {
+  opened: '<path d="M3 9a7 7 0 1 1 4 9"/><path d="M12 9a3 3 0 1 1-3 3c0 5-2 8-6 8"/>',
+  spool: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2"/><path d="m12 4 0 6m-7 6 5-3m4 0 5 3"/>',
+  refill: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="2"/>',
+};
+
+function tvFilamentIcon(kind) {
+  return `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">${TV_FILAMENT_ICONS[kind]}</svg>`;
+}
+
+function tvKg(value) {
+  return `${Number(value).toLocaleString(undefined, { maximumFractionDigits: 5 })} kg`;
+}
+
+async function tvFetchJson(url, options = {}) {
+  const response = await fetch(url, { credentials: 'same-origin', ...options });
+  if (!response.ok) {
+    const body = response.headers.get('content-type')?.includes('application/json')
+      ? await response.json() : null;
+    throw new Error(body?.detail || body?.value?.[0] || `HTTP ${response.status}`);
+  }
+  return response.json();
+}
 
 // ── Preferences (localStorage) ────────────────────────────────────────────────
 
@@ -92,6 +118,15 @@ function tvMakeCard(part, fields, extras = {}) {
   }
 
   card.appendChild(imgWrap);
+  const opened = extras.openedFilament?.[part.pk];
+  if (opened) {
+    const badge = document.createElement('button');
+    badge.type = 'button';
+    badge.className = 'tv-opened-badge';
+    badge.setAttribute('aria-label', `Opened filament: ${tvKg(opened.total)}. Show stock details.`);
+    badge.innerHTML = `${tvFilamentIcon('opened')}<span>${tvEsc(tvKg(opened.total))}</span>`;
+    card.appendChild(badge);
+  }
   card.appendChild(tvMakeBody(part, fields, url, extras));
   return { card, img };
 }
@@ -253,6 +288,8 @@ class TileView {
     this.paramData          = new Map();   // templatePk -> Map<modelId, data>
     this.paramTemplatesMeta = new Map();  // templatePk -> template object
     this.stockCache         = new Map();  // partPk -> stock items array
+    this.openedFilament     = {};
+    this.openedGeneration   = 0;
     this.categoriesCache    = null;       // flat list of all categories
     this.categoryTreeRoots  = null;       // built tree structure
     this.catSearchTerm      = '';
@@ -278,6 +315,11 @@ class TileView {
 
     this.statusEl = this.el('div', 'tv-status');
     this.root.appendChild(this.statusEl);
+
+    this.openedError = this.el('div', 'tv-error');
+    this.openedError.setAttribute('role', 'status');
+    this.openedError.hidden = true;
+    this.root.appendChild(this.openedError);
 
     this.grid = this.el('div', 'tv-grid');
     this.grid.style.gridTemplateColumns =
@@ -354,6 +396,10 @@ class TileView {
     dispBtn.addEventListener('click', () => this.toggleDropdown(this.dispPanel, dispBtn));
     bar.appendChild(dispBtn);
 
+    const settingsBtn = this.el('button', 'tv-btn', 'Settings');
+    settingsBtn.addEventListener('click', () => this.openSettings());
+    bar.appendChild(settingsBtn);
+
     // Tile size slider
     const sizeWrap = this.el('div', 'tv-size-wrap');
     sizeWrap.appendChild(this.el('span', 'tv-size-label', 'Size'));
@@ -372,6 +418,217 @@ class TileView {
     bar.appendChild(sizeWrap);
 
     this.root.appendChild(bar);
+  }
+
+  async openSettings() {
+    if (this.settingsDialog?.open) return;
+    const dialog = this.el('dialog', 'tv-settings');
+    this.settingsDialog = dialog;
+    dialog.setAttribute('aria-label', 'Tile View settings');
+    dialog.appendChild(this.el('h2', '', 'Tile View settings'));
+    dialog.appendChild(this.el('p', '', 'Choose the root stock location for opened filament. Child locations are included.'));
+    const current = this.el('p', 'tv-settings-current', 'Loading saved location…');
+    const search = this.el('input', 'tv-input');
+    search.type = 'search';
+    search.placeholder = 'Filter stock locations…';
+    search.setAttribute('aria-label', 'Filter stock locations');
+    const tree = this.el('div', 'tv-loc-tree');
+    tree.setAttribute('role', 'tree');
+    tree.setAttribute('aria-label', 'Opened filament stock location');
+    const status = this.el('p', '', '');
+    status.setAttribute('role', 'status');
+    const actions = this.el('div', 'tv-settings-actions');
+    const cancel = this.el('button', 'tv-btn', 'Cancel');
+    const save = this.el('button', 'tv-btn tv-btn-primary', 'Save');
+    search.disabled = save.disabled = true;
+    cancel.addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    actions.append(cancel, save);
+    dialog.append(current, search, tree, status, actions);
+    this.root.appendChild(dialog);
+    dialog.showModal();
+
+    let setting;
+    const nodes = new Map();
+    const roots = [];
+    const expanded = new Set();
+    let selected = null;
+    let focused = null;
+    let visible = [];
+
+    const pathOf = pk => nodes.get(pk)?.pathstring || nodes.get(pk)?.name || `#${pk}`;
+    const ancestors = pk => {
+      const out = [];
+      for (let p = nodes.get(pk)?.parent; p != null && nodes.has(p); p = nodes.get(p).parent) out.push(p);
+      return out;
+    };
+    const showSelection = () => {
+      const saved = setting ? `Saved location: ${pathOf(setting.value)}` : '';
+      current.textContent = selected != null && selected !== setting?.value
+        ? `${saved} → new: ${pathOf(selected)}` : saved;
+    };
+
+    const renderTree = (scrollToSelected = false) => {
+      const term = search.value.trim().toLowerCase();
+      let shown = null;
+      if (term) {
+        shown = new Set();
+        for (const [pk, n] of nodes) {
+          if ((n.pathstring || n.name).toLowerCase().includes(term)) {
+            shown.add(pk);
+            ancestors(pk).forEach(a => shown.add(a));
+          }
+        }
+      }
+      visible = [];
+      const walk = (list, level) => {
+        for (const pk of list) {
+          if (shown && !shown.has(pk)) continue;
+          visible.push({ pk, level });
+          if (shown || expanded.has(pk)) walk(nodes.get(pk).children, level + 1);
+        }
+      };
+      walk(roots, 1);
+      if (!visible.some(v => v.pk === focused)) {
+        focused = visible.some(v => v.pk === selected) ? selected : visible[0]?.pk ?? null;
+      }
+      tree.replaceChildren();
+      for (const { pk, level } of visible) {
+        const n = nodes.get(pk);
+        const hasKids = n.children.length > 0;
+        const open = !!shown || expanded.has(pk);
+        const row = this.el('div', 'tv-loc-item');
+        row.setAttribute('role', 'treeitem');
+        row.setAttribute('aria-level', String(level));
+        row.setAttribute('aria-selected', String(pk === selected));
+        if (hasKids) row.setAttribute('aria-expanded', String(open));
+        row.dataset.pk = pk;
+        row.tabIndex = pk === focused ? 0 : -1;
+        row.style.paddingLeft = `${(level - 1) * 16 + 4}px`;
+        const caret = this.el('span', 'tv-loc-caret', hasKids ? (open ? '▾' : '▸') : '');
+        if (hasKids && !shown) {
+          caret.addEventListener('click', e => {
+            e.stopPropagation();
+            expanded.has(pk) ? expanded.delete(pk) : expanded.add(pk);
+            focused = pk;
+            renderTree();
+            tree.querySelector(`[data-pk="${pk}"]`)?.focus();
+          });
+        }
+        row.append(caret, this.el('span', 'tv-loc-name', n.name));
+        row.title = n.pathstring || n.name;
+        row.addEventListener('click', () => {
+          selected = focused = pk;
+          save.disabled = false;
+          showSelection();
+          renderTree();
+          tree.querySelector(`[data-pk="${pk}"]`)?.focus();
+        });
+        tree.appendChild(row);
+      }
+      status.textContent = term && visible.length === 0 ? 'No matching stock locations.' : '';
+      if (scrollToSelected) {
+        tree.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'center' });
+      }
+    };
+
+    tree.addEventListener('keydown', e => {
+      const idx = visible.findIndex(v => v.pk === focused);
+      if (idx < 0) return;
+      const pk = focused;
+      const n = nodes.get(pk);
+      const filtering = !!search.value.trim();
+      let next = null;
+      if (e.key === 'ArrowDown') next = visible[idx + 1]?.pk;
+      else if (e.key === 'ArrowUp') next = visible[idx - 1]?.pk;
+      else if (e.key === 'Home') next = visible[0]?.pk;
+      else if (e.key === 'End') next = visible[visible.length - 1]?.pk;
+      else if (e.key === 'ArrowRight' && n.children.length) {
+        if (!filtering && !expanded.has(pk)) { expanded.add(pk); next = pk; }
+        else next = visible[idx + 1]?.pk;
+      } else if (e.key === 'ArrowLeft') {
+        if (!filtering && expanded.has(pk)) { expanded.delete(pk); next = pk; }
+        else if (n.parent != null && nodes.has(n.parent)) next = n.parent;
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        selected = pk;
+        save.disabled = false;
+        showSelection();
+        next = pk;
+      } else return;
+      e.preventDefault();
+      if (next == null) return;
+      focused = next;
+      renderTree();
+      const el = tree.querySelector(`[data-pk="${next}"]`);
+      el?.focus();
+      el?.scrollIntoView({ block: 'nearest' });
+    });
+
+    try {
+      const [loadedSetting, locData] = await Promise.all([
+        tvFetchJson(TV_OPENED_SETTING),
+        tvFetchJson('/api/stock/location/tree/'),
+      ]);
+      setting = loadedSetting;
+      if (!dialog.open) return;
+      const locations = Array.isArray(locData) ? locData : locData.results;
+      for (const loc of locations) nodes.set(loc.pk, { ...loc, children: [] });
+      for (const n of nodes.values()) {
+        (n.parent != null && nodes.has(n.parent) ? nodes.get(n.parent).children : roots).push(n.pk);
+      }
+      const byName = (a, b) => nodes.get(a).name.localeCompare(nodes.get(b).name, undefined, { numeric: true });
+      roots.sort(byName);
+      for (const n of nodes.values()) n.children.sort(byName);
+
+      setting.value = Number(setting.value);
+      if (nodes.has(setting.value)) {
+        selected = focused = setting.value;
+        ancestors(setting.value).forEach(a => expanded.add(a));
+      }
+      showSelection();
+      if (!nodes.has(setting.value)) {
+        current.textContent = `Saved location #${setting.value} no longer exists. Choose a new location.`;
+      }
+      renderTree(true);
+      if (setting.read_only) {
+        status.textContent = 'This setting is managed by the server configuration.';
+        return;
+      }
+      search.disabled = false;
+      save.disabled = selected == null;
+      search.addEventListener('input', tvDebounce(() => renderTree(true), TV_DEBOUNCE_MS));
+      save.addEventListener('click', async () => {
+        if (selected === setting.value) {
+          dialog.close();
+          return;
+        }
+        search.disabled = save.disabled = cancel.disabled = true;
+        status.textContent = 'Saving…';
+        try {
+          const csrf = document.cookie.split('; ').find(cookie => cookie.startsWith('csrftoken='))?.slice(10);
+          await tvFetchJson(TV_OPENED_SETTING, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf || '' },
+            body: JSON.stringify({ value: String(selected) }),
+          });
+        } catch (error) {
+          status.textContent = `Could not save location (only staff can change it): ${error.message}`;
+          search.disabled = save.disabled = cancel.disabled = false;
+          return;
+        }
+        dialog.close();
+        ++this.openedGeneration;
+        this.openedFilament = {};
+        this.openedError.hidden = true;
+        this.redrawExisting();
+        this.popover.hidden = true;
+        this._popCurrentPk = null;
+        await this.loadOpenedFilament([...this.parts]);
+        this.redrawExisting();
+      });
+    } catch (error) {
+      status.textContent = `Could not load Tile View settings: ${error.message}`;
+    }
   }
 
   // ── Panel helpers ─────────────────────────────────────────────────────────
@@ -580,6 +837,7 @@ class TileView {
       paramData:      this.paramData,
       paramMeta:      this.paramTemplatesMeta,
       tileWidth:      this.prefs.tileWidth,
+      openedFilament: this.openedFilament,
     };
   }
 
@@ -908,12 +1166,13 @@ class TileView {
       batches.flat().forEach(part => {
         if (!seen.has(part.pk)) { seen.add(part.pk); merged.push(part); }
       });
+      if (this.prefs.groupByCategory && !this.categoriesCache) await this.loadCategories();
+      await this.loadParamDataForTemplates(this.prefs.paramTemplates);
+      await this.loadOpenedFilament(merged);
       this.parts        = merged;
       this.state.total  = merged.length;
       this.state.offset = merged.length;
       this.state.done   = true;
-      if (this.prefs.groupByCategory && !this.categoriesCache) await this.loadCategories();
-      await this.loadParamDataForTemplates(this.prefs.paramTemplates);
       if (grouped) this.renderGrouped(); else this.appendCards(merged);
       this.updateStatus();
     } catch (err) {
@@ -959,6 +1218,18 @@ class TileView {
   }
 
   attachHoverEvents(card, part) {
+    const badge = card.querySelector('.tv-opened-badge');
+    if (badge) {
+      badge.addEventListener('click', () => {
+        clearTimeout(this._popHideTimer);
+        clearTimeout(this._popShowTimer);
+        this.showPopover(card, part);
+      });
+      badge.addEventListener('blur', () => this.hidePopover());
+      badge.addEventListener('keydown', event => {
+        if (event.key === 'Escape') this.hidePopover();
+      });
+    }
     card.addEventListener('mouseenter', () => {
       clearTimeout(this._popHideTimer);
       clearTimeout(this._popShowTimer);
@@ -974,9 +1245,10 @@ class TileView {
     if (!this.popover) return;
     this._popCurrentPk = part.pk;
     const rect = card.getBoundingClientRect();
-    const popW = 270;
+    const popW = Math.min(270, window.innerWidth - 16);
     let   left = rect.right + 10;
     if (left + popW > window.innerWidth - 8) left = rect.left - popW - 10;
+    left = Math.min(left, window.innerWidth - popW - 8);
     const top = Math.max(8, Math.min(rect.top, window.innerHeight - 340));
     this.popover.style.cssText =
       `position:fixed;top:${top}px;left:${Math.max(8, left)}px;z-index:99998;width:${popW}px;`;
@@ -1018,6 +1290,13 @@ class TileView {
       html += `<div class="tv-pop-row"><span class="tv-pop-lbl">Default location</span><span class="tv-pop-loc-val">${tvEsc(defLoc.name)}</span></div>`;
     }
     html += `</div>`;
+
+    const opened = this.openedFilament[part.pk];
+    if (opened) {
+      html += `<div class="tv-pop-divider"></div><div class="tv-pop-sec-hdr">Opened filament</div><div class="tv-pop-rows">`;
+      html += `<div class="tv-pop-row"><span class="tv-filament-label">${tvFilamentIcon('spool')}Spools</span><span>${tvEsc(tvKg(opened.spool))}</span></div>`;
+      html += `<div class="tv-pop-row"><span class="tv-filament-label">${tvFilamentIcon('refill')}Refills</span><span>${tvEsc(tvKg(opened.refill))}</span></div></div>`;
+    }
 
     html += `<div class="tv-pop-divider"></div>`;
     if (stockItems === null) {
@@ -1097,6 +1376,29 @@ class TileView {
 
   // ── API ────────────────────────────────────────────────────────────────────
 
+  async loadOpenedFilament(parts) {
+    if (!parts.length) return;
+    const generation = this.openedGeneration;
+    const retry = () => this.loadOpenedFilament(parts);
+    try {
+      const totals = {};
+      for (let start = 0; start < parts.length; start += TV_OPENED_BATCH) {
+        const query = new URLSearchParams();
+        parts.slice(start, start + TV_OPENED_BATCH).forEach(part => query.append('part', part.pk));
+        Object.assign(totals, await tvFetchJson(`${TV_OPENED_SUMMARY}?${query}`));
+        if (generation !== this.openedGeneration) return retry();
+      }
+      parts.forEach(part => delete this.openedFilament[part.pk]);
+      Object.assign(this.openedFilament, totals);
+      this.openedError.hidden = true;
+    } catch (error) {
+      if (generation !== this.openedGeneration) return retry();
+      parts.forEach(part => delete this.openedFilament[part.pk]);
+      this.openedError.textContent = `Opened filament totals unavailable: ${error.message}`;
+      this.openedError.hidden = false;
+    }
+  }
+
   buildUrl(grouped = false) {
     const limit = grouped ? 500 : TV_PAGE_SIZE;
     const p = new URLSearchParams({ limit, offset: this.state.offset });
@@ -1131,18 +1433,18 @@ class TileView {
       const results = Array.isArray(json) ? json : (json.results ?? []);
       const total   = json.count ?? results.length;
 
+      if (this.prefs.groupByCategory && !this.categoriesCache) await this.loadCategories();
+      await this.loadParamDataForTemplates(this.prefs.paramTemplates);
+      await this.loadOpenedFilament(results);
+      this.parts.push(...results);
       this.state.total   = total;
       this.state.offset += results.length;
-      this.parts.push(...results);
 
       if (grouped) {
         this.state.done = true;  // one-shot fetch — no infinite scroll in group mode
-        if (this.prefs.groupByCategory && !this.categoriesCache) await this.loadCategories();
-        await this.loadParamDataForTemplates(this.prefs.paramTemplates);
         this.renderGrouped();
       } else {
         if (results.length === 0 || this.state.offset >= total) this.state.done = true;
-        await this.loadParamDataForTemplates(this.prefs.paramTemplates);
         this.appendCards(results);
       }
       this.updateStatus();
@@ -1386,6 +1688,7 @@ class TileView {
       /* ── Grid ── */
       .tv-grid { display: grid; gap: 12px; padding: 12px; }
       .tv-card {
+        position: relative;
         border: 1px solid var(--mantine-color-default-border);
         border-radius: 8px; overflow: hidden;
         background: var(--mantine-color-body);
@@ -1396,6 +1699,41 @@ class TileView {
 
       /* ── Card image ── */
       .tv-img-wrap { display: block; position: relative; }
+      .tv-opened-badge, .tv-filament-label { display: inline-flex; align-items: center; gap: 5px; }
+      .tv-opened-badge {
+        position: absolute; top: 6px; left: 6px; z-index: 1;
+        border: 2px solid #fff; border-radius: 6px; padding: 3px 7px;
+        background: #58239b; color: #fff; font: inherit; font-weight: 700;
+        cursor: pointer; box-shadow: 0 1px 5px #0007;
+      }
+      .tv-opened-badge:focus-visible { outline: 2px solid #201037; outline-offset: 2px; }
+      .tv-settings {
+        background: var(--mantine-color-body); color: var(--mantine-color-text);
+        border: 1px solid var(--mantine-color-default-border); border-radius: 8px;
+        width: min(520px, calc(100% - 32px)); padding: 20px;
+      }
+      .tv-settings::backdrop { background: #0008; }
+      .tv-settings .tv-input { display: block; width: 100%; margin-top: 8px; }
+      .tv-settings-actions { display: flex; justify-content: flex-end; gap: 8px; }
+      .tv-settings-current { overflow-wrap: anywhere; }
+      .tv-loc-tree {
+        margin-top: 8px; height: 320px; overflow: auto;
+        border: 1px solid var(--mantine-color-default-border); border-radius: 6px;
+        background: var(--mantine-color-default); padding: 4px 0; font-size: 0.86rem;
+      }
+      .tv-loc-item {
+        display: flex; align-items: center; gap: 4px; padding: 3px 8px 3px 4px;
+        cursor: pointer; white-space: nowrap; user-select: none;
+      }
+      .tv-loc-item:hover { background: var(--mantine-color-default-hover); }
+      .tv-loc-item:focus-visible { outline: 2px solid var(--mantine-color-blue-filled); outline-offset: -2px; }
+      .tv-loc-item[aria-selected="true"] { background: var(--mantine-color-blue-filled); color: #fff; }
+      .tv-loc-caret { width: 16px; flex-shrink: 0; text-align: center; color: inherit; opacity: 0.8; }
+      .tv-loc-name { overflow: hidden; text-overflow: ellipsis; }
+      .tv-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+      .tv-btn-primary:not(:disabled) {
+        background: var(--mantine-color-blue-filled); border-color: var(--mantine-color-blue-filled); color: #fff;
+      }
       .tv-group-overlay {
         position: absolute; top: 6px; right: 6px;
         background: var(--mantine-color-blue-filled);
