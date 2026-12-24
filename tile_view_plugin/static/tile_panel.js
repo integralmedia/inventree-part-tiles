@@ -8,7 +8,11 @@ const TV_PAGE_SIZE = 48;
 const TV_DEBOUNCE_MS = 350;
 const TV_OPENED_SETTING = '/api/plugins/tileview/settings/OPENED_FILAMENT_LOCATION/';
 const TV_OPENED_SUMMARY = '/plugin/tileview/opened-filament/';
+const TV_ACCOUNT_PREFS = '/plugin/tileview/preferences/';
 const TV_OPENED_BATCH = 100;
+const TV_DEFAULT_FIELDS = ['name', 'IPN', 'in_stock'];
+const tvPanels = new WeakMap();
+let tvPendingSave = Promise.resolve();
 const TV_FILAMENT_ICONS = {
   opened: '<path d="M3 9a7 7 0 1 1 4 9"/><path d="M12 9a3 3 0 1 1-3 3c0 5-2 8-6 8"/>',
   spool: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2"/><path d="m12 4 0 6m-7 6 5-3m4 0 5 3"/>',
@@ -33,31 +37,24 @@ async function tvFetchJson(url, options = {}) {
   return response.json();
 }
 
-// ── Preferences (localStorage) ────────────────────────────────────────────────
+// ── Preferences ─────────────────────────────────────────────────────────────
 
-function tvDefaultPrefs() {
-  return { fields: ['name', 'IPN', 'in_stock'], tileWidth: 180, groupVariants: false, groupByCategory: false, paramTemplates: [] };
+function tvDefaultDisplay() {
+  return { fields: [...TV_DEFAULT_FIELDS], groupVariants: false, groupByCategory: false, paramTemplates: [] };
 }
 
-function tvLoadPrefs() {
+function tvLoadTileWidth() {
   try {
-    const raw = localStorage.getItem(TV_PREFS_KEY);
-    if (raw) {
-      const saved = JSON.parse(raw);
-      const merged = { ...tvDefaultPrefs(), ...saved };
-      // Ensure fields is always a non-empty array
-      if (!Array.isArray(merged.fields) || merged.fields.length === 0) {
-        merged.fields = tvDefaultPrefs().fields;
-      }
-      if (!Array.isArray(merged.paramTemplates)) merged.paramTemplates = [];
-      return merged;
-    }
-  } catch (_) {}
-  return tvDefaultPrefs();
+    const width = JSON.parse(localStorage.getItem(TV_PREFS_KEY))?.tileWidth;
+    if (Number.isInteger(width) && width >= 120 && width <= 340) return width;
+  } catch (error) {
+    console.warn('[TileView] Could not load tile size:', error);
+  }
+  return 180;
 }
 
-function tvSavePrefs(p) {
-  try { localStorage.setItem(TV_PREFS_KEY, JSON.stringify(p)); } catch (_) {}
+function tvCsrfToken() {
+  return document.cookie.split('; ').find(cookie => cookie.startsWith('csrftoken='))?.slice(10) || '';
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
@@ -278,7 +275,7 @@ class TileView {
   constructor(root, categoryId) {
     this.root       = root;
     this.categoryId = categoryId;
-    this.prefs      = tvLoadPrefs();
+    this.prefs      = { ...tvDefaultDisplay(), tileWidth: tvLoadTileWidth() };
     this.state      = {
       search: '', ordering: 'name', filters: {},
       offset: 0, total: 0, loading: false, done: false,
@@ -294,24 +291,66 @@ class TileView {
     this.categoryTreeRoots  = null;       // built tree structure
     this.catSearchTerm      = '';
     this.catPanel           = null;
-    this.catBtn             = null;
     this.catTreeEl          = null;
     this.lazyObs   = null;
     this.scrollObs = null;
+    this.partsGeneration = 0;
+  }
+
+  async loadPreferences() {
+    try {
+      await tvPendingSave;
+      const { fields, groupVariants, groupByCategory, paramTemplates, filters = {}, categoryFilters = [] } = {
+        ...tvDefaultDisplay(),
+        ...await tvFetchJson(TV_ACCOUNT_PREFS),
+      };
+      Object.assign(this.prefs, { fields, groupVariants, groupByCategory, paramTemplates });
+      Object.assign(this.state, { filters, categoryFilters });
+      this.preferencesLoaded = true;
+    } catch (error) {
+      this.preferencesLoadError = error;
+    }
+  }
+
+  setPreferenceError(message = '') {
+    this.preferenceError.textContent = message;
+    this.preferenceError.hidden = !message;
+  }
+
+  savePreferences() {
+    if (!this.preferencesLoaded) return;
+    const { fields, groupByCategory, groupVariants, paramTemplates } = this.prefs;
+    const { filters, categoryFilters } = this.state;
+    const body = JSON.stringify({ filters, categoryFilters, fields, groupByCategory, groupVariants, paramTemplates });
+    tvPendingSave = tvPendingSave.then(async () => {
+      try {
+        await tvFetchJson(TV_ACCOUNT_PREFS, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-CSRFToken': tvCsrfToken() },
+          body,
+        });
+        this.setPreferenceError();
+      } catch (error) {
+        this.setPreferenceError(`Could not save Tile View preferences: ${error.message}. Change an option to retry.`);
+      }
+    });
   }
 
   init() {
-    // Clean up floating panels / popover from any previous render
-    [this.filterPanel, this.dispPanel, this.popover, this.catPanel].forEach(el => {
-      if (el && el.parentElement === document.body) document.body.removeChild(el);
-    });
-    // Clear any previous render (React may call renderPanel more than once on the same target)
-    this.root.innerHTML = '';
+    this.root.replaceChildren();
 
     this.injectStyles();
     this.buildToolbar();
     this.buildFilterPanel();
     this.buildDispPanel();
+    this.updateAppliedButtons();
+
+    this.preferenceError = this.el('div', 'tv-error');
+    this.preferenceError.setAttribute('role', 'status');
+    this.root.appendChild(this.preferenceError);
+    this.setPreferenceError(this.preferencesLoadError
+      ? `Could not load Tile View preferences: ${this.preferencesLoadError.message}. Changes won't be saved until you reload.`
+      : '');
 
     this.statusEl = this.el('div', 'tv-status');
     this.root.appendChild(this.statusEl);
@@ -356,8 +395,13 @@ class TileView {
     this.searchInput.type        = 'search';
     this.searchInput.placeholder = 'Search parts\u2026';
     this.searchInput.className   = 'tv-input tv-search';
-    const doSearch = tvDebounce(v => { this.state.search = v; this.reset(); }, TV_DEBOUNCE_MS);
-    this.searchInput.addEventListener('input', e => doSearch(e.target.value));
+    this.searchInput.addEventListener('input', () => {
+      clearTimeout(this.searchTimer);
+      this.searchTimer = setTimeout(() => {
+        this.state.search = this.searchInput.value;
+        this.reset();
+      }, TV_DEBOUNCE_MS);
+    });
     bar.appendChild(this.searchInput);
 
     // Sort
@@ -382,19 +426,20 @@ class TileView {
     bar.appendChild(sortSel);
 
     // Filters toggle
-    const filterBtn = this.el('button', 'tv-btn', 'Filters');
-    filterBtn.addEventListener('click', () => this.toggleDropdown(this.filterPanel, filterBtn));
-    bar.appendChild(filterBtn);
+    this.filterBtn = this.appliedButton('Filters', () => this.toggleDropdown(this.filterPanel, this.filterBtn));
+    bar.appendChild(this.filterBtn);
 
     // Category filter
-    this.catBtn = this.el('button', 'tv-btn', 'Categories');
-    this.catBtn.addEventListener('click', () => this.openCategoryPopover(this.catBtn));
+    this.catBtn = this.appliedButton('Categories', () => this.openCategoryPopover(this.catBtn));
     bar.appendChild(this.catBtn);
 
     // Display options toggle
-    const dispBtn = this.el('button', 'tv-btn', 'Display');
-    dispBtn.addEventListener('click', () => this.toggleDropdown(this.dispPanel, dispBtn));
-    bar.appendChild(dispBtn);
+    this.dispBtn = this.appliedButton('Display', () => this.toggleDropdown(this.dispPanel, this.dispBtn));
+    bar.appendChild(this.dispBtn);
+
+    this.clearBtn = this.el('button', 'tv-btn', 'Clear all');
+    this.clearBtn.addEventListener('click', () => this.clearApplied());
+    bar.appendChild(this.clearBtn);
 
     const settingsBtn = this.el('button', 'tv-btn', 'Settings');
     settingsBtn.addEventListener('click', () => this.openSettings());
@@ -410,7 +455,11 @@ class TileView {
     slider.className = 'tv-slider';
     slider.addEventListener('input', e => {
       this.prefs.tileWidth = Number(e.target.value);
-      tvSavePrefs(this.prefs);
+      try {
+        localStorage.setItem(TV_PREFS_KEY, JSON.stringify({ tileWidth: this.prefs.tileWidth }));
+      } catch (error) {
+        console.warn('[TileView] Could not save tile size:', error);
+      }
       this.grid.style.gridTemplateColumns =
         `repeat(auto-fill, minmax(${this.prefs.tileWidth}px, 1fr))`;
     });
@@ -418,6 +467,57 @@ class TileView {
     bar.appendChild(sizeWrap);
 
     this.root.appendChild(bar);
+  }
+
+  appliedButton(label, onClick) {
+    const button = this.el('button', 'tv-btn tv-applied-btn', label);
+    const badge = this.el('span', 'tv-count-badge');
+    badge.setAttribute('aria-hidden', 'true');
+    button.appendChild(badge);
+    button.dataset.label = label;
+    button.addEventListener('click', onClick);
+    return button;
+  }
+
+  updateAppliedButtons() {
+    const { fields, groupVariants, groupByCategory, paramTemplates } = this.prefs;
+    const displayCount = fields.filter(key => !TV_DEFAULT_FIELDS.includes(key)).length
+      + TV_DEFAULT_FIELDS.filter(key => !fields.includes(key)).length
+      + Number(groupVariants) + Number(groupByCategory) + paramTemplates.length;
+    const counts = [
+      [this.filterBtn, Object.keys(this.state.filters).length],
+      [this.catBtn, this.state.categoryFilters.length],
+      [this.dispBtn, displayCount],
+    ];
+    for (const [button, count] of counts) {
+      const badge = button.lastElementChild;
+      badge.hidden = count === 0;
+      badge.textContent = count ? String(count) : '';
+      const label = button.dataset.label;
+      button.setAttribute('aria-label', count ? `${label} (${count} applied)` : label);
+    }
+    const wasFocused = document.activeElement === this.clearBtn;
+    this.clearBtn.hidden = counts.every(([, count]) => count === 0);
+    if (this.clearBtn.hidden && wasFocused) this.searchInput.focus();
+  }
+
+  applyPreferences() {
+    this.updateAppliedButtons();
+    this.savePreferences();
+  }
+
+  clearApplied() {
+    clearTimeout(this.searchTimer);
+    this.searchInput.value = this.state.search = '';
+    this.state.filters = {};
+    this.state.categoryFilters = [];
+    Object.assign(this.prefs, tvDefaultDisplay());
+    for (const panel of [this.filterPanel, this.dispPanel, this.catPanel]) panel?.remove();
+    this.buildFilterPanel();
+    this.buildDispPanel();
+    this.buildParamPills([...this.paramTemplatesMeta.values()]);
+    this.applyPreferences();
+    this.reset();
   }
 
   async openSettings() {
@@ -605,10 +705,9 @@ class TileView {
         search.disabled = save.disabled = cancel.disabled = true;
         status.textContent = 'Saving…';
         try {
-          const csrf = document.cookie.split('; ').find(cookie => cookie.startsWith('csrftoken='))?.slice(10);
           await tvFetchJson(TV_OPENED_SETTING, {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf || '' },
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': tvCsrfToken() },
             body: JSON.stringify({ value: String(selected) }),
           });
         } catch (error) {
@@ -633,17 +732,20 @@ class TileView {
 
   // ── Panel helpers ─────────────────────────────────────────────────────────
 
-  tvOptRow(label, checked, onChange, description) {
+  tvOptRow(label, checked, onChange, description, defaultChecked = false) {
     const row = this.el('div', 'tv-opt-row');
     const cb  = document.createElement('input');
     cb.type      = 'checkbox';
     cb.className = 'tv-opt-check';
     cb.checked   = checked;
-    cb.addEventListener('change', () => onChange(cb.checked, cb));
-    const lbl = this.el('label', 'tv-opt-label');
-    lbl.textContent = label;
-    lbl.addEventListener('click', () => { cb.checked = !cb.checked; cb.dispatchEvent(new Event('change')); });
-    row.appendChild(cb);
+    const highlight = () => row.classList.toggle('tv-opt-applied', cb.checked !== defaultChecked);
+    highlight();
+    cb.addEventListener('change', () => {
+      highlight();
+      onChange(cb.checked, cb);
+    });
+    const lbl = this.el('label', 'tv-opt-label tv-opt-check-label', label);
+    lbl.prepend(cb);
     row.appendChild(lbl);
     if (description) {
       const desc = this.el('span', 'tv-opt-desc', description);
@@ -686,6 +788,7 @@ class TileView {
       const lbl  = this.el('span', 'tv-opt-label', label);
       const sel  = document.createElement('select');
       sel.className = 'tv-opt-select';
+      sel.setAttribute('aria-label', label);
       const opts = [['', 'Any'], ['true', 'Yes'], ['false', 'No']];
       opts.forEach(([val, txt]) => {
         const opt = document.createElement('option');
@@ -695,9 +798,12 @@ class TileView {
         if (val === 'false' && this.state.filters[key] === false) opt.selected = true;
         sel.appendChild(opt);
       });
+      row.classList.toggle('tv-opt-applied', sel.value !== '');
       const applySelect = () => {
         if (sel.value === '') delete this.state.filters[key];
         else this.state.filters[key] = (sel.value === 'true');
+        row.classList.toggle('tv-opt-applied', sel.value !== '');
+        this.applyPreferences();
         this.reset();
       };
       sel.addEventListener('change', applySelect);
@@ -731,13 +837,13 @@ class TileView {
       ['revision',    'Revision'],
       ['active',      'Active badge'],
     ].forEach(([key, label]) => {
-      const { row, cb } = this.tvOptRow(label, this.prefs.fields.includes(key), (checked) => {
+      const { row } = this.tvOptRow(label, this.prefs.fields.includes(key), (checked) => {
         const idx = this.prefs.fields.indexOf(key);
         if (checked && idx < 0) this.prefs.fields.push(key);
         if (!checked && idx >= 0) this.prefs.fields.splice(idx, 1);
-        tvSavePrefs(this.prefs);
+        this.applyPreferences();
         this.redrawExisting();
-      });
+      }, undefined, TV_DEFAULT_FIELDS.includes(key));
       this.dispPanel.appendChild(row);
     });
 
@@ -747,7 +853,7 @@ class TileView {
       'Group variants', this.prefs.groupVariants,
       (checked) => {
         this.prefs.groupVariants = checked;
-        tvSavePrefs(this.prefs);
+        this.applyPreferences();
         this.reset();
       },
       'Collapse variants under template tile'
@@ -758,15 +864,13 @@ class TileView {
       'Group by category', this.prefs.groupByCategory,
       (checked) => {
         this.prefs.groupByCategory = checked;
-        tvSavePrefs(this.prefs);
+        this.applyPreferences();
         this.reset();
       },
       'Show a heading for each category'
     );
     this.dispPanel.appendChild(gcRow);
 
-    // ── Parameters ── (populated later by loadParamTemplates)
-    this.dispParamSection = null; // sentinel; built by buildParamPills
     // dispPanel is a floating dropdown — NOT appended to root
   }
 
@@ -796,17 +900,18 @@ class TileView {
     this.tvOptSection(this.dispPanel, 'Parameters');
     templates.forEach(tmpl => {
       const label = tmpl.units ? `${tmpl.name} (${tmpl.units})` : tmpl.name;
-      const { row, cb } = this.tvOptRow(label, this.prefs.paramTemplates.includes(tmpl.pk), async (checked, checkboxEl) => {
+      const { row } = this.tvOptRow(label, this.prefs.paramTemplates.includes(tmpl.pk), async (checked, checkboxEl) => {
         const idx = this.prefs.paramTemplates.indexOf(tmpl.pk);
         if (checked) {
           if (idx < 0) this.prefs.paramTemplates.push(tmpl.pk);
+          this.applyPreferences();
           checkboxEl.disabled = true;
           await this.loadParamDataForTemplates([tmpl.pk]);
           checkboxEl.disabled = false;
         } else {
           if (idx >= 0) this.prefs.paramTemplates.splice(idx, 1);
+          this.applyPreferences();
         }
-        tvSavePrefs(this.prefs);
         this.redrawExisting();
       });
       this.dispPanel.appendChild(row);
@@ -843,7 +948,11 @@ class TileView {
 
   // ── Dropdown panel management ──────────────────────────────────────────────
 
-  _cleanupPrev() {
+  dispose() {
+    clearTimeout(this.searchTimer);
+    this.partsGeneration++;
+    this.lazyObs?.disconnect();
+    this.scrollObs?.disconnect();
     [this.filterPanel, this.dispPanel, this.popover, this.catPanel].forEach(el => {
       if (el && el.parentElement === document.body) document.body.removeChild(el);
     });
@@ -889,13 +998,6 @@ class TileView {
   }
 
   // ── Category filter popover ────────────────────────────────────────────────
-
-  updateCatBtn() {
-    if (!this.catBtn) return;
-    const count = this.state.categoryFilters.length;
-    this.catBtn.textContent = count > 0 ? `Categories (${count})` : 'Categories';
-    this.catBtn.classList.toggle('tv-btn-active', count > 0);
-  }
 
   async openCategoryPopover(btn) {
     // Toggle: close if already open
@@ -983,7 +1085,7 @@ class TileView {
     clearBtn.title = 'Clear selected categories';
     clearBtn.addEventListener('click', () => {
       this.state.categoryFilters = [];
-      this.updateCatBtn();
+      this.applyPreferences();
       this.renderCatTreeInPanel();
       this.reset();
     });
@@ -1092,13 +1194,15 @@ class TileView {
     checkbox.type      = 'checkbox';
     checkbox.className = 'tv-cat-check';
     checkbox.checked   = this.state.categoryFilters.includes(node.pk);
+    checkbox.setAttribute('aria-label', node.name);
+    row.classList.toggle('tv-opt-applied', checkbox.checked);
     const onToggle = () => {
       if (checkbox.checked) {
         if (!this.state.categoryFilters.includes(node.pk)) this.state.categoryFilters.push(node.pk);
       } else {
         this.state.categoryFilters = this.state.categoryFilters.filter(pk => pk !== node.pk);
       }
-      this.updateCatBtn();
+      this.applyPreferences();
       this.renderCatTreeInPanel(); // refresh badges on ancestor nodes
       this.reset();
     };
@@ -1146,6 +1250,7 @@ class TileView {
 
   // Parallel fetch for each selected category; results are merged & deduplicated
   async loadMultiCategoryPage() {
+    const generation = this.partsGeneration;
     this.state.loading    = true;
     this.loadingEl.hidden = false;
     const grouped = this.prefs.groupVariants || this.prefs.groupByCategory;
@@ -1156,7 +1261,7 @@ class TileView {
         p.set('ordering', this.state.ordering);
         Object.entries(this.state.filters).forEach(([k, v]) => p.set(k, v ? 'true' : 'false'));
         const resp = await fetch(`/api/part/?${p}`, { credentials: 'include' });
-        if (!resp.ok) return [];
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const json = await resp.json();
         return Array.isArray(json) ? json : (json.results ?? []);
       };
@@ -1168,7 +1273,9 @@ class TileView {
       });
       if (this.prefs.groupByCategory && !this.categoriesCache) await this.loadCategories();
       await this.loadParamDataForTemplates(this.prefs.paramTemplates);
-      await this.loadOpenedFilament(merged);
+      if (generation !== this.partsGeneration) return;
+      await this.loadOpenedFilament(merged, generation);
+      if (generation !== this.partsGeneration) return;
       this.parts        = merged;
       this.state.total  = merged.length;
       this.state.offset = merged.length;
@@ -1176,11 +1283,14 @@ class TileView {
       if (grouped) this.renderGrouped(); else this.appendCards(merged);
       this.updateStatus();
     } catch (err) {
+      if (generation !== this.partsGeneration) return;
       this.grid.appendChild(this.el('div', 'tv-error', `Failed to load parts: ${err.message}`));
       this.state.done = true;
     } finally {
-      this.state.loading    = false;
-      this.loadingEl.hidden = true;
+      if (generation === this.partsGeneration) {
+        this.state.loading    = false;
+        this.loadingEl.hidden = true;
+      }
     }
   }
 
@@ -1376,22 +1486,24 @@ class TileView {
 
   // ── API ────────────────────────────────────────────────────────────────────
 
-  async loadOpenedFilament(parts) {
+  async loadOpenedFilament(parts, partsGeneration = this.partsGeneration) {
     if (!parts.length) return;
     const generation = this.openedGeneration;
-    const retry = () => this.loadOpenedFilament(parts);
+    const retry = () => this.loadOpenedFilament(parts, partsGeneration);
     try {
       const totals = {};
       for (let start = 0; start < parts.length; start += TV_OPENED_BATCH) {
         const query = new URLSearchParams();
         parts.slice(start, start + TV_OPENED_BATCH).forEach(part => query.append('part', part.pk));
         Object.assign(totals, await tvFetchJson(`${TV_OPENED_SUMMARY}?${query}`));
+        if (partsGeneration !== this.partsGeneration) return;
         if (generation !== this.openedGeneration) return retry();
       }
       parts.forEach(part => delete this.openedFilament[part.pk]);
       Object.assign(this.openedFilament, totals);
       this.openedError.hidden = true;
     } catch (error) {
+      if (partsGeneration !== this.partsGeneration) return;
       if (generation !== this.openedGeneration) return retry();
       parts.forEach(part => delete this.openedFilament[part.pk]);
       this.openedError.textContent = `Opened filament totals unavailable: ${error.message}`;
@@ -1420,6 +1532,7 @@ class TileView {
     if (this.state.loading || this.state.done) return;
     // Delegate multi-category fetches to a dedicated loader
     if (this.state.categoryFilters.length > 1) { await this.loadMultiCategoryPage(); return; }
+    const generation = this.partsGeneration;
     this.state.loading    = true;
     this.loadingEl.hidden = false;
 
@@ -1435,7 +1548,9 @@ class TileView {
 
       if (this.prefs.groupByCategory && !this.categoriesCache) await this.loadCategories();
       await this.loadParamDataForTemplates(this.prefs.paramTemplates);
-      await this.loadOpenedFilament(results);
+      if (generation !== this.partsGeneration) return;
+      await this.loadOpenedFilament(results, generation);
+      if (generation !== this.partsGeneration) return;
       this.parts.push(...results);
       this.state.total   = total;
       this.state.offset += results.length;
@@ -1449,11 +1564,14 @@ class TileView {
       }
       this.updateStatus();
     } catch (err) {
+      if (generation !== this.partsGeneration) return;
       this.grid.appendChild(this.el('div', 'tv-error', `Failed to load parts: ${err.message}`));
       this.state.done = true;
     } finally {
-      this.state.loading    = false;
-      this.loadingEl.hidden = true;
+      if (generation === this.partsGeneration) {
+        this.state.loading    = false;
+        this.loadingEl.hidden = true;
+      }
     }
   }
 
@@ -1558,6 +1676,7 @@ class TileView {
 
   // Full reset — re-fetch (search / filter / sort changed)
   reset() {
+    this.partsGeneration++;
     this.parts         = [];
     this.state.offset  = 0;
     this.state.total   = 0;
@@ -1628,6 +1747,12 @@ class TileView {
         cursor: pointer; white-space: nowrap;
       }
       .tv-btn:hover { background: var(--mantine-color-default-hover); }
+      .tv-applied-btn { display: inline-flex; align-items: center; gap: 6px; }
+      .tv-count-badge {
+        background: #c92a2a; color: #fff; border-radius: 999px;
+        min-width: 1.35em; padding: 1px 4px; text-align: center;
+        font-size: 0.8em; font-weight: 700;
+      }
       .tv-size-wrap { display: flex; align-items: center; gap: 6px; }
       .tv-size-label { font-size: 0.78rem; color: var(--mantine-color-dimmed); white-space: nowrap; }
       .tv-slider { width: 90px; cursor: pointer; accent-color: var(--mantine-color-blue-filled); }
@@ -1667,6 +1792,7 @@ class TileView {
         font-size: 0.83rem; color: var(--mantine-color-text);
         cursor: pointer; flex: 1;
       }
+      .tv-opt-check-label { display: flex; align-items: center; gap: 8px; }
       .tv-opt-desc {
         font-size: 0.72rem; color: var(--mantine-color-dimmed);
         display: block; margin-top: 1px;
@@ -1898,11 +2024,11 @@ class TileView {
         white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
       }
       .tv-cat-name:hover { color: var(--mantine-color-anchor); }
-      .tv-cat-row-has-sel {
+      .tv-cat-row-has-sel, .tv-opt-applied {
         background: var(--mantine-color-blue-light, rgba(51,154,240,0.08));
         border-left: 2px solid var(--mantine-color-blue-filled);
       }
-      .tv-cat-row-has-sel:hover {
+      .tv-cat-row-has-sel:hover, .tv-opt-applied:hover {
         background: var(--mantine-color-blue-light, rgba(51,154,240,0.14));
       }
       .tv-cat-desc-badge {
@@ -1915,11 +2041,6 @@ class TileView {
       .tv-cat-highlight {
         background: var(--mantine-color-yellow-light, rgba(255,220,0,0.3));
         color: inherit; border-radius: 2px; padding: 0 1px;
-      }
-      .tv-btn-active {
-        background: var(--mantine-color-blue-filled) !important;
-        color: #fff !important;
-        border-color: var(--mantine-color-blue-filled) !important;
       }
 
       /* ── Category group header (group by category) ── */
@@ -1952,8 +2073,13 @@ class TileView {
 
 export async function renderPanel(target, data) {
   if (!target) return;
+  tvPanels.get(target)?.dispose();
+  const view = new TileView(target, data?.id);
+  tvPanels.set(target, view);
   try {
-    new TileView(target, data?.id).init();
+    target.textContent = 'Loading Tile View\u2026';
+    await view.loadPreferences();
+    if (tvPanels.get(target) === view) view.init();
   } catch (err) {
     target.innerHTML = `
       <div style="padding:24px;text-align:center;color:var(--mantine-color-dimmed,#888);font-family:inherit;">

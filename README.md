@@ -120,7 +120,7 @@ rm -rf /path/to/inventree/data/inventree-data/inventree-part-tiles
 
 ## Features & Usage
 
-Navigate to any **Part Category** in InvenTree. The **Tile View** panel appears alongside the standard panels. Display preferences are saved per browser in `localStorage`; the opened-filament location is saved on the server.
+Navigate to any **Part Category** in InvenTree. The **Tile View** panel appears alongside the standard panels. Filters, category selections, and display options are saved to your InvenTree account and restored across browsers and sessions. Previous browser-only display settings are not imported. Tile size remains browser-local. Turn on the plugin's **Enable URL Integration** option to use account preferences and opened-filament totals.
 
 ### Tile Grid
 
@@ -149,15 +149,21 @@ Use the sort dropdown to order parts by:
 
 ### Filters
 
-Click **Filters** to open the filter panel. Each filter pill cycles through three states:
+Click **Filters** to open the filter panel. Each filter has three states:
 
-- **Off** (default) — no filter applied
-- **Blue (Yes)** — only show parts where this is true
-- **Red (No)** — only show parts where this is false
+- **Any** (default) — no filter applied
+- **Yes** — only show parts where this is true
+- **No** — only show parts where this is false
 
 Available filters: **Active**, **Assembly**, **Component**, **Purchaseable**, **Salable**, **Trackable**, **Virtual**, **Has Stock**, **Templates only**.
 
 Multiple filters can be active simultaneously. Filters combine with any active search.
+
+### Categories and Clear all
+
+Use **Categories** to select categories explicitly. With no selections, Tile View uses the current page's category. **Filters**, **Categories**, and **Display** each show a red badge when they have non-default selections, and their dropdowns highlight those choices.
+
+**Clear all** appears when any of those badges is visible. It clears filters, category selections, and search text, and restores the default display options. It doesn't reset sort, tile size, or the opened-filament location. Search text alone doesn't show **Clear all** and isn't saved to your account.
 
 ### Display Options
 
@@ -173,7 +179,7 @@ Click **Display** to choose which fields appear on each tile:
 | Revision | Part revision identifier |
 | Active badge | Shows an Active or Inactive badge on each tile |
 
-Changes take effect instantly without reloading data.
+Changes take effect immediately. Fields that differ from their defaults, enabled grouping options, and selected parameter templates count toward the **Display** badge.
 
 ### Tile Size
 

@@ -33,9 +33,11 @@ class PartTilePlugin(SettingsMixin, UrlsMixin, UserInterfaceMixin, InvenTreePlug
 
     def setup_urls(self):
         from .opened_filament import OpenedFilamentView
+        from .preferences import TilePreferencesView
 
         return [
             path("opened-filament/", OpenedFilamentView.as_view(plugin=self), name="opened-filament"),
+            path("preferences/", TilePreferencesView.as_view(), name="preferences"),
         ]
 
     def get_ui_panels(self, request, context, **kwargs):
