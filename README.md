@@ -245,7 +245,7 @@ Each card shows:
 - A title of **Brand - Type - Colour** (the type is the part's category, such as `PLA Matte`), linking to the part, with the InvenTree part name in small text below.
 - **On hand**, **Used** (in the selected period), **Burn rate**, **Cover** (days until stock runs out at that rate) and **On order**.
 - One bar per unit (kg, g, count): used (gray), opened (blue), sealed (green), no location (yellow), needs review (orange) and on order (striped violet). The legend lists only the parts that are present.
-- A **Variant** table listing every spool and refill variant, even ones with no stock, with its sealed, opened, on-order and used amounts and last price. Press **Open spool** or **Open refill** on a row to open a sealed package of that variant; rows with nothing sealed say so instead. On narrow screens each variant becomes a compact row showing only the amounts it has.
+- A **Variant** table listing spool and refill variants, even ones with no stock. It shows sealed inventory, the number of in-use loads and how much is left, on-order and used amounts, and the last price. Sealed stock measured by weight shows the quantity and number of stock entries, not a guessed package count. In-use quantities without an estimate use the nominal stock quantity and are marked accordingly. Select the variant name to manage its stock.
 - Up to two hints that say what to do next, such as reorder, assign IDs or review a reel.
 
 A filament is flagged **Reorder** when its cover is below **Reorder cover (days)** or any variant is below its InvenTree minimum stock. Turn on **Count on-order** to include open purchase orders when calculating cover. **Preliminary** means fewer than 30 days of reel history in the selected period.
@@ -254,9 +254,9 @@ Stock is classified by location: anything under **Opened filament location** is 
 
 #### Reel IDs
 
-Every opened spool or refill gets a 4-character reel ID such as `M2SX` or `8AG3`. IDs use `A–Z` and `2–9`, leaving out `I`, `O`, `0` and `1` so they are easy to read and type, and they are never reused.
+Every opened spool or refill gets a 4-character reel ID such as `M2SX` or `8AG3`. The ID identifies one load of filament, not the physical spool. Once the load is depleted, retire its ID. When you mount a new refill on the empty spool, label it with the new load's ID. IDs use `A–Z` and `2–9`, leaving out `I`, `O`, `0` and `1`, and are never reused.
 
-Press **Open spool** or **Open refill** on a variant row (or **Open** on a sealed item under **Reels & stock**). The dialog asks for:
+Select a variant and press **Open spool** or **Open refill** next to a sealed stock entry. The dialog asks for:
 
 1. Which package to open (already selected when the variant has only one sealed package).
 2. Where it goes (one of your opened locations; the last one is remembered).
@@ -264,13 +264,13 @@ Press **Open spool** or **Open refill** on a variant row (or **Open** on a seale
 
 The confirmation screen shows the ID in large type to write on the spool. Choose **Open another** to continue with the next package.
 
-Click **Reels & stock** on a card to see its stock in sections:
+The variant modal shows its stock in sections:
 
 - **In use** — each reel's ID, location, opened date and remaining amount, with **Remaining**, **Retire** and a **⋯** menu (details and history, copy ID, dismiss alert, and staff-only **Relink** and **Void ID**).
 - **Needs review** — reels whose stock item was changed outside the dashboard (moved, quantity or part changed, depleted, unavailable or deleted).
 - **Opened without an ID** — press **Assign ID** for stock that was opened before reel tracking.
-- **Sealed** (with **Open**), **No location** and **On order**.
-- **Retired reels** — staff can **Reverse** a retirement.
+- **Sealed** (with **Open spool** or **Open refill**) and **No location**. On-order amounts stay on the dashboard.
+- **Retired loads** — hidden by default. Enable **Show retired** to browse them or enter an exact reel ID to find one without enabling the toggle. Staff can **Reverse** a retirement.
 
 **Remaining** records an estimate in kg or percent; reels at or below **Low reel alert (%)** count as almost empty. **Retire** marks a reel fully consumed (counts as usage), damaged/unusable or other, and removes its stock. Leave the stock quantity at its nominal package amount (for example 1 kg) until the reel is retired. Burn rate is calculated only from fully consumed retirements recorded by the dashboard.
 

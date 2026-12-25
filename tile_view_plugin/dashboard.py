@@ -30,6 +30,7 @@ PRELIMINARY_DAYS = 30
 DAYS_PER_MONTH = Decimal("30.4375")
 MAX_PAGE = 100
 HISTORY_LIMIT = 50
+RETIRED_PAGE_SIZE = 25
 ORDERINGS = {
     "urgency": "Reorder urgency",
     "-usage": "Most used",
@@ -334,8 +335,10 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
         row = rows[item.part_id]
         row["in_stock"] += item.quantity
         row[state if state != "exception" else "review"] += item.quantity
-        if state == "sealed" and not item.serialized:
-            row["sealed_entries"] += 1
+        if state == "sealed":
+            row["sealed_stock_entries"] += 1
+            if not item.serialized:
+                row["sealed_entries"] += 1
         if state == "opened" and reel:
             row["reels"] += 1
         if state == "exception":
@@ -351,14 +354,21 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
             bucket["_available"] += item.quantity
             continue
         segment["identified" if reel else "unidentified"] += 1
+        if not reel:
+            row["unidentified_entries"] += 1
         if reel and snapshot.exceptions[reel.pk]:
             continue
         readings = snapshot.readings[reel.pk] if reel else []
+        remaining = readings[-1].fraction * reel.registered_quantity if readings else item.quantity
+        if reel:
+            row["in_use_loads"] += 1
+            row["in_use_remaining"] += remaining
+            if not readings:
+                row["in_use_nominal"] += 1
+        bucket["_available"] += remaining
         if readings:
-            bucket["_available"] += readings[-1].fraction * reel.registered_quantity
             bucket["_estimated"] += 1
         else:
-            bucket["_available"] += item.quantity
             bucket["_nominal"] += 1
 
     exception_reels = low_alerts = 0
@@ -368,6 +378,7 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
             continue
         if snapshot.exceptions[reel.pk]:
             exception_reels += 1
+            rows[part_id]["review_loads"] += 1
             bucket_for(reel.stock_item.part.units if reel.stock_item else reel.unit)["exceptions"]["reels"] += 1
         if snapshot.alert(reel) == "open":
             low_alerts += 1
@@ -450,7 +461,9 @@ def variant_row(pk, index, snapshot):
         "active": row["active"],
         "minimum_stock": row["minimum_stock"] or zero(),
         "in_stock": zero(), "sealed": zero(), "opened": zero(), "unlocated": zero(), "review": zero(),
-        "sealed_entries": 0, "reels": 0,
+        "sealed_entries": 0, "sealed_stock_entries": 0, "reels": 0,
+        "in_use_loads": 0, "in_use_remaining": zero(), "in_use_nominal": 0,
+        "unidentified_entries": 0, "review_loads": 0,
         "on_order": snapshot.on_order.get(pk) or zero(),
         "used": zero(), "used_reels": 0,
         "last_order": None,
@@ -465,7 +478,7 @@ def visible_variants(head, members, index, rows):
     shown = []
     for pk in members:
         row = rows[pk]
-        busy = row["in_stock"] or row["on_order"] or row["used"]
+        busy = row["in_stock"] or row["on_order"] or row["used"] or row["review_loads"]
         if pk == head and len(members) > 1 and index.parts[pk]["is_template"] and not busy:
             continue
         shown.append({key: num(value) if isinstance(value, Decimal) else value for key, value in row.items()})
@@ -687,6 +700,7 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
         "location": reel.location_name,
         "stock": {
             "pk": item.pk,
+            "part": item.part_id,
             "quantity": num(item.quantity),
             "location": location_name(item.location),
             "location_pk": item.location_id,
@@ -802,6 +816,20 @@ def group_detail(scope, head):
         "stock": stock,
         "unavailable_reels": missing,
         "retirements": [retirement_payload(record) for record in history[:HISTORY_LIMIT]],
+    }
+
+
+def variant_retirements(scope, part, offset=0):
+    if not Part.objects.filter(pk=part, category__in=scope.category_ids).exists():
+        raise NotFound("That variant is not in the filament category.")
+    if offset < 0:
+        raise ValidationError({"offset": "Use a non-negative offset."})
+    records = list(ReelRetirement.objects.filter(
+        part_pk=part, reel__status=FilamentReel.Status.RETIRED, reversal__isnull=True,
+    ).select_related("reel", "reversal").order_by("-retired_at", "-pk")[offset:offset + RETIRED_PAGE_SIZE + 1])
+    return {
+        "results": [retirement_payload(record) for record in records[:RETIRED_PAGE_SIZE]],
+        "next_offset": offset + RETIRED_PAGE_SIZE if len(records) > RETIRED_PAGE_SIZE else None,
     }
 
 

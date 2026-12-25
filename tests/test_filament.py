@@ -17,7 +17,7 @@ from part.models import Part, PartCategory
 from stock.models import StockItem, StockLocation
 
 from tile_view_plugin import dashboard, reels
-from tile_view_plugin.api import LookupView, RelinkView, RetireView, SummaryView
+from tile_view_plugin.api import LookupView, RelinkView, RetireView, SummaryView, VariantRetirementsView
 from tile_view_plugin.models import CODE_ALPHABET, FilamentReel, ReelEvent, ReelRetirement
 from tile_view_plugin.scope import FilamentScope
 from tile_view_plugin.tile_view import PartTilePlugin
@@ -272,6 +272,52 @@ class SummaryTests(FilamentBase):
 
     def backdate_tracking(self, days):
         ReelEvent.objects.update(created_at=timezone.now() - timedelta(days=days))
+
+    def test_variant_summary_separates_sealed_entries_estimates_and_review(self):
+        self.stock(self.spool, self.sealed, 4)
+        self.refill.units = "ea"
+        self.refill.save()
+        self.stock(self.refill, self.sealed, 3)
+        estimated = self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
+        reels.record_remaining(self.scope, self.user, code=estimated.code, value="0.2")
+        self.register(self.stock(self.spool, self.drawer, 1))
+        self.stock(self.spool, self.drawer, 2)
+        changed = self.register(self.stock(self.spool, self.drawer, 1))
+        StockItem.objects.filter(pk=changed.stock_item_id).update(quantity=Decimal("0.9"))
+
+        parts = {part["pk"]: part for part in self.summary()["results"][0]["parts"]}
+        spool, refill = parts[self.spool.pk], parts[self.refill.pk]
+        self.assertEqual((spool["sealed_stock_entries"], Decimal(spool["sealed"])), (1, Decimal("4")))
+        self.assertEqual((refill["unit_bucket"], refill["sealed_stock_entries"], Decimal(refill["sealed"])),
+                         ("count", 1, Decimal("3")))
+        self.assertEqual((spool["in_use_loads"], spool["in_use_nominal"], Decimal(spool["in_use_remaining"])),
+                         (2, 1, Decimal("1.2")))
+        self.assertEqual((spool["unidentified_entries"], spool["review_loads"]), (1, 1))
+        self.assertFalse(refill["in_use_loads"])
+
+    def test_variant_retired_list_pages_current_loads_and_keeps_exact_lookup(self):
+        oldest = self.open(self.stock(self.refill, self.sealed, 1), quantity="1")
+        self.retire(oldest)
+        recent = self.open(self.stock(self.refill, self.sealed, 1), quantity="1")
+        self.retire(recent)
+        restored = self.open(self.stock(self.refill, self.sealed, 1, delete_on_deplete=False), quantity="1")
+        record = self.retire(restored)
+        reels.reverse_retirement(self.scope, self.user, retirement=record.pk, reason="Retired by mistake")
+        self.retire(self.open(self.stock(self.spool, self.sealed, 1), quantity="1"))
+
+        with mock.patch.object(dashboard, "RETIRED_PAGE_SIZE", 1):
+            first = self.api(VariantRetirementsView, part=self.refill.pk)
+            self.assertEqual(first.status_code, 200, first.data)
+            self.assertEqual([row["code"] for row in first.data["results"]], [recent.code])
+            self.assertEqual(first.data["next_offset"], 1)
+            second = self.api(VariantRetirementsView, part=self.refill.pk, data={"offset": first.data["next_offset"]})
+            self.assertEqual([row["code"] for row in second.data["results"]], [oldest.code])
+            self.assertIsNone(second.data["next_offset"])
+
+        found = self.api(LookupView, code=oldest.code.lower())
+        self.assertEqual((found.status_code, found.data["code"], found.data["status"]), (200, oldest.code, "retired"))
+        invalid = self.api(VariantRetirementsView, part=self.refill.pk, data={"offset": -1})
+        self.assertEqual(invalid.status_code, 400)
 
     def test_segments_group_variants_and_forecast_with_on_order_toggle(self):
         self.stock(self.spool, self.sealed, 2)

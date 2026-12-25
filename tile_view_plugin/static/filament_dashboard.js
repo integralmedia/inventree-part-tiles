@@ -506,7 +506,7 @@ class FilamentDashboard {
       end: '',
       offset: 0,
     };
-    this.expanded = new Set();
+    this.variantModal = null;
     this.details = new Map();
     this.locations = null;
     this.categories = null;
@@ -519,6 +519,7 @@ class FilamentDashboard {
 
   dispose() {
     this.disposed = true;
+    this.variantModal?.close();
     document.removeEventListener('click', this.closeMenus);
   }
 
@@ -856,7 +857,7 @@ class FilamentDashboard {
   refresh() {
     this.details.clear();
     this.locations = null;
-    return Promise.all([this.load(), this.loadAttention()]);
+    return Promise.all([this.load(), this.loadAttention(), this.variantModal?.refresh()]);
   }
 
   showError(message) {
@@ -919,11 +920,8 @@ class FilamentDashboard {
     return this.details.get(head);
   }
 
-  /** Reload everything a reel action can change, keeping expanded rows expanded. */
   async afterChange() {
-    this.details.clear();
-    this.locations = null;
-    await Promise.all([this.load(), this.loadAttention()]);
+    await this.refresh();
   }
 
   // ── Overview strip ─────────────────────────────────────────────────────────
@@ -977,7 +975,7 @@ class FilamentDashboard {
       banner.appendChild(fdIcon('spool', 28));
       const text = fdEl('div', 'fd-banner-text');
       text.appendChild(fdEl('strong', '', 'Start tracking usage'));
-      text.appendChild(fdEl('div', '', 'Each time you open a sealed spool or refill, press Open spool or Open refill on that variant. It moves into your opened location and gets a short reel ID to write on the spool. Burn rates appear once reels are retired.'));
+      text.appendChild(fdEl('div', '', 'Select a variant to open a sealed spool or refill. It moves into your opened location and gets a new reel ID to write on the spool. Burn rates appear once reels are retired.'));
       banner.appendChild(text);
       banner.appendChild(fdButton('How it works', () => this.showHelp(), { variant: 'fd-btn-subtle' }));
       this.bannerEl.appendChild(banner);
@@ -1067,29 +1065,6 @@ class FilamentDashboard {
       main.appendChild(list);
     }
 
-    const footer = fdEl('div', 'fd-card-footer');
-    const reelCount = group.buckets.reduce((sum, bucket) => sum + bucket.opened.identified, 0);
-    const detail = fdEl('div', 'fd-detail');
-    detail.id = `fd-detail-${group.key}-${Math.random().toString(36).slice(2, 8)}`;
-    const expanded = this.expanded.has(group.key);
-    const toggle = fdButton('', () => {
-      const open = !this.expanded.has(group.key);
-      if (open) this.expanded.add(group.key); else this.expanded.delete(group.key);
-      setToggle(open);
-      if (open) this.renderDetail(group, detail);
-    }, { variant: 'fd-btn-subtle fd-toggle-btn' });
-    const setToggle = open => {
-      toggle.replaceChildren(document.createTextNode(open ? 'Hide reels & stock' : `Reels & stock${reelCount ? ` (${reelCount} open)` : ''}`), fdIcon('chevron', 16));
-      toggle.setAttribute('aria-expanded', String(open));
-      toggle.classList.toggle('fd-open', open);
-      detail.hidden = !open;
-    };
-    toggle.setAttribute('aria-controls', detail.id);
-    setToggle(expanded);
-    footer.appendChild(toggle);
-    main.appendChild(footer);
-    main.appendChild(detail);
-    if (expanded) this.renderDetail(group, detail);
     return card;
   }
 
@@ -1147,7 +1122,7 @@ class FilamentDashboard {
     const wrap = fdEl('div', 'fd-variants');
     const table = fdEl('table', 'fd-vtable');
     const head = fdEl('tr');
-    for (const label of ['Variant', 'Sealed', 'Opened', 'On order', 'Used', 'Last price', '']) head.appendChild(fdEl('th', '', label));
+    for (const label of ['Variant', 'Sealed', 'In use', 'On order', 'Used', 'Last price']) head.appendChild(fdEl('th', '', label));
     table.appendChild(fdEl('thead')).appendChild(head);
     const body = fdEl('tbody');
     const cell = (value, unit, tone = '', label = '') => {
@@ -1164,7 +1139,12 @@ class FilamentDashboard {
       const name = fdEl('td', 'fd-vname');
       const label = fdEl('div', 'fd-vlabel');
       label.appendChild(fdBadge(fdKindLabel(part.kind), part.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
-      label.appendChild(fdLink(part.name, fdPartUrl(part.pk), 'fd-vlink'));
+      const manage = fdButton(part.name, () => this.showVariant(group, part), {
+        variant: 'fd-vlink', title: `Manage ${part.name}`,
+      });
+      manage.setAttribute('aria-haspopup', 'dialog');
+      manage.dataset.variant = part.pk;
+      label.appendChild(manage);
       if (Number(part.minimum_stock) > 0 && Number(part.in_stock) < Number(part.minimum_stock)) {
         label.appendChild(fdBadge('Below min', 'fd-badge-red', `Minimum stock ${fdNumber(part.minimum_stock)}, in stock ${fdNumber(part.in_stock)}`));
       }
@@ -1172,15 +1152,33 @@ class FilamentDashboard {
       name.appendChild(label);
       row.appendChild(name);
       const sealed = cell(part.sealed, part.unit_bucket, 'fd-vsealed', 'Sealed');
-      if (Number(part.unlocated) || Number(part.review)) {
-        const extra = [Number(part.unlocated) && `${fdQty(part.unlocated, part.unit_bucket)} without a location`,
-          Number(part.review) && `${fdQty(part.review, part.unit_bucket)} needs review`].filter(Boolean).join(', ');
-        sealed.title = `Also ${extra}`;
+      if (part.sealed_stock_entries) {
+        const noun = fdKindLabel(part.kind).toLowerCase();
+        if (part.unit_bucket === 'count') {
+          sealed.textContent = `${fdNumber(part.sealed)} ${Number(part.sealed) === 1 ? noun : `${noun}s`}`;
+        } else {
+          sealed.appendChild(fdEl('div', 'fd-dim fd-vnote', fdPlural(part.sealed_stock_entries, 'stock entry', 'stock entries')));
+        }
       }
       row.appendChild(sealed);
-      const opened = cell(part.opened, part.unit_bucket, '', 'Opened');
-      if (part.reels) opened.title = fdPlural(part.reels, 'reel') + ' with an ID';
-      row.appendChild(opened);
+      const inUse = fdEl('td', 'fd-vnum');
+      inUse.dataset.label = 'In use';
+      if (part.in_use_loads) {
+        inUse.textContent = `${fdPlural(part.in_use_loads, 'load')} \u00b7 ${fdQty(part.in_use_remaining, part.unit_bucket)} left`;
+        if (part.in_use_nominal) {
+          inUse.appendChild(fdEl('div', 'fd-dim fd-vnote',
+            part.in_use_nominal === part.in_use_loads ? 'Not estimated' : `${part.in_use_nominal} not estimated`));
+        }
+      } else {
+        inUse.appendChild(fdEl('span', 'fd-dim', '0 loads'));
+      }
+      const notes = [
+        part.unidentified_entries && `${part.unidentified_entries} without ID`,
+        part.review_loads && `${part.review_loads} to review`,
+        Number(part.unlocated) && `${fdQty(part.unlocated, part.unit_bucket)} unlocated`,
+      ].filter(Boolean);
+      if (notes.length) inUse.appendChild(fdEl('div', 'fd-dim fd-vnote', notes.join(' \u00b7 ')));
+      row.appendChild(inUse);
       row.appendChild(cell(part.on_order, part.unit_bucket, 'fd-vorder', 'On order'));
       const used = cell(part.used, part.unit_bucket, '', 'Used');
       if (part.used_reels) used.title = `${fdPlural(part.used_reels, 'reel')} used up in the selected period`;
@@ -1195,16 +1193,6 @@ class FilamentDashboard {
         price.classList.add('fd-dim');
       }
       row.appendChild(price);
-      const action = fdEl('td', 'fd-vaction');
-      const noun = fdKindLabel(part.kind).toLowerCase();
-      if (part.sealed_entries) {
-        action.appendChild(fdButton(`Open ${noun}`, () => this.openReel(group.key, null, part.pk), {
-          variant: 'fd-btn-primary fd-btn-sm', title: `Start using a sealed ${noun} of ${part.name}`,
-        }));
-      } else {
-        action.appendChild(fdEl('span', 'fd-dim fd-vnone', `No sealed ${noun}`));
-      }
-      row.appendChild(action);
       body.appendChild(row);
     }
     table.appendChild(body);
@@ -1242,14 +1230,14 @@ class FilamentDashboard {
         : `Less than ${cover} days of cover. Reorder.` });
     }
     if (group.exception_reels) {
-      hints.push({ tone: 'fd-hint-orange', text: `${fdPlural(group.exception_reels, 'reel')} changed outside the dashboard. Review under Reels & stock.` });
+      hints.push({ tone: 'fd-hint-orange', text: `${fdPlural(group.exception_reels, 'reel')} changed outside the dashboard. Select its variant to review.` });
     }
     if (group.low_alerts) {
       hints.push({ tone: 'fd-hint-yellow', text: `${fdPlural(group.low_alerts, 'reel is', 'reels are')} almost empty. Retire when finished.` });
     }
     const unidentified = group.buckets.reduce((sum, bucket) => sum + bucket.opened.unidentified, 0);
     if (unidentified) {
-      hints.push({ tone: 'fd-hint-blue', text: `${fdPlural(unidentified, 'opened package has', 'opened packages have')} no reel ID. Assign one under Reels & stock.` });
+      hints.push({ tone: 'fd-hint-blue', text: `${fdPlural(unidentified, 'opened package has', 'opened packages have')} no reel ID. Select its variant to assign one.` });
     }
     const unlocated = group.buckets.reduce((sum, bucket) => sum + bucket.unlocated.entries, 0);
     if (unlocated) {
@@ -1383,31 +1371,113 @@ class FilamentDashboard {
     return grid;
   }
 
-  // ── Expanded detail ────────────────────────────────────────────────────────
+  // ── Variant management ─────────────────────────────────────────────────────
 
-  async renderDetail(group, container) {
+  showVariant(group, part) {
+    const modal = fdModal({
+      title: part.name, subtitle: `${fdKindLabel(part.kind)} \u00b7 Manage filament loads`, width: 880,
+      onClose: () => {
+        if (this.variantModal !== modal) return;
+        this.variantModal = null;
+        if (!this.disposed) this.listEl.querySelector(`[data-variant="${part.pk}"]`)?.focus();
+      },
+    });
+    this.variantModal = modal;
+    modal.setFooter(fdButton('Close', () => modal.close(), { variant: 'fd-btn-subtle' }));
+    const toolbar = fdEl('div', 'fd-variant-tools');
+    toolbar.appendChild(fdLink('View InvenTree part', fdPartUrl(part.pk)));
+    const search = fdEl('form', 'fd-lookup');
+    const code = fdInput('search', { required: true, maxLength: 4, placeholder: 'Reel ID' });
+    code.setAttribute('aria-label', 'Reel ID in this variant');
+    code.pattern = FD_CODE_PATTERN;
+    code.title = FD_CODE_HELP;
+    const find = fdButton('Find', null, { variant: 'fd-btn-sm' });
+    find.type = 'submit';
+    search.append(code, find);
+    search.addEventListener('submit', event => {
+      event.preventDefault();
+      this.showReel(code.value, part.pk);
+    });
+    toolbar.appendChild(search);
+    const showRetired = fdInput('checkbox');
+    showRetired.className = 'fd-check';
+    const label = fdEl('label', 'fd-variant-retired-toggle');
+    label.append(showRetired, document.createTextNode('Show retired'));
+    toolbar.appendChild(label);
+    const stock = fdEl('div', 'fd-detail');
+    const retired = fdEl('div');
+    retired.hidden = true;
+    modal.body.append(toolbar, stock, retired);
+
+    let liveRequest = 0;
+    let retiredRequest = 0;
+    const renderRetired = async (offset = 0) => {
+      const request = ++retiredRequest;
+      retired.hidden = !showRetired.checked;
+      if (retired.hidden || !modal.dialog.open) return;
+      const status = fdEl('div', 'fd-dim fd-detail-loading', 'Loading retired loads\u2026');
+      status.setAttribute('role', 'status');
+      if (!offset) retired.replaceChildren(fdEl('h3', 'fd-section-title', 'Retired loads'), status);
+      else retired.appendChild(status);
+      try {
+        const page = await fdFetch(`${FD_API}variants/${part.pk}/retirements/?offset=${offset}`);
+        if (request !== retiredRequest || !modal.dialog.open) return;
+        status.remove();
+        if (page.results.length) retired.appendChild(this.retirementTable(page.results));
+        else if (!offset) retired.appendChild(fdEl('div', 'fd-dim', 'No retired loads for this variant.'));
+        if (page.next_offset != null) {
+          const more = fdButton('Load more retired', () => {
+            more.remove();
+            renderRetired(page.next_offset);
+          }, { variant: 'fd-btn-sm fd-btn-subtle' });
+          retired.appendChild(more);
+          if (offset) more.focus();
+        }
+      } catch (error) {
+        if (request !== retiredRequest || !modal.dialog.open) return;
+        status.replaceWith(fdInlineError(`Could not load retired loads: ${error.message}`));
+        retired.appendChild(fdButton('Retry', event => {
+          event.currentTarget.previousElementSibling?.remove();
+          event.currentTarget.remove();
+          renderRetired(offset);
+        }, { variant: 'fd-btn-sm fd-btn-subtle' }));
+      }
+    };
+    showRetired.addEventListener('change', () => renderRetired());
+    modal.refresh = () => {
+      if (!modal.dialog.open) return;
+      const request = ++liveRequest;
+      return Promise.all([
+        this.renderVariantStock(group.key, part.pk, stock, () => modal.dialog.open && request === liveRequest),
+        renderRetired(),
+      ]);
+    };
+    modal.refresh();
+  }
+
+  async renderVariantStock(head, part, container, isCurrent) {
     container.replaceChildren(fdEl('div', 'fd-dim fd-detail-loading', 'Loading reels and stock\u2026'));
     let detail;
     try {
-      detail = await this.loadDetail(group.key);
+      detail = await this.loadDetail(head);
     } catch (error) {
-      container.replaceChildren(fdInlineError(`Could not load reels: ${error.message}`));
+      if (isCurrent()) container.replaceChildren(fdInlineError(`Could not load reels: ${error.message}`));
       return;
     }
-    if (this.disposed || !container.isConnected) return;
+    if (!isCurrent()) return;
     container.replaceChildren();
-    const by = state => detail.stock.filter(stock => stock.state === state);
-    const inUse = by('opened').filter(stock => stock.reel);
+    const by = state => detail.stock.filter(stock => stock.part === part && stock.state === state);
+    const inUse = by('opened').filter(stock => stock.reel && !stock.reel.exceptions.length);
     const unidentified = by('opened').filter(stock => !stock.reel);
     const sealed = by('sealed');
-    const review = by('exception');
+    const review = [...by('exception'), ...by('opened').filter(stock => stock.reel?.exceptions.length)];
+    const unavailable = detail.unavailable_reels.filter(reel => (reel.stock?.part ?? reel.part.pk) === part);
     const unlocated = by('unlocated');
-    const ordered = detail.parts.filter(part => Number(part.on_order) > 0);
 
     const section = (title, count, help) => {
       const box = fdEl('section', 'fd-section');
       const head = fdEl('div', 'fd-section-head');
-      head.appendChild(fdEl('span', 'fd-section-title', title));
+      head.appendChild(fdEl('h3', 'fd-section-title', title));
       if (count != null) head.appendChild(fdEl('span', 'fd-section-count', String(count)));
       if (help) head.appendChild(fdEl('span', 'fd-section-help', help));
       box.appendChild(head);
@@ -1415,49 +1485,24 @@ class FilamentDashboard {
       return box;
     };
 
-    if (inUse.length) {
-      const box = section('In use', inUse.length, 'Opened reels with an ID');
-      for (const stock of inUse) box.appendChild(this.reelRow(stock.reel));
-    }
-    if (review.length || detail.unavailable_reels.length) {
-      const box = section('Needs review', review.length + detail.unavailable_reels.length, 'Stock changed outside the dashboard');
+    const activeBox = section('In use', inUse.length, 'Opened loads with an ID');
+    for (const stock of inUse) activeBox.appendChild(this.reelRow(stock.reel));
+    if (!inUse.length) activeBox.appendChild(fdEl('div', 'fd-dim fd-section-empty', 'No loads in use.'));
+    const sealedBox = section('Sealed', sealed.length, 'Stock entries');
+    for (const stock of sealed) sealedBox.appendChild(this.stockRow(stock, detail));
+    if (!sealed.length) sealedBox.appendChild(fdEl('div', 'fd-dim fd-section-empty', 'No sealed stock.'));
+    if (review.length || unavailable.length) {
+      const box = section('Needs review', review.length + unavailable.length, 'Stock changed outside the dashboard');
       for (const stock of review) box.appendChild(stock.reel ? this.reelRow(stock.reel) : this.stockRow(stock, detail));
-      for (const reel of detail.unavailable_reels) box.appendChild(this.reelRow(reel));
+      for (const reel of unavailable) box.appendChild(this.reelRow(reel));
     }
     if (unidentified.length) {
       const box = section('Opened without an ID', unidentified.length, 'Give each opened package a reel ID so it can be traced');
       for (const stock of unidentified) box.appendChild(this.stockRow(stock, detail));
     }
-    if (sealed.length) {
-      const box = section('Sealed', sealed.length, 'Ready to open');
-      for (const stock of sealed) box.appendChild(this.stockRow(stock, detail));
-    }
     if (unlocated.length) {
       const box = section('No location', unlocated.length, 'Set a location in InvenTree before opening');
       for (const stock of unlocated) box.appendChild(this.stockRow(stock, detail));
-    }
-    if (ordered.length) {
-      const box = section('On order', ordered.length, 'Open purchase orders');
-      for (const part of ordered) {
-        const row = fdEl('div', 'fd-item');
-        row.appendChild(fdThumb(part.thumbnail, part.name, 'fd-thumb-xs'));
-        const info = fdEl('div', 'fd-item-info');
-        info.appendChild(fdLink(part.name, fdPartUrl(part.pk), 'fd-item-title'));
-        info.appendChild(fdEl('div', 'fd-item-meta', fdKindLabel(part.kind)));
-        row.appendChild(info);
-        row.appendChild(fdEl('div', 'fd-item-qty', fdQty(part.on_order, part.unit_bucket)));
-        box.appendChild(row);
-      }
-    }
-    if (!container.childNodes.length) {
-      container.appendChild(fdEl('div', 'fd-dim fd-detail-loading', 'No stock on hand or on order.'));
-    }
-
-    if (detail.retirements.length) {
-      const history = fdEl('details', 'fd-history');
-      history.appendChild(fdEl('summary', '', `Retired reels (${detail.retirements.length})`));
-      history.appendChild(this.retirementTable(detail.retirements));
-      container.appendChild(history);
     }
   }
 
@@ -1476,7 +1521,8 @@ class FilamentDashboard {
     row.appendChild(fdEl('div', 'fd-item-qty', fdQty(stock.quantity, stock.unit_bucket)));
     const actions = fdEl('div', 'fd-item-actions');
     if (stock.state === 'sealed') {
-      actions.appendChild(fdButton('Open', () => this.openReel(detail.head, stock.pk), {
+      const noun = fdKindLabel(stock.kind).toLowerCase();
+      actions.appendChild(fdButton(`Open ${noun}`, () => this.openReel(detail.head, stock.pk, stock.part), {
         variant: 'fd-btn-primary fd-btn-sm', disabled: stock.serialized,
         title: stock.serialized ? 'Serialized stock cannot be opened here' : 'Open one package from this stock',
       }));
@@ -1626,10 +1672,16 @@ class FilamentDashboard {
       return;
     }
     const thumbFor = stock => detail.parts.find(part => part.pk === stock.part)?.thumbnail ?? detail.thumbnail;
-    let selected = sealed.find(stock => stock.pk === stockPk) || sealed[0];
+    let selected = stockPk == null ? sealed[0] : sealed.find(stock => stock.pk === stockPk);
+    if (!selected) {
+      modal.body.replaceChildren(fdInlineError('That stock entry is no longer available to open. Close this dialog and refresh the variant.'));
+      return;
+    }
 
     const form = fdEl('form', 'fd-form');
-    form.appendChild(fdEl('p', 'fd-intro', 'Opening moves one sealed spool or refill into your opened location and gives it a reel ID to write on the spool.'));
+    form.appendChild(fdEl('p', 'fd-intro', variant?.kind === 'refill'
+      ? 'Mount this refill on an empty spool. Opening moves one package to opened stock and gives the load a new reel ID to label the spool with.'
+      : 'Opening moves one sealed spool into your opened location and gives the load a new reel ID to write on the spool.'));
 
     form.appendChild(fdEl('div', 'fd-step', sealed.length > 1 ? '1 \u00b7 Which package are you opening?' : '1 \u00b7 Package'));
     form.appendChild(fdChoices('fd-open-stock', sealed.map(stock => ({
@@ -1944,7 +1996,7 @@ class FilamentDashboard {
 
   // ── Reel details (lookup) ──────────────────────────────────────────────────
 
-  async showReel(rawCode) {
+  async showReel(rawCode, variantPk) {
     const code = rawCode.trim().toUpperCase();
     const modal = fdModal({ title: `Reel ${code}`, subtitle: 'Loading\u2026', thumbnail: null, width: 640 });
     modal.setFooter(fdButton('Close', () => modal.close(), { variant: 'fd-btn-subtle' }));
@@ -1957,7 +2009,12 @@ class FilamentDashboard {
       modal.body.replaceChildren(fdInlineError(error.status === 404 ? `No filament reel has ID ${String(code).toUpperCase()}.${hint}` : error.message));
       return;
     }
-    if (!modal.dialog.isConnected) return;
+    if (!modal.dialog.open) return;
+    if (variantPk != null && (reel.status === 'active' ? reel.stock?.part ?? reel.part.pk : reel.part.pk) !== variantPk) {
+      modal.setTitle(`Reel ${code}`, '');
+      modal.body.replaceChildren(fdInlineError(`No reel has ID ${code} in this variant.`));
+      return;
+    }
     modal.dialog.querySelector('.fd-modal-header .fd-thumb')?.replaceWith(fdThumb(reel.thumbnail, reel.part.name, 'fd-thumb-sm'));
     modal.setTitle(`Reel ${reel.code}`, reel.part.name);
     this.renderReelDetails(reel, modal);
@@ -2106,7 +2163,7 @@ class FilamentDashboard {
       steps.appendChild(item);
     };
     step('Sealed stock', 'Spools and refills in any location other than your opened location count as sealed.');
-    step('Open a spool or refill', 'When you start one, press Open spool or Open refill on its variant row. One package moves to the opened location and gets a 4-character reel ID such as M2SX. Write it on the spool.');
+    step('Open a spool or refill', 'Select its variant, then choose Open spool or Open refill. One package moves to the opened location and gets a new 4-character reel ID such as M2SX. Write it on the spool.');
     step('Update remaining (optional)', 'Record roughly how much is left. Reels at or below the low threshold are flagged as almost empty.');
     step('Retire', 'When a reel is empty, retire it. Its stock is removed and it counts as used, which drives the burn rate.');
     modal.body.appendChild(steps);
@@ -2371,13 +2428,13 @@ function fdInjectStyles() {
     .fd-vname { width: 100%; min-width: 220px; }
     .fd-vlabel { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .fd-vlabel .fd-badge { min-width: 44px; justify-content: center; }
-    .fd-vlink { color: var(--mantine-color-text); text-decoration: none; font-size: 0.78rem; }
-    .fd-vlink:hover { color: var(--mantine-color-anchor); text-decoration: underline; }
+    .fd-btn.fd-vlink { height: auto; min-height: 28px; padding: 2px 4px; border-color: transparent;
+      background: transparent; color: var(--mantine-color-anchor); text-align: left; white-space: normal; font-size: 0.78rem; }
+    .fd-btn.fd-vlink:hover { text-decoration: underline; }
     .fd-vnum { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
     .fd-vsealed { color: var(--mantine-color-green-text); font-weight: 600; }
     .fd-vorder { color: var(--mantine-color-violet-text); }
-    .fd-vaction { text-align: right; white-space: nowrap; width: 1%; }
-    .fd-vnone { font-size: 0.72rem; }
+    .fd-vnote { font-size: 0.72rem; font-weight: normal; white-space: normal; }
     .fd-variants { container: fd-variants / inline-size; }
     @container fd-variants (max-width: 620px) {
       .fd-vtable thead { display: none; }
@@ -2390,22 +2447,22 @@ function fdInjectStyles() {
       .fd-vnum.fd-dim { display: none; }
       .fd-vnum[data-label]::before { content: attr(data-label); margin-right: 5px; font-size: 0.62rem; font-weight: 700;
         letter-spacing: 0.05em; text-transform: uppercase; color: var(--mantine-color-dimmed); }
-      .fd-vaction { margin-left: auto; width: auto; }
     }
-    .fd-card-footer { display: flex; align-items: center; gap: 8px; padding-top: 8px; border-top: 1px solid var(--mantine-color-default-border); }
-    .fd-toggle-btn .fd-icon { transition: transform .2s; }
-    .fd-toggle-btn.fd-open .fd-icon { transform: rotate(180deg); }
 
-    /* Expanded detail */
+    /* Variant management */
+    .fd-variant-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; font-size: 0.82rem; }
+    .fd-variant-tools .fd-lookup { margin-left: auto; }
+    .fd-variant-retired-toggle { display: inline-flex; align-items: center; gap: 6px; }
     .fd-detail { display: flex; flex-direction: column; gap: 10px; }
-    .fd-detail[hidden] { display: none; }
     .fd-detail-loading { font-size: 0.82rem; padding: 4px 0; }
     .fd-section { border: 1px solid var(--mantine-color-default-border); border-radius: 8px; overflow: hidden; }
     .fd-section-head { display: flex; align-items: center; gap: 8px; padding: 7px 12px 5px; background: var(--mantine-color-default-hover);
       border-bottom: 1px solid var(--mantine-color-default-border); }
-    .fd-section-title { font-size: 0.70rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--mantine-color-dimmed); }
+    .fd-section-title { margin: 0; font-size: 0.70rem; font-weight: 700; letter-spacing: 0.06em;
+      text-transform: uppercase; color: var(--mantine-color-dimmed); }
     .fd-section-count { font-size: 0.68rem; font-weight: 700; padding: 0 7px; border-radius: 100px; background: var(--mantine-color-default-border); }
     .fd-section-help { font-size: 0.74rem; color: var(--mantine-color-dimmed); margin-left: auto; }
+    .fd-section-empty { padding: 8px 12px; font-size: 0.82rem; }
     .fd-item { display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--mantine-color-default-border); }
     .fd-item:last-child { border-bottom: none; }
     .fd-item:hover { background: var(--mantine-color-default-hover); }
@@ -2435,7 +2492,6 @@ function fdInjectStyles() {
     .fd-meter-fill { height: 100%; border-radius: 100px; background: var(--mantine-color-blue-filled); }
     .fd-meter-low .fd-meter-fill { background: var(--mantine-color-yellow-filled, #fab005); }
 
-    .fd-history summary { cursor: pointer; font-size: 0.80rem; color: var(--mantine-color-dimmed); padding: 2px 0; }
     .fd-table-wrap { overflow-x: auto; border: 1px solid var(--mantine-color-default-border); border-radius: 8px; margin-top: 6px; }
     .fd-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
     .fd-table th { text-align: left; padding: 6px 10px; font-size: 0.68rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;

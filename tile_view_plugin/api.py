@@ -73,6 +73,13 @@ class GroupView(FilamentView):
         return Response(dashboard.group_detail(self.scope(), head))
 
 
+class VariantRetirementsView(FilamentView):
+    def get(self, request, part):
+        self.check_view(request)
+        offset = int_value(request.query_params, "offset", required=False)
+        return Response(dashboard.variant_retirements(self.scope(), part, offset or 0))
+
+
 class AttentionView(FilamentView):
     def get(self, request):
         self.check_view(request)
@@ -178,6 +185,7 @@ class ReverseView(FilamentChangeView):
 VIEWS = {
     "summary": SummaryView,
     "group": GroupView,
+    "variant-retirements": VariantRetirementsView,
     "attention": AttentionView,
     "locations": LocationsView,
     "open": OpenView,
