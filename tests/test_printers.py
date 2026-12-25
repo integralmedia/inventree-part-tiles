@@ -209,7 +209,7 @@ class IngestTests(PrinterBase):
         self.ingest(slots=[self.tray(remain=80)])
         self.assertEqual(self.printer_readings(reel), [80, 80])
 
-    def test_global_switch_and_exclusions_track_without_writing_or_replaying(self):
+    def test_global_switch_and_exclusions_track_without_writing_until_enabled(self):
         reel = self.reel()
         self.link(reel)
         self.use_settings(BAMBU_AUTO_REMAINING=False)
@@ -217,16 +217,17 @@ class IngestTests(PrinterBase):
         self.assertEqual(self.slot().reel_id, reel.pk)
         self.use_settings(BAMBU_AUTO_REMAINING=True)
         self.ingest(slots=[self.tray(remain=80)])
-        self.assertEqual(self.printer_readings(reel), [])
+        self.ingest(slots=[self.tray(remain=80)])
+        self.assertEqual(self.printer_readings(reel), [80])
         printers.set_part_auto(self.user, self.scope, self.spool.pk, {"enabled": False})
         self.ingest(slots=[self.tray(remain=70)])
         printers.set_part_auto(self.user, self.scope, self.spool.pk, {"enabled": True})
         printers.set_reel_auto(self.user, reel.code, {"enabled": False})
         self.ingest(slots=[self.tray(remain=60)])
-        self.assertEqual(self.printer_readings(reel), [])
+        self.assertEqual(self.printer_readings(reel), [80])
         printers.set_reel_auto(self.user, reel.code, {"enabled": True})
         self.ingest(slots=[self.tray(remain=55)])
-        self.assertEqual(self.printer_readings(reel), [55])
+        self.assertEqual(self.printer_readings(reel), [80, 55])
 
     def test_unlinked_tags_queue_notify_once_and_link_in_place(self):
         self.ingest(slots=[self.tray()])
@@ -238,6 +239,9 @@ class IngestTests(PrinterBase):
         reel = self.reel()
         self.link(reel)
         self.assertEqual(self.slot().reel_id, reel.pk)
+        self.assertEqual(self.printer_readings(reel), [80])
+        self.ingest(slots=[self.tray()])
+        self.assertEqual(self.printer_readings(reel), [80])
         self.assertEqual(printers.overview(self.plugin, self.user)["unlinked"], [])
 
     def test_tag_reuse_requires_unlink_and_relink(self):

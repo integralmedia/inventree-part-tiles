@@ -739,6 +739,7 @@ def place(slot, reel, source, when):
     slot.reel = reel
     slot.reel_source = source
     slot.reel_since = when
+    slot.session_remain = None
     return True
 
 
@@ -766,9 +767,10 @@ def maybe_write(plugin, slot, reel, obs, observed_at, fresh):
         return None
     if slot.session_remain is not None and slot.session_remain == remain:
         return None
-    slot.session_remain = remain
+    # Only remember the value once stored, so enabling estimates later still records the current one.
     if not auto_enabled(plugin) or excluded_reel(reel):
         return None
+    slot.session_remain = remain
     return write_printer_reading(plugin, slot, reel, remain, observed_at)
 
 
@@ -971,8 +973,10 @@ def link_tag(plugin, user, data):
     live = [slot for slot in Slot.objects.select_for_update(of=("self",)).select_related("printer").filter(namespace_filter(namespace, identifier))
             if is_live(slot, now, window)]
     if len(live) == 1:
-        place(live[0], reel, Slot.Source.RFID, now)
-        live[0].save()
+        slot = live[0]
+        place(slot, reel, Slot.Source.RFID, now)
+        maybe_write(plugin, slot, reel, {"remain": slot.remain}, slot.observed_at, True)
+        slot.save()
     return link
 
 
