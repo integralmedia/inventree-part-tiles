@@ -1,0 +1,111 @@
+"""Shared filament scope: category tree, opened location tree, spool/refill and unit rules."""
+
+from django.apps import apps
+from django.contrib.contenttypes.models import ContentType
+from rest_framework.exceptions import ValidationError
+
+APP_NAME = "tile_view_plugin"
+FILAMENT_CATEGORY = "FILAMENT_CATEGORY"
+OPENED_LOCATION = "OPENED_FILAMENT_LOCATION"
+FORECAST_COVER_DAYS = "FORECAST_COVER_DAYS"
+LOW_REMAINING_PERCENT = "LOW_REMAINING_PERCENT"
+SPOOL_PARAMETER = "With Spool"
+
+KG_UNITS = {"kg", "kilogram", "kilograms"}
+COUNT_UNITS = {"ea", "each", "pcs", "pc", "piece", "pieces"}
+
+
+class ScopeError(ValidationError):
+    """Raised when the configured filament scope is missing or invalid."""
+
+
+def app_ready():
+    return apps.is_installed(APP_NAME)
+
+
+def setting_int(plugin, key):
+    try:
+        return int(plugin.get_setting(key))
+    except (TypeError, ValueError):
+        return None
+
+
+def filament_category(plugin, required=True):
+    from part.models import PartCategory
+
+    category = PartCategory.objects.filter(pk=setting_int(plugin, FILAMENT_CATEGORY)).first()
+    if category is None and required:
+        raise ScopeError({"detail": "The filament category does not exist. Update the Part Tile View plugin settings."})
+    return category
+
+
+def opened_location(plugin, required=True):
+    from stock.models import StockLocation
+
+    location = StockLocation.objects.filter(pk=setting_int(plugin, OPENED_LOCATION)).first()
+    if location is None and required:
+        raise ScopeError({"detail": "The opened filament stock location does not exist. Update Tile View settings."})
+    return location
+
+
+class FilamentScope:
+    """Resolved category and opened-location trees for one request."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+        self.category = filament_category(plugin)
+        self.location = opened_location(plugin)
+        self.category_ids = set(self.category.getUniqueChildren().values_list("pk", flat=True))
+        self.opened_ids = set(self.location.getUniqueChildren().values_list("pk", flat=True))
+        cover = setting_int(plugin, FORECAST_COVER_DAYS)
+        low = setting_int(plugin, LOW_REMAINING_PERCENT)
+        self.cover_days = cover if cover and cover > 0 else 30
+        self.low_percent = low if low is not None and 0 < low < 100 else 20
+
+    def part_in_scope(self, part):
+        return part is not None and part.category_id in self.category_ids
+
+    def is_opened(self, location_id):
+        return location_id in self.opened_ids
+
+
+def spool_template():
+    from common.models import ParameterTemplate
+    from part.models import Part
+
+    templates = ParameterTemplate.objects.filter(name__iexact=SPOOL_PARAMETER, checkbox=True)
+    part_type = ContentType.objects.get_for_model(Part)
+    return templates.filter(model_type=part_type).first() or templates.filter(model_type__isnull=True).first()
+
+
+def spool_part_ids(part_ids):
+    """Return the part IDs whose With Spool checkbox is set. Unset or unchecked means refill."""
+    from common.models import Parameter
+    from part.models import Part
+
+    template = spool_template()
+    if template is None or not part_ids:
+        return set()
+    return set(Parameter.objects.filter(
+        model_type=ContentType.objects.get_for_model(Part),
+        model_id__in=list(part_ids),
+        template=template,
+        data__iexact="True",
+    ).values_list("model_id", flat=True))
+
+
+def unit_key(units):
+    """Bucket a part's stock unit: kg, count, unspecified, or the raw unit."""
+    value = (units or "").strip()
+    if not value:
+        return "unspecified"
+    if value.lower() in KG_UNITS:
+        return "kg"
+    if value.lower() in COUNT_UNITS:
+        return "count"
+    return value
+
+
+def comparable(bucket):
+    """Projections are only made for kg and explicit each-tracked stock."""
+    return bucket in ("kg", "count")

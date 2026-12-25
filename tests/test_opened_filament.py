@@ -14,6 +14,8 @@ from stock.status_codes import StockStatus
 from tile_view_plugin.opened_filament import OpenedFilamentPartList, OpenedFilamentView
 from tile_view_plugin.tile_view import PartTilePlugin, validate_opened_location
 
+from plugin_settings import plugin_settings
+
 
 class OpenedFilamentTests(TestCase):
     def test_summary_includes_nested_locations_and_hidden_variants(self):
@@ -50,9 +52,7 @@ class OpenedFilamentTests(TestCase):
         )
         user = get_user_model().objects.create(username="tile-stock-admin", is_superuser=True)
         force_authenticate(request, user=user)
-        with patch("tile_view_plugin.opened_filament.FILAMENT_CATEGORY", filament.pk), patch.object(
-            PartTilePlugin, "get_setting", return_value=root.pk,
-        ):
+        with plugin_settings(FILAMENT_CATEGORY=filament.pk, OPENED_FILAMENT_LOCATION=root.pk):
             response = OpenedFilamentView.as_view(plugin=PartTilePlugin())(request)
 
         self.assertEqual(response.status_code, 200, response.data)
@@ -92,9 +92,7 @@ class OpenedFilamentPartListTests(TestCase):
     def get(self, **params):
         request = APIRequestFactory().get("/plugin/tileview/opened-filament/parts/", params)
         force_authenticate(request, user=self.user)
-        with patch("tile_view_plugin.opened_filament.FILAMENT_CATEGORY", self.filament.pk), patch.object(
-            PartTilePlugin, "get_setting", return_value=self.root.pk,
-        ):
+        with plugin_settings(FILAMENT_CATEGORY=self.filament.pk, OPENED_FILAMENT_LOCATION=self.root.pk):
             return self.view(request)
 
     def test_filters_before_pagination_and_includes_template_with_opened_variant(self):
@@ -135,6 +133,7 @@ class OpenedFilamentPartListTests(TestCase):
         self.assertIn("does not exist", str(response.data))
 
     def test_stock_read_permission_is_required(self):
-        with patch("tile_view_plugin.opened_filament.check_user_permission", return_value=False):
+        # AppMixin registry reloads can re-import the module, so patch the globals this class uses.
+        with patch.dict(OpenedFilamentPartList.get.__globals__, check_user_permission=lambda *args: False):
             response = self.get(limit=1)
         self.assertEqual(response.status_code, 403)

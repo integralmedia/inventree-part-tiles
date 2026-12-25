@@ -1,0 +1,720 @@
+"""Filament dashboard reporting: grouped stock states, on-order totals, usage and forecasts."""
+
+from collections import defaultdict
+from copy import copy
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+
+from django.conf import settings
+from django.http import QueryDict
+from django.utils import timezone
+from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.request import Request
+
+from part.api import PartList
+from part.filters import annotate_on_order_quantity
+from part.models import Part, PartCategory
+from stock.models import StockItem, StockLocation
+
+from .models import FilamentReel, LowAlertDismissal, ReelRetirement, RemainingReading
+from .opened_filament import with_opened_stock
+from .preferences import FILTER_KEYS, OPENED_FILAMENT_FILTER
+from .reels import alert_state, location_name, num, reading_mode, reel_exceptions
+from .scope import comparable, spool_part_ids, unit_key
+
+DEFAULT_DAYS = 90
+PRELIMINARY_DAYS = 30
+DAYS_PER_MONTH = Decimal("30.4375")
+MAX_PAGE = 100
+HISTORY_LIMIT = 50
+ORDERINGS = {
+    "urgency": "Reorder urgency",
+    "-usage": "Most used",
+    "-burn": "Highest burn rate",
+    "name": "Name A\u2192Z",
+    "-name": "Name Z\u2192A",
+    "IPN": "IPN A\u2192Z",
+    "-IPN": "IPN Z\u2192A",
+    "-in_stock": "Stock \u2193",
+    "in_stock": "Stock \u2191",
+    "-creation_date": "Newest",
+    "creation_date": "Oldest",
+}
+UNIT_LABELS = {"kg": "kg", "count": "each", "unspecified": "No unit"}
+
+
+# ── Dates ────────────────────────────────────────────────────────────────────
+
+def parse_date(value, field):
+    try:
+        return date.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise ValidationError({field: "Use a YYYY-MM-DD date."})
+
+
+def local_date(value=None):
+    value = value or timezone.now()
+    return timezone.localdate(value) if timezone.is_aware(value) else value.date()
+
+
+def date_range(params):
+    """Inclusive local calendar dates in the InvenTree time zone, defaulting to the last 90 days."""
+    today = local_date()
+    end = parse_date(params["end"], "end") if params.get("end") else today
+    start = parse_date(params["start"], "start") if params.get("start") else end - timedelta(days=DEFAULT_DAYS - 1)
+    if end > today:
+        raise ValidationError({"end": "The end date cannot be in the future."})
+    if start > end:
+        raise ValidationError({"start": "The start date must be on or before the end date."})
+    return start, end
+
+
+def local_bounds(start, end):
+    bounds = (datetime.combine(start, time.min), datetime.combine(end + timedelta(days=1), time.min))
+    if not settings.USE_TZ:
+        return bounds
+    zone = timezone.get_current_timezone()
+    return tuple(timezone.make_aware(value, zone) for value in bounds)
+
+
+def tracking_start():
+    from .models import ReelEvent
+
+    first = ReelEvent.objects.order_by("created_at").values_list("created_at", flat=True).first()
+    return local_date(first) if first else None
+
+
+def coverage(start, end):
+    tracked = tracking_start()
+    if tracked is None or tracked > end:
+        return tracked, 0
+    return tracked, (end - max(start, tracked)).days + 1
+
+
+# ── Part selection ───────────────────────────────────────────────────────────
+
+def int_list(values, field):
+    try:
+        return [int(value) for value in values if str(value).strip()]
+    except ValueError:
+        raise ValidationError({field: "Use numeric IDs."})
+
+
+def selected_categories(scope, params, panel_category):
+    chosen = int_list(params.getlist("categories"), "categories") or [panel_category]
+    ids = set()
+    for category in PartCategory.objects.filter(pk__in=chosen):
+        if category.pk not in scope.category_ids:
+            raise ValidationError({"categories": "Choose categories inside the filament category."})
+        ids.update(category.getUniqueChildren().values_list("pk", flat=True))
+    if not ids:
+        raise ValidationError({"categories": "Choose an existing filament category."})
+    return ids & scope.category_ids
+
+
+def candidate_part_ids(request, scope, params, panel_category):
+    """Apply the gallery's native part search and filters, restricted to the filament scope."""
+    query = QueryDict(mutable=True)
+    if params.get("search"):
+        query["search"] = params["search"]
+    for key in FILTER_KEYS - {OPENED_FILAMENT_FILTER}:
+        if params.get(key) in ("true", "false"):
+            query[key] = params[key]
+
+    raw = copy(request._request)
+    raw.GET = query
+    native = Request(raw, authenticators=[], parsers=request.parsers)
+    native.user = request.user
+    view = PartList(request=native, format_kwarg=None, args=(), kwargs={})
+    parts = view.filter_queryset(view.get_queryset())
+    parts = parts.filter(category__in=selected_categories(scope, params, panel_category))
+    if params.get(OPENED_FILAMENT_FILTER) == "true":
+        parts = with_opened_stock(parts, scope.location, scope.category)
+    return set(parts.values_list("pk", flat=True))
+
+
+class PartIndex:
+    """In-scope parts with variant-tree positions, used to form deterministic groups."""
+
+    FIELDS = ("pk", "name", "IPN", "is_template", "tree_id", "lft", "rght", "level", "units",
+              "minimum_stock", "creation_date", "category_id", "active")
+
+    def __init__(self, scope):
+        self.parts = {row["pk"]: row for row in Part.objects.filter(category__in=scope.category_ids).values(*self.FIELDS)}
+        self.trees = defaultdict(list)
+        for row in self.parts.values():
+            self.trees[row["tree_id"]].append(row)
+
+    def head(self, pk):
+        """The highest in-scope ancestor (or the part itself). Heads are never nested."""
+        part = self.parts[pk]
+        ancestors = [row for row in self.trees[part["tree_id"]] if row["lft"] <= part["lft"] and row["rght"] >= part["rght"]]
+        return min(ancestors, key=lambda row: (row["level"], row["pk"]))["pk"]
+
+    def members(self, head):
+        part = self.parts[head]
+        return sorted(
+            (row["pk"] for row in self.trees[part["tree_id"]] if part["lft"] <= row["lft"] and row["rght"] <= part["rght"]),
+            key=lambda pk: (self.parts[pk]["lft"], pk),
+        )
+
+
+# ── Aggregation ──────────────────────────────────────────────────────────────
+
+def zero():
+    return Decimal(0)
+
+
+def new_bucket(key):
+    return {
+        "unit": key,
+        "label": UNIT_LABELS.get(key, key),
+        "comparable": comparable(key),
+        "sealed": {"quantity": zero(), "spool": zero(), "refill": zero(), "entries": 0},
+        "opened": {"quantity": zero(), "spool": zero(), "refill": zero(), "entries": 0, "identified": 0, "unidentified": 0},
+        "unlocated": {"quantity": zero(), "entries": 0},
+        "exceptions": {"quantity": zero(), "reels": 0},
+        "on_order": zero(),
+        "consumed": {"quantity": zero(), "reels": 0, "spool": 0, "refill": 0},
+        "retired_other": {"damaged": 0, "other": 0},
+        "_available": zero(),
+        "_nominal": 0,
+        "_estimated": 0,
+    }
+
+
+class Snapshot:
+    """Batch-loaded live state for a set of parts."""
+
+    def __init__(self, scope, part_ids, start=None, end=None):
+        self.scope = scope
+        self.part_ids = set(part_ids)
+        self.spools = spool_part_ids(self.part_ids)
+        self.items = list(
+            StockItem.objects.filter(StockItem.IN_STOCK_FILTER, part_id__in=self.part_ids)
+            .select_related("part", "location").order_by("part_id", "pk")
+        )
+        self.in_stock_ids = {item.pk for item in self.items}
+        reels = FilamentReel.objects.filter(status=FilamentReel.Status.ACTIVE).select_related(
+            "stock_item__part", "stock_item__location",
+        )
+        self.reels = [
+            reel for reel in reels
+            if (reel.stock_item.part_id if reel.stock_item else reel.part_pk) in self.part_ids
+        ]
+        self.reel_by_item = {reel.stock_item_id: reel for reel in self.reels if reel.stock_item_id}
+        reel_ids = [reel.pk for reel in self.reels]
+        self.readings = defaultdict(list)
+        for reading in RemainingReading.objects.filter(reel_id__in=reel_ids).order_by("pk"):
+            self.readings[reading.reel_id].append(reading)
+        self.dismissals = defaultdict(list)
+        for dismissal in LowAlertDismissal.objects.filter(reel_id__in=reel_ids).order_by("pk"):
+            self.dismissals[dismissal.reel_id].append(dismissal)
+        self.exceptions = {
+            reel.pk: reel_exceptions(reel, reel.stock_item, scope.opened_ids, reel.stock_item_id in self.in_stock_ids)
+            for reel in self.reels
+        }
+        self.on_order = dict(
+            Part.objects.filter(pk__in=self.part_ids)
+            .annotate(on_order=annotate_on_order_quantity()).values_list("pk", "on_order")
+        )
+        self.retirements = []
+        if start is not None:
+            low, high = local_bounds(start, end)
+            self.retirements = list(ReelRetirement.objects.filter(
+                part_pk__in=self.part_ids, retired_at__gte=low, retired_at__lt=high, reversal__isnull=True,
+            ))
+
+    def kind(self, part_id):
+        return "spool" if part_id in self.spools else "refill"
+
+    def alert(self, reel):
+        return alert_state(self.readings[reel.pk], self.dismissals[reel.pk], self.scope.low_percent)
+
+    def item_state(self, item):
+        reel = self.reel_by_item.get(item.pk)
+        if reel is not None and any(p["code"] == "moved" for p in self.exceptions[reel.pk]):
+            return "exception"
+        if self.scope.is_opened(item.location_id):
+            return "opened"
+        if item.location_id is None:
+            return "unlocated"
+        return "sealed"
+
+
+def forecast(bucket, covered_days, cover_threshold, include_on_order):
+    if not bucket["comparable"]:
+        return None
+    on_hand = bucket["_available"]
+    consumed = bucket["consumed"]["quantity"]
+    burn = consumed / covered_days if covered_days else None
+
+    def cover(available):
+        if not burn:
+            return None
+        return available / burn
+
+    without_order = cover(on_hand)
+    with_order = cover(on_hand + bucket["on_order"])
+    active = with_order if include_on_order else without_order
+    reorder_without = without_order is not None and without_order < cover_threshold
+    reorder_with = with_order is not None and with_order < cover_threshold
+    if not covered_days:
+        state = "no_history"
+    elif not consumed:
+        state = "no_usage"
+    else:
+        state = "rate"
+    return {
+        "state": state,
+        "available": num(on_hand),
+        "available_with_order": num(on_hand + bucket["on_order"]),
+        "estimated_reels": bucket["_estimated"],
+        "nominal_reels": bucket["_nominal"],
+        "burn_per_day": num(round(burn, 5)) if burn is not None else None,
+        "burn_per_month": num(round(burn * DAYS_PER_MONTH, 3)) if burn is not None else None,
+        "cover_days": num(round(active, 1)) if active is not None else None,
+        "cover_days_without_order": num(round(without_order, 1)) if without_order is not None else None,
+        "cover_days_with_order": num(round(with_order, 1)) if with_order is not None else None,
+        "reorder": reorder_with if include_on_order else reorder_without,
+        "on_order_changed": reorder_with != reorder_without,
+        "preliminary": covered_days < PRELIMINARY_DAYS,
+        "_cover": active,
+        "_burn": burn,
+    }
+
+
+def serialize_bucket(bucket):
+    out = {}
+    for key, value in bucket.items():
+        if key.startswith("_"):
+            continue
+        if isinstance(value, dict):
+            out[key] = {k: num(v) if isinstance(v, Decimal) else v for k, v in value.items()}
+        else:
+            out[key] = num(value) if isinstance(value, Decimal) else value
+    return out
+
+
+def below_minimum(index, members):
+    flagged = []
+    for pk in members:
+        minimum = index.parts[pk]["minimum_stock"] or 0
+        if minimum > 0:
+            stock = Part.objects.get(pk=pk).get_stock_count()
+            if stock < minimum:
+                flagged.append({"pk": pk, "name": index.parts[pk]["name"], "minimum": num(minimum), "stock": num(stock)})
+    return flagged
+
+
+def build_group(head, members, index, snapshot, covered_days, scope, include_on_order):
+    buckets = {}
+
+    def bucket_for(unit):
+        key = unit_key(unit)
+        if key not in buckets:
+            buckets[key] = new_bucket(key)
+        return buckets[key]
+
+    member_set = set(members)
+    in_stock_total = zero()
+    for item in snapshot.items:
+        if item.part_id not in member_set:
+            continue
+        bucket = bucket_for(item.part.units)
+        kind = snapshot.kind(item.part_id)
+        state = snapshot.item_state(item)
+        reel = snapshot.reel_by_item.get(item.pk)
+        in_stock_total += item.quantity
+        if state == "exception":
+            bucket["exceptions"]["quantity"] += item.quantity
+            continue
+        segment = bucket[state]
+        segment["quantity"] += item.quantity
+        segment["entries"] += 1
+        if state == "unlocated":
+            continue
+        segment[kind] += item.quantity
+        if state == "sealed":
+            bucket["_available"] += item.quantity
+            continue
+        segment["identified" if reel else "unidentified"] += 1
+        if reel and snapshot.exceptions[reel.pk]:
+            continue
+        readings = snapshot.readings[reel.pk] if reel else []
+        if readings:
+            bucket["_available"] += readings[-1].fraction * reel.registered_quantity
+            bucket["_estimated"] += 1
+        else:
+            bucket["_available"] += item.quantity
+            bucket["_nominal"] += 1
+
+    exception_reels = low_alerts = 0
+    for reel in snapshot.reels:
+        part_id = reel.stock_item.part_id if reel.stock_item else reel.part_pk
+        if part_id not in member_set:
+            continue
+        if snapshot.exceptions[reel.pk]:
+            exception_reels += 1
+            bucket_for(reel.stock_item.part.units if reel.stock_item else reel.unit)["exceptions"]["reels"] += 1
+        if snapshot.alert(reel) == "open":
+            low_alerts += 1
+
+    for pk in members:
+        quantity = snapshot.on_order.get(pk) or zero()
+        if quantity > 0:
+            bucket_for(index.parts[pk]["units"])["on_order"] += quantity
+
+    for record in snapshot.retirements:
+        if record.part_pk not in member_set:
+            continue
+        bucket = bucket_for(record.unit)
+        if record.reason == ReelRetirement.Reason.CONSUMED:
+            bucket["consumed"]["quantity"] += record.quantity
+            bucket["consumed"]["reels"] += 1
+            bucket["consumed"][record.kind] += 1
+        else:
+            bucket["retired_other"][record.reason] += 1
+
+    ordered = sorted(buckets.values(), key=lambda b: (not b["comparable"], b["unit"] != "kg", b["unit"]))
+    results = []
+    for bucket in ordered:
+        bucket_forecast = forecast(bucket, covered_days, scope.cover_days, include_on_order)
+        payload = serialize_bucket(bucket)
+        payload["forecast"] = {k: v for k, v in bucket_forecast.items() if not k.startswith("_")} if bucket_forecast else None
+        payload["_forecast"] = bucket_forecast
+        results.append(payload)
+
+    minimum = below_minimum(index, members)
+    forecasts = [b["_forecast"] for b in results if b["_forecast"]]
+    head_row = index.parts[head]
+    group = {
+        "key": head,
+        "head": {
+            "pk": head, "name": head_row["name"], "IPN": head_row["IPN"] or "",
+            "is_template": head_row["is_template"], "active": head_row["active"],
+        },
+        "variants": len(members) - 1,
+        "full_group": len(members) > 1,
+        "buckets": results,
+        "below_minimum": minimum,
+        "exception_reels": exception_reels,
+        "low_alerts": low_alerts,
+        "reorder_cover": any(f["reorder"] for f in forecasts),
+        "reorder_minimum": bool(minimum),
+        "on_order_changed": any(f["on_order_changed"] for f in forecasts),
+    }
+    group["reorder"] = group["reorder_cover"] or group["reorder_minimum"]
+    covers = [f["_cover"] for f in forecasts if f["_cover"] is not None]
+    burns = {b["unit"]: b["_forecast"]["_burn"] for b in results if b["_forecast"] and b["_forecast"]["_burn"]}
+    group["_sort"] = {
+        "cover": min(covers) if covers else None,
+        "burn": burns.get("kg", burns.get("count")),
+        "usage": sum(b["consumed"]["reels"] for b in results),
+        "usage_qty": sum((Decimal(b["consumed"]["quantity"]) for b in results if b["unit"] == "kg"), zero()),
+        "stock": in_stock_total,
+        "name": head_row["name"].lower(),
+        "IPN": (head_row["IPN"] or "").lower(),
+        "created": head_row["creation_date"] or date.min,
+    }
+    for bucket in results:
+        del bucket["_forecast"]
+    return group
+
+
+def sort_groups(groups, ordering):
+    def tie(group):
+        return (group["_sort"]["name"], group["key"])
+
+    descending = ordering.startswith("-")
+    field = ordering.lstrip("-")
+    if field == "urgency":
+        def key(group):
+            cover = group["_sort"]["cover"]
+            return (not group["reorder"], cover is None, cover if cover is not None else 0, tie(group))
+        return sorted(groups, key=key)
+    if field in ("usage", "burn"):
+        def key(group):
+            if field == "usage":
+                return (-group["_sort"]["usage"], -group["_sort"]["usage_qty"], tie(group))
+            burn = group["_sort"]["burn"]
+            return (burn is None, -(burn or 0), tie(group))
+        return sorted(groups, key=key)
+    fields = {"name": "name", "IPN": "IPN", "in_stock": "stock", "creation_date": "created"}
+    groups = sorted(groups, key=tie)
+    return sorted(groups, key=lambda group: group["_sort"][fields[field]], reverse=descending)
+
+
+def summary(request, scope, params, panel_category, include_on_order):
+    ordering = params.get("ordering") or "urgency"
+    if ordering not in ORDERINGS:
+        raise ValidationError({"ordering": "Choose a supported sort order."})
+    try:
+        limit = min(max(int(params.get("limit", 25)), 1), MAX_PAGE)
+        offset = max(int(params.get("offset", 0)), 0)
+    except ValueError:
+        raise ValidationError({"limit": "Use numeric paging values."})
+    start, end = date_range(params)
+    tracked, covered_days = coverage(start, end)
+
+    index = PartIndex(scope)
+    candidates = candidate_part_ids(request, scope, params, panel_category) & index.parts.keys()
+    heads = sorted({index.head(pk) for pk in candidates})
+    members = {head: index.members(head) for head in heads}
+    snapshot = Snapshot(scope, {pk for group in members.values() for pk in group}, start, end)
+    groups = [build_group(head, members[head], index, snapshot, covered_days, scope, include_on_order) for head in heads]
+    groups = sort_groups(groups, ordering)
+    page = groups[offset:offset + limit]
+    images = thumbnails({pk for group in page for pk in members[group["key"]]})
+    for group in page:
+        del group["_sort"]
+        group["head"]["thumbnail"] = group_thumbnail(members[group["key"]], images)
+    return {
+        "count": len(groups),
+        "results": page,
+        "range": {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "days": (end - start).days + 1,
+            "covered_days": covered_days,
+            "tracking_start": tracked.isoformat() if tracked else None,
+            "preliminary": covered_days < PRELIMINARY_DAYS,
+        },
+        "ordering": ordering,
+        "include_on_order": include_on_order,
+        "cover_threshold": scope.cover_days,
+        "low_percent": scope.low_percent,
+        "reorder_count": sum(1 for group in groups if group["reorder"]),
+    }
+
+
+def thumbnails(pks):
+    """Thumbnail URL per part pk; parts without an image are omitted."""
+    result = {}
+    for part in Part.objects.filter(pk__in=pks).exclude(image="").exclude(image__isnull=True).only("pk", "image"):
+        try:
+            result[part.pk] = part.get_thumbnail_url()
+        except Exception:  # noqa: BLE001 - a broken image file must not break the dashboard
+            continue
+    return result
+
+
+def group_thumbnail(members, images):
+    """The first image in the group, preferring the head, so templates without a photo still show a variant's."""
+    return next((images[pk] for pk in members if pk in images), None)
+
+
+# ── Detail payloads ──────────────────────────────────────────────────────────
+
+def stamp(value):
+    return value.isoformat() if value else None
+
+
+def reading_payload(reading):
+    if reading is None:
+        return None
+    return {
+        "mode": reading.mode,
+        "value": num(reading.entered_value),
+        "percent": num(round(reading.fraction * 100, 1)),
+        "recorded_at": stamp(reading.recorded_at),
+        "recorded_by": reading.recorded_by_name,
+    }
+
+
+def retirement_payload(record):
+    reversal = getattr(record, "reversal", None) if hasattr(record, "reversal") else None
+    return {
+        "id": record.pk,
+        "code": record.reel.code,
+        "rfid_uuid": None,
+        "reason": record.reason,
+        "reason_label": record.get_reason_display(),
+        "note": record.note,
+        "quantity": num(record.quantity),
+        "unit": record.unit,
+        "kind": record.kind,
+        "part": {"pk": record.part_pk, "name": record.part_name, "exists": record.part_id is not None},
+        "stock_item": record.stock_item_pk,
+        "stock_exists": record.stock_item_id is not None,
+        "location": record.location_name,
+        "retired_at": stamp(record.retired_at),
+        "retired_by": record.retired_by_name,
+        "source": record.source,
+        "counts_as_usage": record.reason == ReelRetirement.Reason.CONSUMED and reversal is None,
+        "reversal": {
+            "reversed_at": stamp(reversal.reversed_at),
+            "reversed_by": reversal.reversed_by_name,
+            "reason": reversal.reason,
+            "stock_item": reversal.stock_item_pk,
+            "replacement": reversal.replacement,
+        } if reversal else None,
+    }
+
+
+def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None, history=False):
+    item = reel.stock_item
+    if available is None:
+        available = item is not None and StockItem.objects.filter(StockItem.IN_STOCK_FILTER, pk=item.pk).exists()
+    if readings is None:
+        readings = list(reel.readings.order_by("pk"))
+    if dismissals is None:
+        dismissals = list(reel.dismissals.order_by("pk"))
+    active = reel.status == FilamentReel.Status.ACTIVE
+    payload = {
+        "code": reel.code,
+        "rfid_uuid": None,
+        "status": reel.status,
+        "status_label": reel.get_status_display(),
+        "kind": reel.kind,
+        "origin": reel.get_origin_display(),
+        "part": {"pk": reel.part_pk, "name": reel.part_name, "exists": reel.part_id is not None},
+        "unit": reel.unit,
+        "unit_bucket": unit_key(reel.unit),
+        "registered_quantity": num(reel.registered_quantity),
+        "registered_at": stamp(reel.registered_at),
+        "registered_by": reel.registered_by_name,
+        "location": reel.location_name,
+        "stock": {
+            "pk": item.pk,
+            "quantity": num(item.quantity),
+            "location": location_name(item.location),
+            "location_pk": item.location_id,
+            "in_stock": available,
+            "allocated": item.is_allocated() if available else False,
+        } if item else None,
+        "stock_item_pk": reel.stock_item_pk,
+        "exceptions": reel_exceptions(reel, item, scope.opened_ids, available) if active else [],
+        "reading_mode": reading_mode(reel),
+        "latest_reading": reading_payload(readings[-1] if readings else None),
+        "alert": alert_state(readings, dismissals, scope.low_percent) if active else "closed",
+    }
+    if history:
+        payload["retirements"] = [
+            retirement_payload(record)
+            for record in reel.retirements.select_related("reel", "reversal").order_by("-retired_at", "-pk")
+        ]
+        payload["events"] = [
+            {
+                "action": event.action,
+                "label": event.get_action_display(),
+                "at": stamp(event.created_at),
+                "by": event.user_name,
+                "source": event.source,
+                "reason": event.reason,
+            }
+            for event in reel.events.order_by("-created_at", "-pk")[:HISTORY_LIMIT]
+        ]
+    return payload
+
+
+def reel_in_scope(reel, scope):
+    if reel.stock_item is not None:
+        return scope.part_in_scope(reel.stock_item.part)
+    return Part.objects.filter(pk=reel.part_pk, category__in=scope.category_ids).exists() or reel.part_id is None
+
+
+def lineage_thumbnail(pk):
+    """Image of the part, or of the nearest template above it (variants often have no image of their own)."""
+    chain = []
+    while pk and pk not in chain:
+        chain.append(pk)
+        pk = Part.objects.filter(pk=pk).values_list("variant_of_id", flat=True).first()
+    images = thumbnails(chain) if chain else {}
+    return next((images[pk] for pk in chain if pk in images), None)
+
+
+def lookup(scope, code):
+    from .reels import normalize_code
+
+    canonical = normalize_code(code)
+    reel = FilamentReel.objects.select_related("stock_item__part", "stock_item__location").filter(code=canonical).first() if canonical else None
+    if reel is None or not reel_in_scope(reel, scope):
+        raise NotFound("No filament reel has that ID.")
+    payload = reel_payload(reel, scope, history=True)
+    payload["thumbnail"] = lineage_thumbnail(reel.part_pk)
+    return payload
+
+
+def group_detail(scope, head):
+    index = PartIndex(scope)
+    if head not in index.parts or index.head(head) != head:
+        raise NotFound("That filament group is not in the filament category.")
+    members = index.members(head)
+    snapshot = Snapshot(scope, members)
+    spools = snapshot.spools
+    images = thumbnails(members)
+    parts = [
+        {
+            "pk": pk,
+            "name": index.parts[pk]["name"],
+            "IPN": index.parts[pk]["IPN"] or "",
+            "kind": "spool" if pk in spools else "refill",
+            "unit": index.parts[pk]["units"] or "",
+            "unit_bucket": unit_key(index.parts[pk]["units"]),
+            "is_template": index.parts[pk]["is_template"],
+            "on_order": num(snapshot.on_order.get(pk) or 0),
+            "minimum_stock": num(index.parts[pk]["minimum_stock"] or 0),
+            "thumbnail": images.get(pk) or group_thumbnail(members, images),
+        }
+        for pk in members
+    ]
+    stock = []
+    for item in snapshot.items:
+        reel = snapshot.reel_by_item.get(item.pk)
+        stock.append({
+            "pk": item.pk,
+            "part": item.part_id,
+            "part_name": item.part.full_name,
+            "kind": snapshot.kind(item.part_id),
+            "unit": item.part.units or "",
+            "unit_bucket": unit_key(item.part.units),
+            "quantity": num(item.quantity),
+            "unallocated": num(item.unallocated_quantity()),
+            "serialized": item.serialized,
+            "location": location_name(item.location),
+            "location_pk": item.location_id,
+            "state": snapshot.item_state(item),
+            "reel": reel_payload(
+                reel, scope, available=True, readings=snapshot.readings[reel.pk], dismissals=snapshot.dismissals[reel.pk],
+            ) if reel else None,
+        })
+    missing = [
+        reel_payload(reel, scope, available=False, readings=snapshot.readings[reel.pk], dismissals=snapshot.dismissals[reel.pk])
+        for reel in snapshot.reels if reel.stock_item_id not in snapshot.in_stock_ids
+    ]
+    history = ReelRetirement.objects.filter(part_pk__in=members).select_related("reel", "reversal").order_by("-retired_at", "-pk")
+    return {
+        "head": head,
+        "name": index.parts[head]["name"],
+        "thumbnail": group_thumbnail(members, images),
+        "parts": parts,
+        "stock": stock,
+        "unavailable_reels": missing,
+        "retirements": [retirement_payload(record) for record in history[:HISTORY_LIMIT]],
+    }
+
+
+def attention(scope):
+    """Active reels with stock exceptions, and open low-remaining alerts, across the filament scope."""
+    index = PartIndex(scope)
+    snapshot = Snapshot(scope, index.parts.keys())
+    exceptions = []
+    low = []
+    for reel in snapshot.reels:
+        payload = None
+        if snapshot.exceptions[reel.pk]:
+            payload = reel_payload(reel, scope, available=reel.stock_item_id in snapshot.in_stock_ids,
+                                   readings=snapshot.readings[reel.pk], dismissals=snapshot.dismissals[reel.pk])
+            exceptions.append(payload)
+        if snapshot.alert(reel) == "open":
+            low.append(payload or reel_payload(reel, scope, available=reel.stock_item_id in snapshot.in_stock_ids,
+                                               readings=snapshot.readings[reel.pk], dismissals=snapshot.dismissals[reel.pk]))
+    exceptions.sort(key=lambda reel: reel["code"])
+    low.sort(key=lambda reel: (Decimal(reel["latest_reading"]["percent"]), reel["code"]))
+    return {"exceptions": exceptions, "low_alerts": low, "low_percent": scope.low_percent}
+
+
+def opened_locations(scope):
+    locations = StockLocation.objects.filter(pk__in=scope.opened_ids, structural=False).order_by("pathstring")
+    return [{"pk": location.pk, "name": location_name(location)} for location in locations]

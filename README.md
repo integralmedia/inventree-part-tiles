@@ -1,6 +1,6 @@
 # inventree-part-tiles
 
-An [InvenTree](https://inventree.org) plugin that adds a large-tile gallery view panel to part categories.
+An [InvenTree](https://inventree.org) plugin that adds a large-tile gallery view panel to part categories, plus a **Filament Dashboard** panel for tracking filament stock, reel IDs, burn rate and reorders.
 
 ![Tile View Screenshot](https://raw.githubusercontent.com/integralmedia/inventree-part-tiles/main/docs/screenshot.png)
 
@@ -65,6 +65,23 @@ docker exec inventree-server invoke static
 
 The **Tile View** panel will now appear on all Part Category pages.
 
+### Step 6 — Enable the Filament Dashboard (optional)
+
+The Filament Dashboard stores reel IDs and history in its own database tables, so it needs InvenTree's app integration:
+
+1. Go to **Settings → Plugin Settings** and turn on **Enable app integration** (and **Enable URL integration** if it is not already on).
+2. Restart the server, then apply the plugin migrations:
+
+```bash
+docker restart inventree-server
+docker exec inventree-server invoke migrate
+docker restart inventree-worker
+```
+
+3. Open the **Part Tile View** plugin settings and check **Filament category**, **Opened filament location**, **Reorder cover (days)** and **Low reel alert (%)**.
+
+Until app integration is on and the migrations are applied, the panel shows a short message explaining what to enable instead of data.
+
 ---
 
 ## Updating
@@ -76,6 +93,7 @@ git -C /path/to/inventree/data/inventree-data/inventree-part-tiles pull
 
 docker exec inventree-server pip install --upgrade /home/inventree/data/inventree-part-tiles
 docker restart inventree-server
+docker exec inventree-server invoke migrate
 docker exec inventree-server invoke static
 docker restart inventree-worker
 ```
@@ -214,6 +232,48 @@ Parameter values are fetched once and cached for the session — switching a par
 ### Infinite Scroll
 
 In normal (non-grouped) mode, parts load 48 at a time. As you scroll toward the bottom, the next page is fetched automatically. A status bar above the grid shows how many parts are currently visible out of the total matching the current search and filters.
+
+### Filament Dashboard
+
+The **Filament Dashboard** panel appears on the configured filament category and its subcategories. It shows one card per filament (variant templates are grouped, like **Group Variants**). Each card has the part image on the left and all information to the right. It uses the same search, **Filters** and **Categories** menus as the Tile View. Sort by reorder urgency, most used, highest burn rate or name. The period menu offers the last 30, 90, 180 or 365 days, or a custom range. Your choices are saved to your account. Press **?** in the toolbar for a short guide.
+
+The chips above the list count filaments, filaments to reorder, reels almost empty and reels to review. Click the last two to see those reels with a button to deal with each one.
+
+Each card shows:
+
+- **On hand**, **Used** (in the selected period), **Burn rate**, **Cover** (days until stock runs out at that rate) and **On order**.
+- One bar per unit (kg, g, count): used (gray), opened (blue), sealed (green), no location (yellow), needs review (orange) and on order (striped violet). The legend lists only the parts that are present.
+- Up to two hints that say what to do next, such as reorder, assign IDs or review a reel.
+
+A filament is flagged **Reorder** when its cover is below **Reorder cover (days)** or any variant is below its InvenTree minimum stock. Turn on **Count on-order** to include open purchase orders when calculating cover. **Preliminary** means fewer than 30 days of reel history in the selected period.
+
+Stock is classified by location: anything under **Opened filament location** is opened, anything in another location is sealed, and stock without a location has no location. The **With Spool** checkbox parameter marks spools; anything else counts as a refill.
+
+#### Reel IDs
+
+Every opened spool or refill gets a 4-character reel ID such as `M2SX` or `8AG3`. IDs use `A–Z` and `2–9`, leaving out `I`, `O`, `0` and `1` so they are easy to read and type, and they are never reused.
+
+Press **Open reel** on a card. The dialog asks for:
+
+1. Which package to open.
+2. Where it goes (one of your opened locations; the last one is remembered).
+3. The reel ID: generate one, or type the ID already printed on your label.
+
+The confirmation screen shows the ID in large type to write on the spool. Choose **Open another** to continue with the next package.
+
+Click **Reels & stock** on a card to see its stock in sections:
+
+- **In use** — each reel's ID, location, opened date and remaining amount, with **Remaining**, **Retire** and a **⋯** menu (details and history, copy ID, dismiss alert, and staff-only **Relink** and **Void ID**).
+- **Needs review** — reels whose stock item was changed outside the dashboard (moved, quantity or part changed, depleted, unavailable or deleted).
+- **Opened without an ID** — press **Assign ID** for stock that was opened before reel tracking.
+- **Sealed** (with **Open**), **No location** and **On order**.
+- **Retired reels** — staff can **Reverse** a retirement.
+
+**Remaining** records an estimate in kg or percent; reels at or below **Low reel alert (%)** count as almost empty. **Retire** marks a reel fully consumed (counts as usage), damaged/unusable or other, and removes its stock. Leave the stock quantity at its nominal package amount (for example 1 kg) until the reel is retired. Burn rate is calculated only from fully consumed retirements recorded by the dashboard.
+
+Type an ID in the **Reel ID** box in the toolbar to see any reel, including retired ones, with its full history.
+
+Each reel shows **Bambu RFID: Not linked yet**. That is where a future RFID reader or Bambu Lab printer integration will show the spool's tag UUID; nothing reads tags yet.
 
 ---
 

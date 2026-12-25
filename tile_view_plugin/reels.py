@@ -1,0 +1,529 @@
+"""Filament reel lifecycle services.
+
+These functions are independent of HTTP so that a future, authorized RFID or printer
+integration can call the same workflows with its own ``source`` value. Every mutation runs
+in one transaction, locks the rows it changes and re-validates them under the lock.
+"""
+
+import secrets
+from decimal import Decimal, InvalidOperation
+
+from django.db import IntegrityError, transaction
+from rest_framework import status
+from rest_framework.exceptions import APIException, NotFound, ValidationError
+
+from stock.models import StockItem, StockLocation
+
+from .models import (
+    CODE_ALPHABET,
+    CODE_LENGTH,
+    FilamentReel,
+    Kind,
+    LowAlertDismissal,
+    ReelEvent,
+    ReelRetirement,
+    RemainingReading,
+    RetirementReversal,
+)
+from .scope import spool_part_ids, unit_key
+
+CODE_ATTEMPTS = 20
+FRACTION_PLACES = Decimal("0.00001")
+
+
+class ReelConflict(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = "The stock changed since it was loaded. Refresh and try again."
+    default_code = "conflict"
+
+
+def num(value):
+    if value is None:
+        return None
+    value = Decimal(value)
+    return format(value.normalize(), "f") if value else "0"
+
+
+def user_name(user):
+    return getattr(user, "username", "") or ""
+
+
+def normalize_code(value):
+    """Trim and uppercase an ASCII reel ID. Returns None if it can never be valid."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value.isascii():
+        return None
+    value = value.upper()
+    if len(value) != CODE_LENGTH or any(char not in CODE_ALPHABET for char in value):
+        return None
+    return value
+
+
+def generate_code():
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
+
+
+def parse_decimal(value, field):
+    try:
+        result = Decimal(str(value).strip())
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValidationError({field: "Enter a number."})
+    if not result.is_finite():
+        raise ValidationError({field: "Enter a number."})
+    return result
+
+
+def require_text(value, field, message="Enter a reason."):
+    value = (value or "").strip() if isinstance(value, str) else ""
+    if not value:
+        raise ValidationError({field: message})
+    return value
+
+
+def lock_item(pk):
+    if pk is None:
+        return None
+    return StockItem.objects.select_for_update(of=("self",)).select_related("part", "location").filter(pk=pk).first()
+
+
+def lock_reel(code):
+    canonical = normalize_code(code)
+    reel = FilamentReel.objects.select_for_update().filter(code=canonical).first() if canonical else None
+    if reel is None:
+        raise NotFound("No filament reel has that ID.")
+    return reel
+
+
+def in_stock(item):
+    return item is not None and StockItem.objects.filter(StockItem.IN_STOCK_FILTER, pk=item.pk).exists()
+
+
+def kind_of(part_id):
+    return Kind.SPOOL if part_id in spool_part_ids([part_id]) else Kind.REFILL
+
+
+def location_name(location):
+    return (location.pathstring or location.name)[:250] if location else ""
+
+
+def item_snapshot(item):
+    if item is None:
+        return {}
+    return {
+        "stock_item": item.pk,
+        "part": item.part_id,
+        "quantity": num(item.quantity),
+        "unit": item.part.units or "",
+        "location": item.location_id,
+    }
+
+
+def reel_snapshot(reel):
+    return {
+        "status": reel.status,
+        "stock_item": reel.stock_item_pk,
+        "part": reel.part_pk,
+        "part_name": reel.part_name,
+        "kind": reel.kind,
+        "unit": reel.unit,
+        "registered_quantity": num(reel.registered_quantity),
+        "location": reel.location_pk,
+    }
+
+
+def record_event(reel, action, user, *, source="dashboard", reason="", before=None, after=None):
+    return ReelEvent.objects.create(
+        reel=reel, action=action, user=user, user_name=user_name(user), source=source,
+        reason=reason, before=before or {}, after=after or {},
+    )
+
+
+def reel_exceptions(reel, item, opened_ids, available):
+    """Describe how an active reel's stock diverged from its registration.
+
+    Native edits, splits, merges and deletions never imply consumption, so they are
+    reported for review instead of being treated as usage.
+    """
+    if item is None:
+        return [{"code": "missing", "label": "Stock item no longer exists", "recorded": num(reel.registered_quantity), "live": None}]
+    problems = []
+    if item.quantity <= 0:
+        problems.append({"code": "depleted", "label": "Stock item is depleted", "recorded": num(reel.registered_quantity), "live": num(item.quantity)})
+    elif not available:
+        problems.append({"code": "unavailable", "label": "Stock item is not available", "recorded": None, "live": None})
+    if item.part_id != reel.part_pk:
+        problems.append({"code": "part_changed", "label": "Stock part changed", "recorded": reel.part_name, "live": item.part.full_name})
+    elif (item.part.units or "") != reel.unit:
+        problems.append({"code": "unit_changed", "label": "Stock unit changed", "recorded": reel.unit or "unspecified", "live": item.part.units or "unspecified"})
+    if item.quantity > 0 and item.quantity != reel.registered_quantity:
+        problems.append({"code": "quantity_changed", "label": "Stock quantity changed", "recorded": num(reel.registered_quantity), "live": num(item.quantity)})
+    if item.location_id not in opened_ids:
+        problems.append({"code": "moved", "label": "Moved outside the opened location", "recorded": reel.location_name, "live": location_name(item.location) or "No location"})
+    return problems
+
+
+def _check_filament_item(scope, item):
+    if item is None:
+        raise NotFound("That stock item no longer exists.")
+    if not scope.part_in_scope(item.part):
+        raise ValidationError({"stock_item": "That stock item is not filament in the configured category."})
+    if item.serialized:
+        raise ValidationError({"stock_item": "Serialized stock is not supported for filament reels."})
+    if not in_stock(item):
+        raise ValidationError({"stock_item": "That stock item is not available in stock."})
+
+
+def _check_expected(item, expected_quantity, expected_location=None, check_location=False):
+    if expected_quantity is None:
+        raise ValidationError({"expected_quantity": "Include the stock quantity you confirmed."})
+    if parse_decimal(expected_quantity, "expected_quantity") != item.quantity:
+        raise ReelConflict(f"The stock quantity changed to {num(item.quantity)}. Refresh and try again.")
+    if check_location and expected_location != item.location_id:
+        raise ReelConflict("The stock was moved since it was loaded. Refresh and try again.")
+
+
+def _check_no_active_reel(item, exclude=None):
+    reels = FilamentReel.objects.filter(stock_item=item, status=FilamentReel.Status.ACTIVE)
+    if exclude is not None:
+        reels = reels.exclude(pk=exclude.pk)
+    existing = reels.first()
+    if existing is not None:
+        raise ReelConflict(f"That stock item already has reel ID {existing.code}.")
+
+
+def _create_reel(item, user, origin, code, source):
+    fields = {
+        "stock_item": item,
+        "stock_item_pk": item.pk,
+        "part": item.part,
+        "part_pk": item.part_id,
+        "part_name": item.part.full_name[:250],
+        "kind": kind_of(item.part_id),
+        "unit": item.part.units or "",
+        "registered_quantity": item.quantity,
+        "location_pk": item.location_id,
+        "location_name": location_name(item.location),
+        "origin": origin,
+        "source": source,
+        "registered_by": user,
+        "registered_by_name": user_name(user),
+    }
+    if code not in (None, ""):
+        canonical = normalize_code(code)
+        if canonical is None:
+            raise ValidationError({"code": f"Use exactly {CODE_LENGTH} characters from {CODE_ALPHABET}."})
+        candidates = [canonical]
+    else:
+        candidates = (generate_code() for _ in range(CODE_ATTEMPTS))
+
+    for candidate in candidates:
+        if FilamentReel.objects.filter(code=candidate).exists():
+            if code:
+                raise ValidationError({"code": f"Reel ID {candidate} is already in use. IDs are never reused."})
+            continue
+        try:
+            with transaction.atomic():
+                return FilamentReel.objects.create(code=candidate, **fields)
+        except IntegrityError:
+            if not FilamentReel.objects.filter(code=candidate).exists():
+                raise ReelConflict("That stock item was identified by another request. Refresh and try again.")
+            if code:
+                raise ValidationError({"code": f"Reel ID {candidate} is already in use. IDs are never reused."})
+    raise ReelConflict("Could not allocate an unused reel ID. Try again, or enter a custom ID.")
+
+
+@transaction.atomic
+def open_reel(scope, user, *, stock_item, location, expected_quantity, confirm_single, quantity=None,
+              code=None, source="dashboard"):
+    """Move one sealed package into the opened tree and give it a reel ID."""
+    if confirm_single is not True:
+        raise ValidationError({"confirm_single": "Confirm that you are opening one physical spool or refill."})
+    item = lock_item(stock_item)
+    _check_filament_item(scope, item)
+    if item.location_id is None or scope.is_opened(item.location_id):
+        raise ValidationError({"stock_item": "Only sealed stock with a location outside the opened location can be opened."})
+    _check_no_active_reel(item)
+    _check_expected(item, expected_quantity)
+
+    destination = StockLocation.objects.filter(pk=location).first()
+    if destination is None or not scope.is_opened(destination.pk):
+        raise ValidationError({"location": "Choose a location inside the opened filament location."})
+    if destination.structural:
+        raise ValidationError({"location": "Structural locations cannot hold stock. Choose another location."})
+
+    if unit_key(item.part.units) == "count":
+        if quantity not in (None, "") and parse_decimal(quantity, "quantity") != 1:
+            raise ValidationError({"quantity": "Each-tracked stock opens one unit at a time."})
+        amount = Decimal(1)
+    else:
+        if quantity in (None, ""):
+            raise ValidationError({"quantity": "Enter the stock quantity that belongs to this one package."})
+        amount = parse_decimal(quantity, "quantity")
+    if amount <= 0:
+        raise ValidationError({"quantity": "Enter a quantity greater than zero."})
+    if amount > item.quantity:
+        raise ValidationError({"quantity": f"Only {num(item.quantity)} is in stock."})
+    if amount > item.unallocated_quantity():
+        raise ValidationError({"quantity": "Part of this stock is allocated. Only unallocated stock can be opened."})
+
+    before = item_snapshot(item)
+    notes = "Opened filament reel"
+    if amount < item.quantity:
+        opened = item.splitStock(amount, destination, user, notes=notes)
+        if opened is None:
+            raise ReelConflict("InvenTree could not split this stock item.")
+    else:
+        if not item.move(destination, notes, user):
+            raise ReelConflict("InvenTree could not move this stock item.")
+        opened = item
+    opened = lock_item(opened.pk)
+    if opened is None or opened.location_id != destination.pk or opened.quantity != amount:
+        raise ReelConflict("The opened stock did not match the request. Nothing was changed.")
+
+    reel = _create_reel(opened, user, FilamentReel.Origin.OPENED, code, source)
+    record_event(reel, ReelEvent.Action.OPENED, user, source=source,
+                 before=before, after=reel_snapshot(reel))
+    return reel
+
+
+@transaction.atomic
+def register_reel(scope, user, *, stock_item, expected_quantity, confirm_single, code=None, source="dashboard"):
+    """Identify an already-opened package without moving or consuming it."""
+    if confirm_single is not True:
+        raise ValidationError({"confirm_single": "Confirm that this stock entry is one physical spool or refill."})
+    item = lock_item(stock_item)
+    _check_filament_item(scope, item)
+    if not scope.is_opened(item.location_id):
+        raise ValidationError({"stock_item": "Only stock inside the opened filament location can be registered."})
+    _check_no_active_reel(item)
+    _check_expected(item, expected_quantity)
+    reel = _create_reel(item, user, FilamentReel.Origin.REGISTERED, code, source)
+    record_event(reel, ReelEvent.Action.REGISTERED, user, source=source, after=reel_snapshot(reel))
+    return reel
+
+
+@transaction.atomic
+def retire_reel(scope, user, *, code, reason, expected_quantity, expected_location, note="", source="dashboard"):
+    """Remove an opened reel's whole recorded stock through InvenTree and record why."""
+    if reason not in ReelRetirement.Reason.values:
+        raise ValidationError({"reason": "Choose Fully consumed, Damaged/unusable or Other."})
+    note = (note or "").strip() if isinstance(note, str) else ""
+    if reason == ReelRetirement.Reason.OTHER and not note:
+        raise ValidationError({"note": "Add a note when the reason is Other."})
+
+    reel = lock_reel(code)
+    if reel.status != FilamentReel.Status.ACTIVE:
+        raise ReelConflict(f"Reel {reel.code} is already {reel.get_status_display().lower()}.")
+    item = lock_item(reel.stock_item_id)
+    problems = reel_exceptions(reel, item, scope.opened_ids, in_stock(item))
+    if problems:
+        raise ReelConflict("Resolve this reel's stock exceptions first: " + "; ".join(p["label"] for p in problems) + ".")
+    _check_filament_item(scope, item)
+    _check_expected(item, expected_quantity, expected_location, check_location=True)
+    if item.is_allocated():
+        raise ValidationError({"code": "This stock is allocated to an order. Remove the allocation first."})
+
+    quantity = item.quantity
+    item_pk, location_pk = item.pk, item.location_id
+    label = ReelRetirement.Reason(reason).label
+    if not item.take_stock(quantity, user, notes=f"Filament reel {reel.code} retired: {label}"):
+        raise ReelConflict("InvenTree did not remove the stock. Nothing was recorded.")
+    live = StockItem.objects.filter(pk=item_pk).first()
+    if live is not None and live.quantity != 0:
+        raise ReelConflict("InvenTree did not remove the full quantity. Nothing was recorded.")
+
+    retirement = ReelRetirement.objects.create(
+        reel=reel, retired_by=user, retired_by_name=user_name(user), source=source, reason=reason, note=note,
+        quantity=quantity, unit=reel.unit, kind=reel.kind, part=item.part, part_pk=item.part_id,
+        part_name=item.part.full_name[:250], stock_item=live, stock_item_pk=item_pk,
+        location_pk=location_pk, location_name=location_name(item.location), stock_deleted=live is None,
+    )
+    before = reel_snapshot(reel)
+    reel.status = FilamentReel.Status.RETIRED
+    if live is None:
+        reel.stock_item = None
+    reel.save()
+    record_event(reel, ReelEvent.Action.RETIRED, user, source=source, reason=note or label,
+                 before=before, after=reel_snapshot(reel) | {"retirement": retirement.pk, "reason": reason})
+    return retirement
+
+
+@transaction.atomic
+def relink_reel(scope, user, *, code, stock_item, reason):
+    """Staff correction: point a reel at the stock entry for the same physical package."""
+    reason = require_text(reason, "reason")
+    reel = lock_reel(code)
+    if reel.status != FilamentReel.Status.ACTIVE:
+        raise ReelConflict("Only active reels can be relinked.")
+    item = lock_item(stock_item)
+    _check_filament_item(scope, item)
+    if item.pk == reel.stock_item_id:
+        raise ValidationError({"stock_item": "The reel is already linked to that stock item."})
+    if not scope.is_opened(item.location_id):
+        raise ValidationError({"stock_item": "Choose stock inside the opened filament location."})
+    _check_no_active_reel(item, exclude=reel)
+
+    before = reel_snapshot(reel)
+    reel.stock_item = item
+    reel.stock_item_pk = item.pk
+    reel.part = item.part
+    reel.part_pk = item.part_id
+    reel.part_name = item.part.full_name[:250]
+    reel.kind = kind_of(item.part_id)
+    reel.unit = item.part.units or ""
+    reel.registered_quantity = item.quantity
+    reel.location_pk = item.location_id
+    reel.location_name = location_name(item.location)
+    reel.save()
+    record_event(reel, ReelEvent.Action.RELINKED, user, reason=reason, before=before, after=reel_snapshot(reel))
+    return reel
+
+
+@transaction.atomic
+def void_reel(scope, user, *, code, reason):
+    """Staff correction: cancel a registration that should never have existed. The ID stays reserved."""
+    reason = require_text(reason, "reason")
+    reel = lock_reel(code)
+    if reel.status != FilamentReel.Status.ACTIVE:
+        raise ReelConflict("Only active reels can be voided.")
+    before = reel_snapshot(reel)
+    reel.status = FilamentReel.Status.VOIDED
+    reel.save()
+    record_event(reel, ReelEvent.Action.VOIDED, user, reason=reason, before=before, after=reel_snapshot(reel))
+    return reel
+
+
+@transaction.atomic
+def reverse_retirement(scope, user, *, retirement, reason, location=None):
+    """Staff correction: restore the exact removed stock and reactivate the same reel ID."""
+    from part.models import Part
+
+    reason = require_text(reason, "reason")
+    record = ReelRetirement.objects.select_for_update().filter(pk=retirement).first()
+    if record is None:
+        raise NotFound("That retirement record does not exist.")
+    if RetirementReversal.objects.filter(retirement=record).exists():
+        raise ReelConflict("That retirement was already reversed.")
+    reel = FilamentReel.objects.select_for_update().get(pk=record.reel_id)
+    latest = reel.retirements.order_by("-retired_at", "-pk").first()
+    if reel.status != FilamentReel.Status.RETIRED or latest is None or latest.pk != record.pk:
+        raise ReelConflict("Only the latest retirement of a retired reel can be reversed.")
+
+    notes = f"Reversed retirement of filament reel {reel.code}: {reason}"
+    item = lock_item(record.stock_item_id)
+    if item is not None:
+        if item.part_id != record.part_pk or (item.part.units or "") != record.unit:
+            raise ReelConflict("The original stock item changed part or unit. Restore it manually instead.")
+        if item.quantity != 0:
+            raise ReelConflict("The original stock item already has stock. It may have been restored separately.")
+        if item.serialized or not scope.is_opened(item.location_id):
+            raise ReelConflict("The original stock item is no longer in the opened filament location.")
+        _check_no_active_reel(item)
+        if not item.add_stock(record.quantity, user, notes=notes):
+            raise ReelConflict("InvenTree did not restore the stock.")
+        replacement = False
+    else:
+        part = Part.objects.filter(pk=record.part_pk).first()
+        if part is None or not scope.part_in_scope(part):
+            raise ReelConflict("The original part no longer exists in the filament category.")
+        if (part.units or "") != record.unit:
+            raise ReelConflict("The part's unit changed since retirement. Restore it manually instead.")
+        destination = StockLocation.objects.filter(pk=location or record.location_pk).first()
+        if destination is None or not scope.is_opened(destination.pk) or destination.structural:
+            raise ValidationError({"location": "Choose a non-structural location inside the opened filament location."})
+        item = StockItem(part=part, location=destination, quantity=record.quantity)
+        item.save(user=user, notes=notes)
+        replacement = True
+
+    item = lock_item(item.pk)
+    if item is None or item.quantity != record.quantity or not in_stock(item):
+        raise ReelConflict("The restored stock is not available. Nothing was changed.")
+
+    RetirementReversal.objects.create(
+        retirement=record, reversed_by=user, reversed_by_name=user_name(user), reason=reason,
+        stock_item_pk=item.pk, replacement=replacement,
+    )
+    before = reel_snapshot(reel)
+    reel.status = FilamentReel.Status.ACTIVE
+    reel.stock_item = item
+    reel.stock_item_pk = item.pk
+    reel.location_pk = item.location_id
+    reel.location_name = location_name(item.location)
+    reel.save()
+    record_event(reel, ReelEvent.Action.REVERSED, user, reason=reason, before=before,
+                 after=reel_snapshot(reel) | {"retirement": record.pk, "replacement": replacement})
+    return reel
+
+
+def reading_mode(reel):
+    return RemainingReading.Mode.KG if unit_key(reel.unit) == "kg" else RemainingReading.Mode.PERCENT
+
+
+@transaction.atomic
+def record_remaining(scope, user, *, code, value):
+    """Store an estimate of what is left. It never changes InvenTree stock."""
+    reel = lock_reel(code)
+    if reel.status != FilamentReel.Status.ACTIVE:
+        raise ReelConflict("Remaining estimates can only be recorded for active reels.")
+    value = parse_decimal(value, "value")
+    mode = reading_mode(reel)
+    if mode == RemainingReading.Mode.KG:
+        if reel.registered_quantity <= 0:
+            raise ValidationError({"value": "This reel has no recorded quantity to compare with."})
+        if not 0 <= value <= reel.registered_quantity:
+            raise ValidationError({"value": f"Enter remaining kg from 0 to {num(reel.registered_quantity)}."})
+        fraction = value / reel.registered_quantity
+    else:
+        if not 0 <= value <= 100:
+            raise ValidationError({"value": "Enter a remaining percentage from 0 to 100."})
+        fraction = value / 100
+    reading = RemainingReading.objects.create(
+        reel=reel, recorded_by=user, recorded_by_name=user_name(user), mode=mode,
+        entered_value=value, fraction=fraction.quantize(FRACTION_PLACES),
+    )
+    record_event(reel, ReelEvent.Action.REMAINING, user, after={"mode": mode, "value": num(value), "fraction": num(reading.fraction)})
+    return reading
+
+
+def alert_state(readings, dismissals, low_percent):
+    """Classify a reel's low-remaining alert.
+
+    ``readings`` and ``dismissals`` must be in creation order. After a dismissal, only a
+    reading strictly lower than both the reading before it and the dismissed level reopens
+    the alert, and only while the latest reading is still at or below the threshold.
+    """
+    if not readings:
+        return "unknown"
+    threshold = Decimal(low_percent) / 100
+    if readings[-1].fraction > threshold:
+        return "ok"
+    if not dismissals:
+        return "open"
+    dismissal = dismissals[-1]
+    previous = dismissal.fraction
+    for reading in readings:
+        if reading.pk <= dismissal.reading_id:
+            continue
+        if reading.fraction < previous and reading.fraction < dismissal.fraction:
+            return "open"
+        previous = reading.fraction
+    return "dismissed"
+
+
+@transaction.atomic
+def dismiss_alert(scope, user, *, code):
+    reel = lock_reel(code)
+    if reel.status != FilamentReel.Status.ACTIVE:
+        raise ReelConflict("Only active reels have low alerts.")
+    readings = list(reel.readings.order_by("pk"))
+    dismissals = list(reel.dismissals.order_by("pk"))
+    if alert_state(readings, dismissals, scope.low_percent) != "open":
+        raise ReelConflict("This reel has no open low alert.")
+    latest = readings[-1]
+    dismissal = LowAlertDismissal.objects.create(
+        reel=reel, reading=latest, fraction=latest.fraction, dismissed_by=user, dismissed_by_name=user_name(user),
+    )
+    record_event(reel, ReelEvent.Action.DISMISSED, user, after={"reading": latest.pk, "fraction": num(latest.fraction)})
+    return dismissal

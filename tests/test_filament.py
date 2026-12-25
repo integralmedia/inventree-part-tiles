@@ -1,0 +1,381 @@
+from datetime import timedelta
+from decimal import Decimal
+from unittest import mock
+
+from django.contrib.auth import get_user_model
+from django.contrib.contenttypes.models import ContentType
+from django.test import TestCase
+from django.utils import timezone
+from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.test import APIRequestFactory, force_authenticate
+
+from common.models import Parameter, ParameterTemplate
+from company.models import Company, SupplierPart
+from order.models import PurchaseOrder, PurchaseOrderLineItem
+from order.status_codes import PurchaseOrderStatus
+from part.models import Part, PartCategory
+from stock.models import StockItem, StockLocation
+
+from tile_view_plugin import dashboard, reels
+from tile_view_plugin.api import LookupView, RelinkView, RetireView, SummaryView
+from tile_view_plugin.models import CODE_ALPHABET, FilamentReel, ReelEvent, ReelRetirement
+from tile_view_plugin.scope import FilamentScope
+from tile_view_plugin.tile_view import PartTilePlugin
+
+from plugin_settings import plugin_settings
+
+
+class FilamentBase(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create(username="filament-admin", is_superuser=True, is_staff=True)
+        self.filament = PartCategory.objects.create(name="Filament")
+        self.pla = PartCategory.objects.create(name="PLA", parent=self.filament)
+        self.other_category = PartCategory.objects.create(name="Screws")
+        self.opened = StockLocation.objects.create(name="Opened")
+        self.drawer = StockLocation.objects.create(name="Drawer", parent=self.opened)
+        self.shelf = StockLocation.objects.create(name="Opened shelf", parent=self.opened, structural=True)
+        self.sealed = StockLocation.objects.create(name="Sealed")
+        self.template = Part.objects.create(name="PLA Basic Black", category=self.pla, is_template=True, units="kg")
+        self.spool = Part.objects.create(name="PLA Basic Black spool", category=self.pla, variant_of=self.template, units="kg")
+        self.refill = Part.objects.create(name="PLA Basic Black refill", category=self.pla, variant_of=self.template, units="kg")
+        part_type = ContentType.objects.get_for_model(Part)
+        template, _ = ParameterTemplate.objects.get_or_create(name="With Spool", model_type=part_type, defaults={"checkbox": True})
+        Parameter.objects.create(model_type=part_type, model_id=self.spool.pk, template=template, data="True")
+        self.enterContext(plugin_settings(
+            FILAMENT_CATEGORY=self.filament.pk, OPENED_FILAMENT_LOCATION=self.opened.pk,
+            FORECAST_COVER_DAYS=30, LOW_REMAINING_PERCENT=20,
+        ))
+        self.plugin = PartTilePlugin()
+        self.scope = FilamentScope(self.plugin)
+
+    def stock(self, part, location, quantity, **kwargs):
+        return StockItem.objects.create(part=part, location=location, quantity=Decimal(str(quantity)), **kwargs)
+
+    def open(self, item, quantity=None, code=None):
+        return reels.open_reel(
+            self.scope, self.user, stock_item=item.pk, location=self.drawer.pk, quantity=quantity,
+            expected_quantity=str(item.quantity), confirm_single=True, code=code,
+        )
+
+    def register(self, item, code=None):
+        return reels.register_reel(
+            self.scope, self.user, stock_item=item.pk, expected_quantity=str(item.quantity), confirm_single=True, code=code,
+        )
+
+    def retire(self, reel, reason="consumed", note=""):
+        item = StockItem.objects.get(pk=reel.stock_item_id)
+        return reels.retire_reel(
+            self.scope, self.user, code=reel.code, reason=reason, note=note,
+            expected_quantity=str(item.quantity), expected_location=item.location_id,
+        )
+
+    def api(self, view, method="get", data=None, user=None, **kwargs):
+        factory = APIRequestFactory()
+        request = getattr(factory, method)("/plugin/tileview/filament/", data, format="json" if method == "post" else None)
+        force_authenticate(request, user=user or self.user)
+        return view.as_view(plugin=self.plugin)(request, **kwargs)
+
+
+class ReelIdentityTests(FilamentBase):
+    def test_codes_use_readable_alphabet_and_normalize_case(self):
+        self.assertEqual(set(CODE_ALPHABET) & set("IO01"), set())
+        for _ in range(50):
+            self.assertIsNotNone(reels.normalize_code(reels.generate_code()))
+        self.assertEqual(reels.normalize_code("  m2sx "), "M2SX")
+        for invalid in ("M2S", "M2SXX", "M0SX", "MISX", "M2S\u00df", 1234):
+            self.assertIsNone(reels.normalize_code(invalid))
+
+    def test_partial_open_splits_into_opened_location_with_custom_id(self):
+        bulk = self.stock(self.spool, self.sealed, 3)
+        reel = self.open(bulk, quantity="1", code=" 8ag3 ")
+        bulk.refresh_from_db()
+        opened = reel.stock_item
+        self.assertEqual(reel.code, "8AG3")
+        self.assertEqual((bulk.quantity, bulk.location_id), (2, self.sealed.pk))
+        self.assertEqual((opened.quantity, opened.location_id, opened.parent_id), (1, self.drawer.pk, bulk.pk))
+        self.assertEqual((reel.kind, reel.origin, reel.registered_quantity), ("spool", "opened", 1))
+        self.assertTrue(ReelEvent.objects.filter(reel=reel, action="opened").exists())
+
+    def test_whole_open_moves_entry_and_count_units_open_one(self):
+        single = self.stock(self.refill, self.sealed, 1)
+        reel = self.open(single, quantity="1")
+        self.assertEqual(reel.stock_item_id, single.pk)
+        self.assertEqual(reel.kind, "refill")
+        counted = Part.objects.create(name="Sample pack", category=self.pla, units="ea")
+        bag = self.stock(counted, self.sealed, 3)
+        with self.assertRaises(ValidationError):
+            self.open(bag, quantity="2")
+        reel = self.open(bag)
+        self.assertEqual(reel.stock_item.quantity, 1)
+
+    def test_open_guards_leave_stock_unchanged(self):
+        item = self.stock(self.spool, self.sealed, 2)
+        with self.assertRaises(reels.ReelConflict):
+            reels.open_reel(self.scope, self.user, stock_item=item.pk, location=self.drawer.pk, quantity="1",
+                            expected_quantity="3", confirm_single=True)
+        with self.assertRaises(ValidationError):
+            reels.open_reel(self.scope, self.user, stock_item=item.pk, location=self.shelf.pk, quantity="1",
+                            expected_quantity="2", confirm_single=True)
+        with self.assertRaises(ValidationError):
+            reels.open_reel(self.scope, self.user, stock_item=item.pk, location=self.drawer.pk, quantity="1",
+                            expected_quantity="2", confirm_single=False)
+        screws = self.stock(Part.objects.create(name="Screw", category=self.other_category), self.sealed, 5)
+        with self.assertRaises(ValidationError):
+            self.open(screws, quantity="1")
+        item.refresh_from_db()
+        self.assertEqual((item.quantity, item.location_id), (2, self.sealed.pk))
+        self.assertFalse(FilamentReel.objects.exists())
+
+    def test_register_does_not_move_stock_and_ids_are_never_reused(self):
+        item = self.stock(self.spool, self.drawer, 1)
+        reel = self.register(item, code="M2SX")
+        item.refresh_from_db()
+        self.assertEqual((item.quantity, item.location_id, reel.origin), (1, self.drawer.pk, "registered"))
+        with self.assertRaises(reels.ReelConflict):
+            self.register(item)
+        reels.void_reel(self.scope, self.user, code="m2sx", reason="Registered the wrong spool")
+        with self.assertRaises(ValidationError):
+            self.register(item, code="M2SX")
+        self.assertNotEqual(self.register(item).code, "M2SX")
+
+    def test_sealed_stock_cannot_be_registered(self):
+        with self.assertRaises(ValidationError):
+            self.register(self.stock(self.spool, self.sealed, 1))
+
+
+class RetirementTests(FilamentBase):
+    def test_retirement_removes_stock_and_lookup_survives_deletion(self):
+        reel = self.open(self.stock(self.spool, self.sealed, 1, delete_on_deplete=True), quantity="1")
+        stock_pk = reel.stock_item_id
+        retirement = self.retire(reel)
+        self.assertFalse(StockItem.objects.filter(pk=stock_pk).exists())
+        reel.refresh_from_db()
+        self.assertEqual((reel.status, reel.stock_item_id, retirement.stock_deleted), ("retired", None, True))
+        self.assertEqual((retirement.quantity, retirement.unit, retirement.kind), (1, "kg", "spool"))
+
+        response = self.api(LookupView, code=reel.code.lower())
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual((response.data["code"], response.data["rfid_uuid"]), (reel.code, None))
+        self.assertEqual(response.data["retirements"][0]["reason_label"], "Fully consumed")
+        with self.assertRaises(reels.ReelConflict):
+            reels.retire_reel(self.scope, self.user, code=reel.code, reason="consumed",
+                              expected_quantity="1", expected_location=self.drawer.pk)
+
+    def test_retirement_validation_and_stale_requests_do_not_mutate(self):
+        reel = self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
+        with self.assertRaises(ValidationError):
+            self.retire(reel, reason="other")
+        with self.assertRaises(ValidationError):
+            self.retire(reel, reason="used")
+        with self.assertRaises(reels.ReelConflict):
+            reels.retire_reel(self.scope, self.user, code=reel.code, reason="consumed",
+                              expected_quantity="1", expected_location=self.sealed.pk)
+        reel.refresh_from_db()
+        self.assertEqual((reel.status, reel.stock_item.quantity), ("active", 1))
+        self.assertFalse(ReelRetirement.objects.exists())
+
+    def test_native_stock_change_is_an_exception_and_blocks_retirement(self):
+        reel = self.open(self.stock(self.refill, self.sealed, 1), quantity="1")
+        StockItem.objects.filter(pk=reel.stock_item_id).update(quantity=Decimal("0.4"))
+        with self.assertRaises(reels.ReelConflict):
+            self.retire(reel)
+        attention = dashboard.attention(self.scope)
+        self.assertEqual([r["code"] for r in attention["exceptions"]], [reel.code])
+        self.assertEqual(attention["exceptions"][0]["exceptions"][0]["code"], "quantity_changed")
+
+    def test_retire_api_requires_stock_change_permission(self):
+        reel = self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
+        viewer = get_user_model().objects.create(username="viewer")
+        response = self.api(RetireView, "post", {"reason": "consumed"}, user=viewer, code=reel.code)
+        self.assertEqual(response.status_code, 403)
+
+
+class CorrectionTests(FilamentBase):
+    def test_relink_is_staff_only_and_keeps_quantities(self):
+        reel = self.register(self.stock(self.spool, self.drawer, 1))
+        right = self.stock(self.refill, self.drawer, Decimal("0.75"))
+        manager = get_user_model().objects.create(username="not-staff", is_superuser=True)
+        response = self.api(RelinkView, "post", {"stock_item": right.pk, "reason": "Wrong entry"}, user=manager, code=reel.code)
+        self.assertEqual(response.status_code, 403)
+        response = self.api(RelinkView, "post", {"stock_item": right.pk, "reason": "Wrong entry"}, code=reel.code)
+        self.assertEqual(response.status_code, 200, response.data)
+        reel.refresh_from_db()
+        right.refresh_from_db()
+        self.assertEqual((reel.stock_item_id, reel.kind, reel.registered_quantity, right.quantity),
+                         (right.pk, "refill", Decimal("0.75"), Decimal("0.75")))
+        self.assertEqual(reel.events.get(action="relinked").before["stock_item"], reel.events.first().after["stock_item"])
+
+    def test_reverse_restores_original_depleted_item_once(self):
+        reel = self.open(self.stock(self.spool, self.sealed, 1, delete_on_deplete=False), quantity="1")
+        item_pk = reel.stock_item_id
+        retirement = self.retire(reel)
+        reels.reverse_retirement(self.scope, self.user, retirement=retirement.pk, reason="Retired by mistake")
+        reel.refresh_from_db()
+        self.assertEqual((reel.status, reel.stock_item_id), ("active", item_pk))
+        self.assertEqual(StockItem.objects.get(pk=item_pk).quantity, 1)
+        with self.assertRaises(reels.ReelConflict):
+            reels.reverse_retirement(self.scope, self.user, retirement=retirement.pk, reason="Again")
+        summary = self.summary()
+        self.assertEqual(summary["results"][0]["buckets"][0]["consumed"]["reels"], 0)
+
+    def test_reverse_creates_replacement_when_item_was_deleted(self):
+        reel = self.open(self.stock(self.spool, self.sealed, 1, delete_on_deplete=True), quantity="1")
+        retirement = self.retire(reel)
+        reels.reverse_retirement(self.scope, self.user, retirement=retirement.pk, reason="Retired by mistake")
+        reel.refresh_from_db()
+        self.assertEqual((reel.status, reel.stock_item.quantity, reel.stock_item.location_id), ("active", 1, self.drawer.pk))
+        self.assertTrue(retirement.reversal.replacement)
+
+    def test_reverse_rejects_stock_restored_separately(self):
+        reel = self.open(self.stock(self.spool, self.sealed, 1, delete_on_deplete=False), quantity="1")
+        retirement = self.retire(reel)
+        StockItem.objects.filter(pk=retirement.stock_item_pk).update(quantity=1)
+        with self.assertRaises(reels.ReelConflict):
+            reels.reverse_retirement(self.scope, self.user, retirement=retirement.pk, reason="Mistake")
+
+    def summary(self, **params):
+        response = self.api(SummaryView, data={"category": self.filament.pk, **params})
+        self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+        return response.data
+
+
+class RemainingAlertTests(FilamentBase):
+    def test_dismissal_only_reopens_for_strictly_lower_reading(self):
+        reel = self.register(self.stock(self.spool, self.drawer, 1))
+        state = lambda: dashboard.reel_payload(FilamentReel.objects.get(pk=reel.pk), self.scope)["alert"]
+        self.assertEqual(state(), "unknown")
+        reels.record_remaining(self.scope, self.user, code=reel.code, value="0.5")
+        self.assertEqual(state(), "ok")
+        reels.record_remaining(self.scope, self.user, code=reel.code, value="0.15")
+        self.assertEqual(state(), "open")
+        reels.dismiss_alert(self.scope, self.user, code=reel.code)
+        for value, expected in [("0.15", "dismissed"), ("0.18", "dismissed"), ("0.16", "dismissed"), ("0.1", "open")]:
+            reels.record_remaining(self.scope, self.user, code=reel.code, value=value)
+            self.assertEqual(state(), expected, value)
+        with self.assertRaises(ValidationError):
+            reels.record_remaining(self.scope, self.user, code=reel.code, value="1.5")
+        item = StockItem.objects.get(pk=reel.stock_item_id)
+        self.assertEqual(item.quantity, 1)
+
+    def test_percent_mode_for_unitless_stock(self):
+        part = Part.objects.create(name="Unitless refill", category=self.pla)
+        reel = self.register(self.stock(part, self.drawer, 1))
+        reading = reels.record_remaining(self.scope, self.user, code=reel.code, value="25")
+        self.assertEqual((reading.mode, reading.fraction), ("percent", Decimal("0.25")))
+
+
+class SummaryTests(FilamentBase):
+    def summary(self, **params):
+        response = self.api(SummaryView, data={"category": self.filament.pk, **params})
+        self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+        return response.data
+
+    def backdate_tracking(self, days):
+        ReelEvent.objects.update(created_at=timezone.now() - timedelta(days=days))
+
+    def test_segments_group_variants_and_forecast_with_on_order_toggle(self):
+        self.stock(self.spool, self.sealed, 2)
+        self.stock(self.refill, None, 1)
+        consumed = self.open(self.stock(self.refill, self.sealed, 1), quantity="1")
+        self.retire(consumed)
+        estimated = self.register(self.stock(self.spool, self.drawer, 1))
+        reels.record_remaining(self.scope, self.user, code=estimated.code, value="0.5")
+        self.stock(self.refill, self.drawer, 1)
+        self.backdate_tracking(9)
+        company = Company.objects.create(name="Bambu", is_supplier=True)
+        supplier_part = SupplierPart.objects.create(part=self.refill, supplier=company, SKU="R1", pack_quantity="2")
+        for reference, quantity, received, status in (
+            ("PO-9001", 40, 1, PurchaseOrderStatus.PLACED), ("PO-9002", 50, 0, PurchaseOrderStatus.COMPLETE),
+        ):
+            order = PurchaseOrder.objects.create(supplier=company, reference=reference)
+            PurchaseOrderLineItem.objects.create(order=order, part=supplier_part, quantity=quantity, received=received)
+            PurchaseOrder.objects.filter(pk=order.pk).update(status=status.value)
+
+        data = self.summary(start=(dashboard.local_date() - timedelta(days=9)).isoformat())
+        self.assertEqual(data["count"], 1)
+        group = data["results"][0]
+        self.assertEqual((group["key"], group["variants"]), (self.template.pk, 2))
+        kg = group["buckets"][0]
+        self.assertEqual(kg["unit"], "kg")
+        self.assertEqual(kg["sealed"], {"quantity": "2", "spool": "2", "refill": "0", "entries": 2 - 1})
+        self.assertEqual(kg["opened"]["quantity"], "2")
+        self.assertEqual((kg["opened"]["identified"], kg["opened"]["unidentified"]), (1, 1))
+        self.assertEqual(kg["unlocated"]["quantity"], "1")
+        self.assertEqual(kg["on_order"], "78")
+        self.assertEqual((kg["consumed"]["quantity"], kg["consumed"]["reels"]), ("1", 1))
+        forecast = kg["forecast"]
+        self.assertEqual(data["range"]["covered_days"], 10)
+        self.assertEqual(forecast["burn_per_day"], "0.1")
+        self.assertEqual((forecast["available"], forecast["estimated_reels"], forecast["nominal_reels"]), ("3.5", 1, 1))
+        self.assertEqual(forecast["cover_days"], "35")
+        self.assertFalse(forecast["reorder"])
+        self.assertTrue(forecast["preliminary"])
+
+        StockItem.objects.filter(part=self.spool, location=self.sealed).update(quantity=1)
+        data = self.summary(start=(dashboard.local_date() - timedelta(days=9)).isoformat())
+        group = data["results"][0]
+        self.assertTrue(group["reorder"])
+        self.assertTrue(group["on_order_changed"])
+        data = self.summary(start=(dashboard.local_date() - timedelta(days=9)).isoformat(), include_on_order="true")
+        self.assertFalse(data["results"][0]["reorder"])
+
+    def test_images_fall_back_to_first_group_member_with_an_image(self):
+        self.stock(self.refill, self.sealed, 1)
+        self.assertIsNone(self.summary()["results"][0]["head"]["thumbnail"])
+        images = {self.spool.pk: "/media/spool.png"}
+        with mock.patch.object(dashboard, "thumbnails", side_effect=lambda pks: {pk: images[pk] for pk in pks if pk in images}):
+            self.assertEqual(self.summary()["results"][0]["head"]["thumbnail"], "/media/spool.png")
+            detail = dashboard.group_detail(self.scope, self.template.pk)
+        self.assertEqual(detail["thumbnail"], "/media/spool.png")
+        self.assertEqual({part["pk"]: part["thumbnail"] for part in detail["parts"]}[self.refill.pk], "/media/spool.png")
+
+    def test_reel_image_falls_back_to_template_image(self):
+        images = {self.template.pk: "/media/template.png"}
+        with mock.patch.object(dashboard, "thumbnails", side_effect=lambda pks: {pk: images[pk] for pk in pks if pk in images}):
+            self.assertEqual(dashboard.lineage_thumbnail(self.refill.pk), "/media/template.png")
+            images[self.refill.pk] = "/media/refill.png"
+            self.assertEqual(dashboard.lineage_thumbnail(self.refill.pk), "/media/refill.png")
+
+    def test_mixed_units_minimum_stock_and_unknown_rate(self):
+        self.refill.minimum_stock = 5
+        self.refill.save()
+        unitless = Part.objects.create(name="Unknown unit refill", category=self.pla, variant_of=self.template)
+        self.stock(unitless, self.sealed, 3)
+        self.stock(self.refill, self.sealed, 1)
+        group = self.summary()["results"][0]
+        self.assertEqual([b["unit"] for b in group["buckets"]], ["kg", "unspecified"])
+        self.assertIsNone(group["buckets"][1]["forecast"])
+        self.assertEqual(group["buckets"][0]["forecast"]["state"], "no_history")
+        self.assertTrue(group["reorder_minimum"])
+        self.assertEqual(group["below_minimum"][0]["pk"], self.refill.pk)
+
+    def test_filters_search_sorting_and_date_validation(self):
+        other = Part.objects.create(name="PETG Blue", category=self.pla, units="kg")
+        self.stock(other, self.sealed, 1)
+        self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
+        self.stock(Part.objects.create(name="PLA screw", category=self.other_category), self.sealed, 1)
+        self.assertEqual([g["key"] for g in self.summary(ordering="name")["results"]], [other.pk, self.template.pk])
+        self.assertEqual([g["key"] for g in self.summary(search="PETG")["results"]], [other.pk])
+        self.assertEqual([g["key"] for g in self.summary(opened_filament="true")["results"]], [self.template.pk])
+        self.assertEqual([g["key"] for g in self.summary(search="Black spool")["results"]], [self.template.pk])
+        self.assertEqual(self.summary(is_template="true")["count"], 1)
+        future = (dashboard.local_date() + timedelta(days=1)).isoformat()
+        self.assertEqual(self.api(SummaryView, data={"category": self.filament.pk, "end": future}).status_code, 400)
+        self.assertEqual(self.api(SummaryView, data={
+            "category": self.filament.pk, "start": "2026-02-02", "end": "2026-02-01",
+        }).status_code, 400)
+        self.assertEqual(self.api(SummaryView, data={"category": self.other_category.pk}).status_code, 400)
+
+    def test_panel_only_registers_for_filament_categories(self):
+        request = APIRequestFactory().get("/")
+        request.user = self.user
+        panels = lambda pk: [p["key"] for p in self.plugin.get_ui_panels(request, {"target_model": "partcategory", "target_id": pk})]
+        self.assertIn("filament-dashboard-panel", panels(self.pla.pk))
+        self.assertNotIn("filament-dashboard-panel", panels(self.other_category.pk))
+
+    def test_missing_scope_fails_closed(self):
+        with plugin_settings(FILAMENT_CATEGORY=999999, OPENED_FILAMENT_LOCATION=self.opened.pk):
+            with self.assertRaises(ValidationError):
+                FilamentScope(PartTilePlugin())
+        with self.assertRaises(NotFound):
+            dashboard.lookup(self.scope, "ZZZZ")

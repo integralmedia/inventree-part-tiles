@@ -8,17 +8,15 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from common.models import Parameter, ParameterTemplate
+from common.models import Parameter
 from InvenTree.permissions import InvenTreeTokenMatchesOASRequirements, map_scope
 from part.api import PartList
-from part.models import Part, PartCategory
+from part.models import Part
 from stock.models import StockItem, StockLocation
 from users.permissions import check_user_permission
 
-from .tile_view import OPENED_LOCATION
+from .scope import OPENED_LOCATION, filament_category, spool_template
 
-FILAMENT_CATEGORY = 120
-SPOOL_PARAMETER = "With Spool"
 MAX_PARTS = 100
 
 
@@ -93,6 +91,20 @@ def opened_totals(part_ids, location, category, spool_template):
     return result
 
 
+def with_opened_stock(parts, location, category):
+    """Limit parts to filament with opened stock, directly or (for templates) through variants."""
+    stock = opened_stock(location, category)
+    direct_stock = Exists(stock.filter(part_id=OuterRef("pk")))
+    variant_stock = Exists(stock.filter(
+        part__tree_id=OuterRef("tree_id"),
+        part__lft__gt=OuterRef("lft"),
+        part__rght__lt=OuterRef("rght"),
+    ))
+    return parts.filter(category__in=category.getUniqueChildren()).filter(
+        direct_stock | (Q(is_template=True) & variant_stock)
+    )
+
+
 class OpenedFilamentPartList(PartList):
     http_method_names = ["get", "head", "options"]
     required_alternate_scopes = map_scope(roles=["stock", "part"])
@@ -107,20 +119,11 @@ class OpenedFilamentPartList(PartList):
     def get_queryset(self):
         parts = super().get_queryset()
         location = get_opened_location(self.plugin)
-        category = PartCategory.objects.filter(pk=FILAMENT_CATEGORY).first()
+        category = filament_category(self.plugin, required=False)
         if category is None:
             return parts.none()
 
-        stock = opened_stock(location, category)
-        direct_stock = Exists(stock.filter(part_id=OuterRef("pk")))
-        variant_stock = Exists(stock.filter(
-            part__tree_id=OuterRef("tree_id"),
-            part__lft__gt=OuterRef("lft"),
-            part__rght__lt=OuterRef("rght"),
-        ))
-        return parts.filter(category__in=category.getUniqueChildren()).filter(
-            direct_stock | (Q(is_template=True) & variant_stock)
-        )
+        return with_opened_stock(parts, location, category)
 
 
 class OpenedFilamentView(APIView):
@@ -142,19 +145,12 @@ class OpenedFilamentView(APIView):
         ).run_validation(request.query_params.getlist("part"))
 
         location = get_opened_location(self.plugin)
-        category = PartCategory.objects.filter(pk=FILAMENT_CATEGORY).first()
+        category = filament_category(self.plugin, required=False)
         if category is None:
             return Response({})
 
-        part_type = ContentType.objects.get_for_model(Part)
-        templates = ParameterTemplate.objects.filter(
-            name__iexact=SPOOL_PARAMETER,
-            checkbox=True,
-        )
-        spool_template = templates.filter(model_type=part_type).first() or templates.filter(
-            model_type__isnull=True,
-        ).first()
-        if spool_template is None:
+        template = spool_template()
+        if template is None:
             raise ValidationError({"detail": "The With Spool checkbox parameter template is missing."})
 
-        return Response(opened_totals(part_ids, location, category, spool_template))
+        return Response(opened_totals(part_ids, location, category, template))
