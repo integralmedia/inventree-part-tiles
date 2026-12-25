@@ -13,11 +13,12 @@ from stock.models import StockItem
 
 from tile_view_plugin import dashboard, printers, reels
 from tile_view_plugin.scope import FilamentScope
-from tile_view_plugin.api import CollectorConfigView, CollectorObservationView, PrintersView, SlotUpdateView
+from tile_view_plugin.api import CollectorConfigView, CollectorObservationView, OpenView, PrintersView, SlotUpdateView
 from tile_view_plugin.models import (
     AmsAttachment,
     AmsUnit,
     CollectorKey,
+    FilamentReel,
     Printer,
     ReelTag,
     RemainingReading,
@@ -228,6 +229,23 @@ class IngestTests(PrinterBase):
         printers.set_reel_auto(self.user, reel.code, {"enabled": True})
         self.ingest(slots=[self.tray(remain=55)])
         self.assertEqual(self.printer_readings(reel), [80, 55])
+
+    def test_opening_a_reel_can_link_the_tag_atomically(self):
+        self.ingest(slots=[self.tray(remain=90)])
+        bulk = self.stock(self.spool, self.sealed, 2)
+        payload = {"stock_item": bulk.pk, "location": self.opened.pk, "quantity": "1", "expected_quantity": "2",
+                   "confirm_single": True, "tag": {"namespace": "bambu-uuid", "identifier": UUID_A}}
+        response = self.api(OpenView, "post", payload)
+        self.assertEqual(response.status_code, 201)
+        reel = FilamentReel.objects.get(code=response.data["code"])
+        self.assertEqual(self.slot().reel_id, reel.pk)
+        self.assertEqual(self.printer_readings(reel), [90])
+
+        response = self.api(OpenView, "post", {**payload, "expected_quantity": "1"})
+        self.assertEqual(response.status_code, 409)
+        bulk.refresh_from_db()
+        self.assertEqual((bulk.quantity, bulk.location_id), (1, self.sealed.pk))
+        self.assertEqual(FilamentReel.objects.count(), 1)
 
     def test_unlinked_tags_queue_notify_once_and_link_in_place(self):
         self.ingest(slots=[self.tray()])

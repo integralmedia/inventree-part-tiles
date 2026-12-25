@@ -1,5 +1,6 @@
 """Filament Dashboard API. Views only authenticate, authorize and translate; services do the work."""
 
+from django.db import transaction
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -102,15 +103,23 @@ class LookupView(FilamentView):
 class OpenView(FilamentChangeView):
     def post(self, request):
         data = request.data
-        reel = reels.open_reel(
-            self.scope(), request.user,
-            stock_item=int_value(data, "stock_item"),
-            location=int_value(data, "location"),
-            quantity=data.get("quantity"),
-            expected_quantity=data.get("expected_quantity"),
-            confirm_single=data.get("confirm_single"),
-            code=data.get("code"),
-        )
+        tag = data.get("tag")
+        if tag is not None and not isinstance(tag, dict):
+            raise ValidationError({"tag": "Send the tag as an object with namespace and identifier."})
+        # Opening and linking the printer tag succeed or fail together.
+        with transaction.atomic():
+            reel = reels.open_reel(
+                self.scope(), request.user,
+                stock_item=int_value(data, "stock_item"),
+                location=int_value(data, "location"),
+                quantity=data.get("quantity"),
+                expected_quantity=data.get("expected_quantity"),
+                confirm_single=data.get("confirm_single"),
+                code=data.get("code"),
+            )
+            if tag is not None:
+                printers.link_tag(self.plugin, request.user, {**tag, "code": reel.code})
+                reel.refresh_from_db()
         return self.reel_response(reel, 201)
 
 

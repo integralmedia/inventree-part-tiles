@@ -1753,7 +1753,9 @@ class FilamentDashboard {
 
   // ── Open reel ──────────────────────────────────────────────────────────────
 
-  async openReel(head, stockPk, partPk) {
+  // options.tag links a printer tag to the new reel in the same request; options.onDone runs after success.
+  async openReel(head, stockPk, partPk, options = {}) {
+    const tag = options.tag || null;
     const modal = fdModal({ title: 'Open a reel', subtitle: 'Loading\u2026', thumbnail: null, width: 600 });
     modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }));
     modal.body.appendChild(fdEl('div', 'fd-dim', 'Loading sealed stock\u2026'));
@@ -1791,6 +1793,9 @@ class FilamentDashboard {
     form.appendChild(fdEl('p', 'fd-intro', variant?.kind === 'refill'
       ? 'Mount this refill on an empty spool. Opening moves one package to opened stock and gives the load a new reel ID to label the spool with.'
       : 'Opening moves one sealed spool into your opened location and gives the load a new reel ID to write on the spool.'));
+    if (tag) {
+      form.appendChild(fdEl('div', 'fd-alert', `The new reel is linked to printer tag ${fdTagShort(tag.identifier)}${tag.slot ? ` (${tag.slot})` : ''}. Choose the package that is on the spool in the printer.`));
+    }
 
     form.appendChild(fdEl('div', 'fd-step', sealed.length > 1 ? '1 \u00b7 Which package are you opening?' : '1 \u00b7 Package'));
     form.appendChild(fdChoices('fd-open-stock', sealed.map(stock => ({
@@ -1855,12 +1860,16 @@ class FilamentDashboard {
         code: picker.value(),
       };
       if (selected.unit_bucket !== 'count') payload.quantity = amount.value;
+      if (tag) payload.tag = { namespace: tag.namespace, identifier: tag.identifier };
       const reel = await fdSend(`${FD_API}reels/open/`, 'POST', payload);
       localStorage.setItem(FD_LAST_LOCATION_KEY, location.value);
-      modal.setTitle('Reel opened', `${reel.part.name} \u00b7 ${fdKindLabel(reel.kind)} \u00b7 ${reel.stock?.location || ''}`);
-      const more = sealed.length > 1 || Number(selected.quantity) - Number(payload.quantity || 1) > 0;
-      fdShowCode(modal, reel.code, `Write ${reel.code} on the spool or its label. Use it later to record what\u2019s left and to retire the reel.`,
+      modal.setTitle(tag ? 'Reel opened and linked' : 'Reel opened', `${reel.part.name} \u00b7 ${fdKindLabel(reel.kind)} \u00b7 ${reel.stock?.location || ''}`);
+      const more = !tag && (sealed.length > 1 || Number(selected.quantity) - Number(payload.quantity || 1) > 0);
+      fdShowCode(modal, reel.code, tag
+        ? `Write ${reel.code} on the spool or its label. Tag ${fdTagShort(tag.identifier)} is linked to it, so the printer keeps its slot and remaining estimate up to date.`
+        : `Write ${reel.code} on the spool or its label. Use it later to record what\u2019s left and to retire the reel.`,
         more ? [fdButton('Open another', () => { modal.close(); this.openReel(head, null, partPk); }, { variant: 'fd-btn-subtle' })] : []);
+      options.onDone?.(reel);
       this.afterChange();
     });
     form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
@@ -2311,6 +2320,7 @@ class FilamentDashboard {
       if (message) fdToast(message);
       this.afterChange();
     };
+    send.reload = load;
     await load();
     timer = setInterval(() => {
       const top = [...document.querySelectorAll('dialog.fd-modal[open]')].pop();
@@ -2462,7 +2472,7 @@ class FilamentDashboard {
     return card;
   }
 
-  suggestionPicker(suggestions, code) {
+  suggestionPicker(suggestions, code, onOpen = null) {
     if (!suggestions?.length) return null;
     const box = fdEl('div', 'fd-suggest');
     box.appendChild(fdEl('div', 'fd-suggest-title', 'Matching filaments'));
@@ -2492,8 +2502,15 @@ class FilamentDashboard {
           chips.push(chip);
           reels.appendChild(chip);
         }
-      } else {
+      } else if (!onOpen) {
         reels.appendChild(fdEl('span', 'fd-dim', 'No open reel of this filament is waiting for a tag. Open a spool or refill on its dashboard card first.'));
+      }
+      if (onOpen) {
+        const open = fdButton('Open new reel\u2026', () => onOpen(match), {
+          variant: 'fd-btn-sm fd-btn-subtle', title: `Open a sealed spool or refill of ${fdFilamentLabel(match)}, give it a new reel ID and link this tag to it`,
+        });
+        open.type = 'button';
+        reels.appendChild(open);
       }
       row.appendChild(reels);
       box.appendChild(row);
@@ -2504,10 +2521,19 @@ class FilamentDashboard {
   linkTagDialog(tag, send) {
     const modal = fdModal({ title: 'Link tag to reel', subtitle: [fdTagMaterial(tag.metadata), `Tag ${fdTagShort(tag.identifier)}`].filter(Boolean).join(' \u00b7 ') });
     const form = fdEl('form', 'fd-form');
-    form.appendChild(fdEl('p', 'fd-intro', `Enter the reel ID written on this spool${tag.slot ? ` (${tag.slot})` : ''}. From then on the printer keeps that reel's slot and remaining estimate up to date.`));
+    form.appendChild(fdEl('p', 'fd-intro', `Enter the reel ID written on this spool${tag.slot ? ` (${tag.slot})` : ''}, or open a new spool or refill to give it one. From then on the printer keeps that reel's slot and remaining estimate up to date.`));
     const code = fdReelCodeInput();
-    const picker = this.suggestionPicker(tag.suggestions, code);
+    const openNew = match => this.openReel(match.part, null, null, {
+      tag,
+      onDone: reel => {
+        modal.close();
+        fdToast(`Opened ${reel.code} and linked the tag`);
+        send.reload?.();
+      },
+    });
+    const picker = this.suggestionPicker(tag.suggestions, code, openNew);
     if (picker) form.appendChild(picker);
+    else form.appendChild(fdEl('p', 'fd-dim', 'No filament matches the colour the printer reports. To use a new spool, open it on its dashboard card, then enter the reel ID here.'));
     form.appendChild(fdField('Reel ID', code, FD_CODE_HELP));
     const error = fdErrorBox();
     form.appendChild(error);
