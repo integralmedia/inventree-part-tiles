@@ -327,7 +327,7 @@ Plugin settings: **Printer remaining estimates** (default off), **Printer collec
 - The collector needs **TCP 8883** to every printer. Routing across VLANs is fine.
 - Discovery needs the printers' **SSDP NOTIFY broadcasts on UDP 2021** to reach the Docker host. Broadcasts do not cross VLANs. Either relay UDP 2021 or add those printers by IP; discovery is only a convenience.
 - Bambu printers accept a small number of local MQTT clients (Bambu Studio, Handy, Home Assistant and so on). The collector uses one connection per printer and backs off when a printer refuses because of the client limit.
-- Check health with `docker inspect -f '{{.State.Health.Status}}' inventree-stable-bambu-collector`. Inside the container, `http://127.0.0.1:8765/` returns key status, queue depth and per-printer state.
+- Check health with `docker inspect -f '{{.State.Health.Status}}' inventree-stable-bambu-collector`. With host networking, `http://127.0.0.1:${BAMBU_COLLECTOR_HEALTH_PORT}/` on the Docker host (default 18765; the image default is 8765) returns key status, queue depth and per-printer state.
 
 ##### Tested hardware
 
