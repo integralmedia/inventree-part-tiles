@@ -295,6 +295,8 @@ Press the **printer** button in the dashboard toolbar:
 How it behaves:
 
 - A Bambu RFID tag is linked to a reel once. After that, inserting the spool in any AMS moves the reel's **Printer slot** automatically, and printer estimates are saved as remaining readings (source *printer*) when **Printer remaining estimates** is on. A reading is saved when the spool is inserted or the estimate changes. Printer estimates win over manual ones; a manual estimate stays until the printer reports a new value.
+- Printers report the material, sub-brand (`PLA Basic`) and colour but not Bambu's product code (such as `10100`). The dashboard matches them against each filament's category and **Filament HEX Code** and shows the likely filament with its **Filament Code** on unlinked and untagged slots. **Link…** and **Assign…** list the matching filaments with their open reels that have no tag yet; click a reel ID to fill it in. Matching keeps to the reported product line (category name equals the sub-brand, else starts with the material) and ranks by colour difference (CIE ΔE; *Close match* is under 6).
+- A linked reel shows **Check reel** when the printer reports a clearly different colour (ΔE over 30) or product line than the reel's filament.
 - A reused tag (for example, a refill on an old spool) must be unlinked first. Unlinking needs a reason and is audited.
 - Turn printer estimates off per reel (reel details) or per filament (**Printer estimates** in the variant modal). Slots are still tracked.
 - When the printer estimate reaches **Suggest retiring at (%)** the reel appears under **Reels to retire**. Reels are never retired automatically.

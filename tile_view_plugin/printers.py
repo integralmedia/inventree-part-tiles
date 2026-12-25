@@ -48,6 +48,7 @@ from .scope import (
     RETIRE_PERCENT,
 )
 from .reels import FRACTION_PLACES, ReelConflict, lock_reel, normalize_code, num, record_event, require_text, user_name
+from .matching import Matcher
 
 logger = logging.getLogger("inventree")
 
@@ -1223,6 +1224,23 @@ def health(plugin, now=None):
     return {"configured": True, "problems": problems, "collector_seen_at": stamp(key.last_seen_at) if key else None}
 
 
+def annotate_matches(plugin, printer_rows, unlinked):
+    """Suggest filament parts for unidentified spools and flag linked reels whose colour or type disagrees."""
+    slots = [slot for row in printer_rows for unit in row["ams"] for slot in unit["slots"]]
+    slots += [slot for row in printer_rows for slot in row["external"]]
+    if not unlinked and not any(slot["state"] in ("unlinked", "no_identity", "linked", "manual") for slot in slots):
+        return
+    matcher = Matcher(plugin)
+    for slot in slots:
+        if slot["state"] in ("unlinked", "no_identity"):
+            slot["suggestions"] = matcher.suggest(slot["material"], slot["sub_brand"], slot["color"])
+        elif slot["state"] in ("linked", "manual") and slot["reel"]:
+            slot["mismatch"] = matcher.mismatch(slot["reel"]["part"], slot["material"], slot["sub_brand"], slot["color"])
+    for tag in unlinked:
+        meta = tag["metadata"] or {}
+        tag["suggestions"] = matcher.suggest(meta.get("material"), meta.get("sub_brand"), meta.get("color"))
+
+
 def overview(plugin, user):
     """Live printers, slots and unlinked tags; registry settings are included for staff."""
     staff = bool(user and user.is_staff)
@@ -1278,6 +1296,7 @@ def overview(plugin, user):
             "last_seen_at": stamp(tag.last_seen_at), "metadata": tag.metadata,
             "slot": slot_label(slot) if slot else None, "in_slot": here,
         })
+    annotate_matches(plugin, printer_rows, unlinked)
     payload = {
         "printers": printer_rows,
         "unlinked": unlinked,

@@ -12,6 +12,7 @@ from rest_framework.test import APIRequestFactory, force_authenticate
 from stock.models import StockItem
 
 from tile_view_plugin import dashboard, printers, reels
+from tile_view_plugin.scope import FilamentScope
 from tile_view_plugin.api import CollectorConfigView, CollectorObservationView, PrintersView, SlotUpdateView
 from tile_view_plugin.models import (
     AmsAttachment,
@@ -308,3 +309,53 @@ class IngestTests(PrinterBase):
         self.assertEqual(self.printer_readings(plain), [])
         self.ingest(slots=[self.tray(tray=1, present=False, uuid="", remain=None)])
         self.assertIsNone(self.slot(1).reel_id)
+
+
+class MatchingTests(PrinterBase):
+    def setUp(self):
+        super().setUp()
+        from common.models import Parameter, ParameterTemplate
+        from django.contrib.contenttypes.models import ContentType
+        from part.models import Part, PartCategory
+
+        part_type = ContentType.objects.get_for_model(Part)
+
+        def describe(part, code, hex_code):
+            for name, value in (("Filament Code", code), ("Filament HEX Code", hex_code)):
+                template, _ = ParameterTemplate.objects.get_or_create(name=name, model_type=part_type)
+                Parameter.objects.create(model_type=part_type, model_id=part.pk, template=template, data=value)
+
+        describe(self.template, "10101", "#000000")
+        basic = PartCategory.objects.create(name="PLA Basic", parent=self.filament)
+        matte = PartCategory.objects.create(name="PLA Matte", parent=self.filament)
+        white = Part.objects.create(name="Jade White", category=basic, is_template=True, units="kg")
+        self.white_spool = Part.objects.create(name="Jade White spool", category=basic, variant_of=white, units="kg")
+        describe(white, "10100", "#FCFCFC")
+        describe(Part.objects.create(name="Matte Ivory White", category=matte, is_template=True, units="kg"), "11100", "#FFFFFF")
+        self.scope = FilamentScope(self.plugin)
+
+    def test_unidentified_spools_suggest_the_product_line_colour_and_untagged_reels(self):
+        open_white = self.open(self.stock(self.white_spool, self.sealed, 1), quantity="1")
+        tagged_white = self.open(self.stock(self.white_spool, self.sealed, 1), quantity="1")
+        self.link(tagged_white, UUID_B)
+        white = {"material": "PLA", "sub_brand": "PLA Basic", "color": "FFFFFFFF"}
+        self.ingest(slots=[self.tray(0, **white), self.tray(1, uuid="", **white), self.tray(2, uuid="", color="00000000")])
+        overview = printers.overview(self.plugin, self.user)
+        slots = overview["printers"][1]["ams"][0]["slots"]
+        self.assertEqual([slot["state"] for slot in slots[:3]], ["unlinked", "no_identity", "no_identity"])
+        for suggestions in (slots[0]["suggestions"], slots[1]["suggestions"], overview["unlinked"][0]["suggestions"]):
+            self.assertEqual(suggestions[0]["code"], "10100")
+            self.assertTrue(suggestions[0]["close"])
+            self.assertEqual([reel["code"] for reel in suggestions[0]["reels"]], [open_white.code])
+        self.assertNotIn("11100", [item["code"] for item in slots[0]["suggestions"]])
+        self.assertEqual(slots[2]["suggestions"], [])
+
+    def test_linked_reel_in_a_different_colour_is_flagged(self):
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray(color="000000FF")])
+        slot = printers.overview(self.plugin, self.user)["printers"][1]["ams"][0]["slots"][0]
+        self.assertEqual((slot["state"], slot["mismatch"]), ("linked", None))
+        self.ingest(slots=[self.tray(color="FFFFFFFF", remain=79)])
+        slot = printers.overview(self.plugin, self.user)["printers"][1]["ams"][0]["slots"][0]
+        self.assertEqual(slot["mismatch"]["code"], "10101")

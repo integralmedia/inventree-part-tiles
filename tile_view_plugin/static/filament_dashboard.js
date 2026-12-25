@@ -531,6 +531,21 @@ function fdSlotName(slot) {
   return slot.kind === 'external' ? 'External' : `Slot ${slot.tray + 1}`;
 }
 
+function fdFilamentLabel(match) {
+  const name = [match.type, match.colour].filter(Boolean).join(' ') || match.name;
+  return match.code ? `${name} (${match.code})` : name;
+}
+
+function fdLikely(suggestions) {
+  const best = suggestions?.[0];
+  if (!best) return null;
+  const line = fdEl('div', 'fd-slot-likely');
+  line.appendChild(fdColourSwatch(best.hex) || fdEl('span', 'fd-colour fd-colour-empty'));
+  line.appendChild(fdEl('span', null, `${best.close ? 'Likely' : 'Closest'}: ${fdFilamentLabel(best)}`));
+  line.title = 'Matched from the colour and material the printer reports';
+  return line;
+}
+
 function fdFingerprint(hex) {
   return String(hex || '').toUpperCase().match(/.{1,4}/g)?.join(' ') || '';
 }
@@ -2371,6 +2386,8 @@ class FilamentDashboard {
         row.appendChild(fdColourSwatch(tag.metadata?.color) || fdEl('span', 'fd-colour fd-colour-empty'));
         const info = fdEl('div', 'fd-item-info');
         info.appendChild(fdEl('div', 'fd-item-title', fdTagMaterial(tag.metadata) || 'Unknown filament'));
+        const likely = fdLikely(tag.suggestions);
+        if (likely) info.appendChild(likely);
         info.appendChild(fdEl('div', 'fd-item-meta', [
           `Tag ${fdTagShort(tag.identifier)}`,
           tag.slot ? `${tag.in_slot ? 'in' : 'last seen in'} ${tag.slot}` : null,
@@ -2411,6 +2428,8 @@ class FilamentDashboard {
     card.appendChild(fdBadge(label, tone, help));
     if (live) {
       card.appendChild(fdEl('div', 'fd-slot-material', fdTagMaterial(slot) || 'Unknown filament'));
+      const likely = ['unlinked', 'no_identity'].includes(slot.state) ? fdLikely(slot.suggestions) : null;
+      if (likely) card.appendChild(likely);
       if (slot.remain != null && slot.remain >= 0) {
         card.appendChild(fdMeter(slot.remain));
         card.appendChild(fdEl('div', 'fd-dim', `${slot.remain}% (printer estimate)`));
@@ -2420,11 +2439,16 @@ class FilamentDashboard {
     if (reel) {
       card.appendChild(fdButton(reel.code, () => this.showReel(reel.code), { variant: 'fd-code fd-code-btn', aria: `Show reel ${reel.code}`, title: reel.part_name }));
       card.appendChild(fdEl('div', 'fd-dim fd-slot-part', reel.part_name));
+      if (slot.mismatch && live) {
+        card.appendChild(fdBadge('Check reel', 'fd-badge-orange',
+          `The printer reports ${fdTagMaterial(slot) || 'a filament'} in a different colour or type than ${reel.code} (${fdFilamentLabel(slot.mismatch)}). Check the label on the spool.`));
+      }
     }
     const actions = fdEl('div', 'fd-slot-actions');
     if (slot.state === 'unlinked') {
       actions.appendChild(fdButton('Link\u2026', () => this.linkTagDialog({
         namespace: slot.identity.namespace, identifier: slot.identity.identifier, metadata: slot, slot: slot.label,
+        suggestions: slot.suggestions,
       }, send), { variant: 'fd-btn-sm fd-btn-primary' }));
     } else if (slot.state === 'no_identity') {
       actions.appendChild(fdButton('Assign\u2026', () => this.assignSlotDialog(slot, send), { variant: 'fd-btn-sm' }));
@@ -2438,11 +2462,52 @@ class FilamentDashboard {
     return card;
   }
 
+  suggestionPicker(suggestions, code) {
+    if (!suggestions?.length) return null;
+    const box = fdEl('div', 'fd-suggest');
+    box.appendChild(fdEl('div', 'fd-suggest-title', 'Matching filaments'));
+    box.appendChild(fdEl('div', 'fd-dim', 'From the colour and material the printer reports. Pick the reel whose ID is on the spool.'));
+    const chips = [];
+    for (const match of suggestions) {
+      const row = fdEl('div', 'fd-suggest-row');
+      const head = fdEl('div', 'fd-suggest-head');
+      head.appendChild(fdColourSwatch(match.hex) || fdEl('span', 'fd-colour fd-colour-empty'));
+      const link = fdEl('a', 'fd-suggest-name', fdFilamentLabel(match));
+      link.href = `/web/part/${match.part}/details`;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      head.appendChild(link);
+      head.appendChild(fdBadge(match.close ? 'Close match' : 'Possible match', match.close ? 'fd-badge-green' : 'fd-badge-variant',
+        `Colour difference ${match.distance} (ΔE; under 6 looks the same)`));
+      row.appendChild(head);
+      const reels = fdEl('div', 'fd-suggest-reels');
+      if (match.reels.length) {
+        for (const reel of match.reels) {
+          const chip = fdButton(reel.code, () => {
+            code.value = reel.code;
+            chips.forEach(other => other.classList.toggle('fd-chip-selected', other === chip));
+            code.focus();
+          }, { variant: 'fd-chip fd-chip-code', title: [reel.part_name, reel.location].filter(Boolean).join(' \u00b7 ') });
+          chip.type = 'button';
+          chips.push(chip);
+          reels.appendChild(chip);
+        }
+      } else {
+        reels.appendChild(fdEl('span', 'fd-dim', 'No open reel of this filament is waiting for a tag. Open a spool or refill on its dashboard card first.'));
+      }
+      row.appendChild(reels);
+      box.appendChild(row);
+    }
+    return box;
+  }
+
   linkTagDialog(tag, send) {
     const modal = fdModal({ title: 'Link tag to reel', subtitle: [fdTagMaterial(tag.metadata), `Tag ${fdTagShort(tag.identifier)}`].filter(Boolean).join(' \u00b7 ') });
     const form = fdEl('form', 'fd-form');
     form.appendChild(fdEl('p', 'fd-intro', `Enter the reel ID written on this spool${tag.slot ? ` (${tag.slot})` : ''}. From then on the printer keeps that reel's slot and remaining estimate up to date.`));
     const code = fdReelCodeInput();
+    const picker = this.suggestionPicker(tag.suggestions, code);
+    if (picker) form.appendChild(picker);
     form.appendChild(fdField('Reel ID', code, FD_CODE_HELP));
     const error = fdErrorBox();
     form.appendChild(error);
@@ -2463,6 +2528,8 @@ class FilamentDashboard {
     const form = fdEl('form', 'fd-form');
     form.appendChild(fdEl('p', 'fd-intro', 'For spools without a Bambu RFID tag. The assignment stays until you clear it or the printer reports the slot empty. Remaining estimates are not taken from untagged spools.'));
     const code = fdReelCodeInput();
+    const picker = this.suggestionPicker(slot.suggestions, code);
+    if (picker) form.appendChild(picker);
     form.appendChild(fdField('Reel ID', code, FD_CODE_HELP));
     const error = fdErrorBox();
     form.appendChild(error);
@@ -3288,6 +3355,17 @@ function fdInjectStyles() {
     .fd-slot-name { font-weight: 600; flex: 1; }
     .fd-slot-material { font-weight: 500; }
     .fd-slot-part { font-size: 0.74rem; }
+    .fd-slot-likely { display: flex; align-items: center; gap: 6px; font-size: 0.74rem; color: var(--mantine-color-dimmed); }
+    .fd-slot-likely .fd-colour, .fd-suggest-head .fd-colour { width: 12px; height: 12px; flex: none; }
+    .fd-suggest { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--mantine-color-default-border);
+      border-radius: 8px; font-size: 0.82rem; }
+    .fd-suggest-title { font-weight: 600; }
+    .fd-suggest-row { display: flex; flex-direction: column; gap: 6px; }
+    .fd-suggest-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .fd-suggest-name { font-weight: 500; color: inherit; }
+    .fd-suggest-reels { display: flex; gap: 6px; flex-wrap: wrap; padding-left: 20px; }
+    .fd-chip-code { font-family: ui-monospace, monospace; letter-spacing: 0.08em; font-weight: 600; }
+    .fd-btn.fd-chip-selected, .fd-btn.fd-chip-selected:hover { background: var(--mantine-color-blue-filled, #228be6); color: #fff; border-color: transparent; }
     .fd-slot-actions { display: flex; gap: 4px; flex-wrap: wrap; margin-top: auto; }
     .fd-slot-unlinked, .fd-slot-retired_conflict { border-color: var(--mantine-color-yellow-filled, #fab005); }
     .fd-slot-conflict { border-color: var(--mantine-color-red-filled, #fa5252); }
