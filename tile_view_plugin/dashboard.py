@@ -6,6 +6,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from django.conf import settings
+from django.db.models.functions import Coalesce
 from django.http import QueryDict
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, ValidationError
@@ -13,6 +14,8 @@ from rest_framework.request import Request
 
 from part.api import PartList
 from part.filters import annotate_on_order_quantity
+from order.models import PurchaseOrderLineItem
+from order.status_codes import PurchaseOrderStatus
 from part.models import Part, PartCategory
 from stock.models import StockItem, StockLocation
 
@@ -20,7 +23,7 @@ from .models import FilamentReel, LowAlertDismissal, ReelRetirement, RemainingRe
 from .opened_filament import with_opened_stock
 from .preferences import FILTER_KEYS, OPENED_FILAMENT_FILTER
 from .reels import alert_state, location_name, num, reading_mode, reel_exceptions
-from .scope import comparable, spool_part_ids, unit_key
+from .scope import comparable, info_parameters, spool_part_ids, unit_key
 
 DEFAULT_DAYS = 90
 PRELIMINARY_DAYS = 30
@@ -41,6 +44,7 @@ ORDERINGS = {
     "creation_date": "Oldest",
 }
 UNIT_LABELS = {"kg": "kg", "count": "each", "unspecified": "No unit"}
+ORDERED_STATUSES = (PurchaseOrderStatus.PLACED.value, PurchaseOrderStatus.ON_HOLD.value, PurchaseOrderStatus.COMPLETE.value)
 
 
 # ── Dates ────────────────────────────────────────────────────────────────────
@@ -317,6 +321,7 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
         return buckets[key]
 
     member_set = set(members)
+    rows = {pk: variant_row(pk, index, snapshot) for pk in members}
     in_stock_total = zero()
     for item in snapshot.items:
         if item.part_id not in member_set:
@@ -326,6 +331,13 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
         state = snapshot.item_state(item)
         reel = snapshot.reel_by_item.get(item.pk)
         in_stock_total += item.quantity
+        row = rows[item.part_id]
+        row["in_stock"] += item.quantity
+        row[state if state != "exception" else "review"] += item.quantity
+        if state == "sealed" and not item.serialized:
+            row["sealed_entries"] += 1
+        if state == "opened" and reel:
+            row["reels"] += 1
         if state == "exception":
             bucket["exceptions"]["quantity"] += item.quantity
             continue
@@ -370,6 +382,9 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
             continue
         bucket = bucket_for(record.unit)
         if record.reason == ReelRetirement.Reason.CONSUMED:
+            if record.part_pk in rows:
+                rows[record.part_pk]["used"] += record.quantity
+                rows[record.part_pk]["used_reels"] += 1
             bucket["consumed"]["quantity"] += record.quantity
             bucket["consumed"]["reels"] += 1
             bucket["consumed"][record.kind] += 1
@@ -396,6 +411,7 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
         },
         "variants": len(members) - 1,
         "full_group": len(members) > 1,
+        "parts": visible_variants(head, members, index, rows),
         "buckets": results,
         "below_minimum": minimum,
         "exception_reels": exception_reels,
@@ -420,6 +436,101 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
     for bucket in results:
         del bucket["_forecast"]
     return group
+
+
+def variant_row(pk, index, snapshot):
+    row = index.parts[pk]
+    return {
+        "pk": pk,
+        "name": row["name"],
+        "IPN": row["IPN"] or "",
+        "kind": snapshot.kind(pk),
+        "unit_bucket": unit_key(row["units"]),
+        "is_template": row["is_template"],
+        "active": row["active"],
+        "minimum_stock": row["minimum_stock"] or zero(),
+        "in_stock": zero(), "sealed": zero(), "opened": zero(), "unlocated": zero(), "review": zero(),
+        "sealed_entries": 0, "reels": 0,
+        "on_order": snapshot.on_order.get(pk) or zero(),
+        "used": zero(), "used_reels": 0,
+        "last_order": None,
+    }
+
+
+def visible_variants(head, members, index, rows):
+    """Every orderable variant of the group, whether or not it has stock.
+
+    A template head is only listed when something is stocked, ordered or used against it directly.
+    """
+    shown = []
+    for pk in members:
+        row = rows[pk]
+        busy = row["in_stock"] or row["on_order"] or row["used"]
+        if pk == head and len(members) > 1 and index.parts[pk]["is_template"] and not busy:
+            continue
+        shown.append({key: num(value) if isinstance(value, Decimal) else value for key, value in row.items()})
+    return sorted(shown, key=lambda row: (row["kind"] != "spool", row["name"].lower(), row["pk"]))
+
+
+def last_orders(part_ids):
+    """Most recent placed, on-hold or completed purchase-order line per part."""
+    latest = {}
+    lines = (
+        PurchaseOrderLineItem.objects.filter(part__part_id__in=list(part_ids), order__status__in=ORDERED_STATUSES)
+        .annotate(ordered=Coalesce("order__issue_date", "order__creation_date"))
+        .select_related("order", "part")
+        .order_by("-ordered", "-order_id", "-pk")
+    )
+    for line in lines:
+        pk = line.part.part_id
+        if pk in latest:
+            continue
+        price = line.purchase_price
+        latest[pk] = {
+            "date": line.ordered.isoformat() if line.ordered else None,
+            "order": line.order_id,
+            "reference": line.order.reference,
+            "status": line.order.status,
+            "quantity": num(line.quantity),
+            "price": num(price.amount) if price is not None else None,
+            "currency": str(price.currency) if price is not None else None,
+        }
+    return latest
+
+
+def filament_info(head, members, index, parameters, categories):
+    """Descriptor values from the head part, falling back to the first variant that has each one."""
+    info = {}
+    for pk in [head] + [pk for pk in members if pk != head]:
+        for key, value in parameters.get(pk, {}).items():
+            info.setdefault(key, value)
+    info["type"] = categories.get(index.parts[head]["category_id"], "")
+    parts = [info.get("brand"), info.get("type"), info.get("colour")]
+    info["title"] = " - ".join(part for part in parts if part) if info.get("brand") or info.get("colour") else ""
+    return info
+
+
+def enrich(page, members, index):
+    """Attach images, filament descriptors and purchase history to one page of groups."""
+    pks = {pk for group in page for pk in members[group["key"]]}
+    images = thumbnails(pks)
+    parameters = info_parameters(pks)
+    orders = last_orders(pks)
+    categories = dict(PartCategory.objects.filter(
+        pk__in={index.parts[group["key"]]["category_id"] for group in page},
+    ).values_list("pk", "name"))
+    for group in page:
+        group_members = members[group["key"]]
+        group["head"]["thumbnail"] = group_thumbnail(group_members, images)
+        group["filament"] = filament_info(group["key"], group_members, index, parameters, categories)
+        for row in group["parts"]:
+            row["last_order"] = orders.get(row["pk"])
+        dated = [(orders[pk]["date"] or "", orders[pk]["order"], pk) for pk in group_members if pk in orders]
+        if dated:
+            pk = max(dated)[2]
+            group["last_order"] = dict(orders[pk], part=pk, part_name=index.parts[pk]["name"])
+        else:
+            group["last_order"] = None
 
 
 def sort_groups(groups, ordering):
@@ -465,10 +576,9 @@ def summary(request, scope, params, panel_category, include_on_order):
     groups = [build_group(head, members[head], index, snapshot, covered_days, scope, include_on_order) for head in heads]
     groups = sort_groups(groups, ordering)
     page = groups[offset:offset + limit]
-    images = thumbnails({pk for group in page for pk in members[group["key"]]})
     for group in page:
         del group["_sort"]
-        group["head"]["thumbnail"] = group_thumbnail(members[group["key"]], images)
+    enrich(page, members, index)
     return {
         "count": len(groups),
         "results": page,

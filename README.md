@@ -241,8 +241,11 @@ The chips above the list count filaments, filaments to reorder, reels almost emp
 
 Each card shows:
 
+- Under the image: **Code**, **Colour**, **Brand** and **HEX** (with a colour swatch), read from the `Filament Code`, `Filament Colour`, `Filament Brand` and `Filament HEX Code` parameters on the template or its variants. Also **Last ordered** (date and a link to the purchase order) and **Last price** for the latest spool and refill. Only placed, on-hold and completed purchase orders count. The price is the line's purchase price per supplier pack, in the order's currency.
+- A title of **Brand - Type - Colour** (the type is the part's category, such as `PLA Matte`), linking to the part, with the InvenTree part name in small text below.
 - **On hand**, **Used** (in the selected period), **Burn rate**, **Cover** (days until stock runs out at that rate) and **On order**.
 - One bar per unit (kg, g, count): used (gray), opened (blue), sealed (green), no location (yellow), needs review (orange) and on order (striped violet). The legend lists only the parts that are present.
+- A **Variant** table listing every spool and refill variant, even ones with no stock, with its sealed, opened, on-order and used amounts and last price. Press **Open spool** or **Open refill** on a row to open a sealed package of that variant; rows with nothing sealed say so instead. On narrow screens each variant becomes a compact row showing only the amounts it has.
 - Up to two hints that say what to do next, such as reorder, assign IDs or review a reel.
 
 A filament is flagged **Reorder** when its cover is below **Reorder cover (days)** or any variant is below its InvenTree minimum stock. Turn on **Count on-order** to include open purchase orders when calculating cover. **Preliminary** means fewer than 30 days of reel history in the selected period.
@@ -253,9 +256,9 @@ Stock is classified by location: anything under **Opened filament location** is 
 
 Every opened spool or refill gets a 4-character reel ID such as `M2SX` or `8AG3`. IDs use `A–Z` and `2–9`, leaving out `I`, `O`, `0` and `1` so they are easy to read and type, and they are never reused.
 
-Press **Open reel** on a card. The dialog asks for:
+Press **Open spool** or **Open refill** on a variant row (or **Open** on a sealed item under **Reels & stock**). The dialog asks for:
 
-1. Which package to open.
+1. Which package to open (already selected when the variant has only one sealed package).
 2. Where it goes (one of your opened locations; the last one is remembered).
 3. The reel ID: generate one, or type the ID already printed on your label.
 

@@ -319,6 +319,41 @@ class SummaryTests(FilamentBase):
         data = self.summary(start=(dashboard.local_date() - timedelta(days=9)).isoformat(), include_on_order="true")
         self.assertFalse(data["results"][0]["reorder"])
 
+    def test_filament_descriptors_variant_rows_and_last_order(self):
+        from djmoney.money import Money
+
+        part_type = ContentType.objects.get_for_model(Part)
+        values = {self.template: {"Filament Brand": "Bambu Lab", "Filament Colour": "Black", "Filament Code": "10101"},
+                  self.refill: {"Filament HEX Code": "#000000", "Filament Code": "10199"}}
+        for part, params in values.items():
+            for name, data in params.items():
+                template, _ = ParameterTemplate.objects.get_or_create(name=name, model_type=part_type)
+                Parameter.objects.create(model_type=part_type, model_id=part.pk, template=template, data=data)
+        self.stock(self.spool, self.sealed, 2)
+        company = Company.objects.create(name="Bambu", is_supplier=True)
+        supplier_part = SupplierPart.objects.create(part=self.refill, supplier=company, SKU="R1")
+        today = dashboard.local_date()
+        for reference, days_ago, price, status in (
+            ("PO-1", 30, "9.99", PurchaseOrderStatus.COMPLETE), ("PO-2", 10, "12.50", PurchaseOrderStatus.PLACED),
+            ("PO-3", 1, "1.00", PurchaseOrderStatus.CANCELLED), ("PO-4", 0, "2.00", PurchaseOrderStatus.PENDING),
+        ):
+            order = PurchaseOrder.objects.create(supplier=company, reference=reference)
+            PurchaseOrderLineItem.objects.create(order=order, part=supplier_part, quantity=1, purchase_price=Money(price, "USD"))
+            PurchaseOrder.objects.filter(pk=order.pk).update(status=status.value, issue_date=today - timedelta(days=days_ago))
+
+        group = self.summary()["results"][0]
+        self.assertEqual(group["filament"], {"brand": "Bambu Lab", "colour": "Black", "code": "10101", "hex": "#000000",
+                                             "type": "PLA", "title": "Bambu Lab - PLA - Black"})
+        rows = {row["pk"]: row for row in group["parts"]}
+        self.assertEqual(list(rows), [self.spool.pk, self.refill.pk])
+        self.assertEqual((rows[self.spool.pk]["sealed"], rows[self.spool.pk]["sealed_entries"]), ("2", 1))
+        self.assertEqual((rows[self.refill.pk]["in_stock"], rows[self.refill.pk]["sealed_entries"]), ("0", 0))
+        self.assertIsNone(rows[self.spool.pk]["last_order"])
+        last = rows[self.refill.pk]["last_order"]
+        self.assertEqual((last["reference"], last["price"], last["currency"]), ("PO-2", "12.5", "USD"))
+        self.assertEqual((group["last_order"]["part"], group["last_order"]["date"]),
+                         (self.refill.pk, (today - timedelta(days=10)).isoformat()))
+
     def test_images_fall_back_to_first_group_member_with_an_image(self):
         self.stock(self.refill, self.sealed, 1)
         self.assertIsNone(self.summary()["results"][0]["head"]["thumbnail"])

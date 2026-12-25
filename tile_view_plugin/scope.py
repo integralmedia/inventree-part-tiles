@@ -10,6 +10,12 @@ OPENED_LOCATION = "OPENED_FILAMENT_LOCATION"
 FORECAST_COVER_DAYS = "FORECAST_COVER_DAYS"
 LOW_REMAINING_PERCENT = "LOW_REMAINING_PERCENT"
 SPOOL_PARAMETER = "With Spool"
+INFO_PARAMETERS = {
+    "code": ("Filament Code",),
+    "colour": ("Filament Colour", "Filament Color"),
+    "brand": ("Filament Brand",),
+    "hex": ("Filament HEX Code", "Filament Hex Code", "Filament HEX"),
+}
 
 KG_UNITS = {"kg", "kilogram", "kilograms"}
 COUNT_UNITS = {"ea", "each", "pcs", "pc", "piece", "pieces"}
@@ -92,6 +98,27 @@ def spool_part_ids(part_ids):
         template=template,
         data__iexact="True",
     ).values_list("model_id", flat=True))
+
+
+def info_parameters(part_ids):
+    """Filament descriptor parameters per part: {pk: {"code", "colour", "brand", "hex"}} (blank values omitted)."""
+    from common.models import Parameter
+    from part.models import Part
+
+    names = {name.lower(): key for key, aliases in INFO_PARAMETERS.items() for name in aliases}
+    result = {}
+    if not part_ids:
+        return result
+    rows = Parameter.objects.filter(
+        model_type=ContentType.objects.get_for_model(Part),
+        model_id__in=list(part_ids),
+        template__name__in=[name for aliases in INFO_PARAMETERS.values() for name in aliases],
+    ).values_list("model_id", "template__name", "data")
+    for pk, name, data in rows:
+        key = names.get(name.lower())
+        if key and (data or "").strip():
+            result.setdefault(pk, {}).setdefault(key, data.strip())
+    return result
 
 
 def unit_key(units):

@@ -151,7 +151,9 @@ function fdPlural(count, word, plural = `${word}s`) {
 
 function fdDate(value, withTime = false) {
   if (!value) return '\u2014';
-  const date = new Date(value);
+  // Date-only strings are parsed as UTC by Date(); treat them as local days.
+  const day = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.exec(value);
+  const date = day ? new Date(`${value}T00:00:00`) : new Date(value);
   if (Number.isNaN(date.getTime())) return value;
   return withTime
     ? date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
@@ -195,6 +197,25 @@ function fdLink(text, path, className = 'fd-link') {
 }
 
 const fdPartUrl = pk => `/web/part/${pk}/details`;
+const fdOrderUrl = pk => `/web/purchasing/purchase-order/${pk}/detail`;
+
+function fdMoney(amount, currency) {
+  if (amount == null) return '\u2014';
+  try {
+    return new Intl.NumberFormat(undefined, { style: 'currency', currency: currency || 'USD', currencyDisplay: 'narrowSymbol' }).format(Number(amount));
+  } catch {
+    return `${fdNumber(amount)} ${currency || ''}`.trim();
+  }
+}
+
+function fdColourSwatch(hex) {
+  const colours = String(hex || '').split(/[\s,;/]+/).map(value => value.replace(/^#?/, '#'))
+    .filter(value => /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value));
+  if (!colours.length) return null;
+  const swatch = fdEl('span', 'fd-colour');
+  swatch.style.background = colours.length > 1 ? `linear-gradient(135deg, ${colours.join(', ')})` : colours[0];
+  return swatch;
+}
 const fdStockUrl = pk => `/web/stock/item/${pk}/details`;
 
 async function fdCopy(text, button) {
@@ -956,7 +977,7 @@ class FilamentDashboard {
       banner.appendChild(fdIcon('spool', 28));
       const text = fdEl('div', 'fd-banner-text');
       text.appendChild(fdEl('strong', '', 'Start tracking usage'));
-      text.appendChild(fdEl('div', '', 'Each time you open a sealed spool or refill, press Open reel on that filament. It moves into your opened location and gets a short reel ID to write on the spool. Burn rates appear once reels are retired.'));
+      text.appendChild(fdEl('div', '', 'Each time you open a sealed spool or refill, press Open spool or Open refill on that variant. It moves into your opened location and gets a short reel ID to write on the spool. Burn rates appear once reels are retired.'));
       banner.appendChild(text);
       banner.appendChild(fdButton('How it works', () => this.showHelp(), { variant: 'fd-btn-subtle' }));
       this.bannerEl.appendChild(banner);
@@ -1008,6 +1029,7 @@ class FilamentDashboard {
       imageLink.appendChild(overlay);
     }
     media.appendChild(imageLink);
+    media.appendChild(this.specs(group));
     card.appendChild(media);
 
     const main = fdEl('div', 'fd-main');
@@ -1015,8 +1037,10 @@ class FilamentDashboard {
 
     const header = fdEl('div', 'fd-card-header');
     const title = fdEl('div', 'fd-title');
-    title.appendChild(fdLink(group.head.name, fdPartUrl(group.head.pk), 'fd-name'));
+    const heading = group.filament?.title || group.head.name;
+    title.appendChild(fdLink(heading, fdPartUrl(group.head.pk), 'fd-name'));
     const sub = fdEl('div', 'fd-subtitle');
+    if (heading !== group.head.name) sub.appendChild(fdEl('span', 'fd-partname', group.head.name));
     if (group.head.IPN) sub.appendChild(fdEl('span', '', group.head.IPN));
     if (group.full_group) sub.appendChild(fdBadge(`${fdPlural(group.variants, 'variant')}`, 'fd-badge-variant'));
     if (!group.head.active) sub.appendChild(fdBadge('Inactive', 'fd-badge-red'));
@@ -1029,6 +1053,7 @@ class FilamentDashboard {
       main.appendChild(fdEl('div', 'fd-dim fd-none', 'No stock, orders or usage recorded yet.'));
     }
     for (const bucket of group.buckets) main.appendChild(this.renderBucket(bucket, group.buckets.length > 1));
+    if (group.parts?.length) main.appendChild(this.renderVariants(group));
 
     const hints = this.hints(group);
     if (hints.length) {
@@ -1062,17 +1087,129 @@ class FilamentDashboard {
     toggle.setAttribute('aria-controls', detail.id);
     setToggle(expanded);
     footer.appendChild(toggle);
-    footer.appendChild(fdEl('div', 'fd-spacer'));
-    const sealed = group.buckets.reduce((sum, bucket) => sum + bucket.sealed.entries, 0);
-    if (sealed) {
-      footer.appendChild(fdButton('Open reel', () => this.openReel(group.key), {
-        variant: 'fd-btn-primary', title: 'Start using a sealed spool or refill',
-      }));
-    }
     main.appendChild(footer);
     main.appendChild(detail);
     if (expanded) this.renderDetail(group, detail);
     return card;
+  }
+
+  specs(group) {
+    const info = group.filament || {};
+    const list = fdEl('dl', 'fd-specs');
+    const add = (label, value) => {
+      const row = fdEl('div', 'fd-spec');
+      row.appendChild(fdEl('dt', '', label));
+      const dd = fdEl('dd');
+      if (value instanceof Node) dd.appendChild(value);
+      else dd.textContent = value || '\u2014';
+      if (!value) dd.classList.add('fd-dim');
+      row.appendChild(dd);
+      list.appendChild(row);
+    };
+    add('Code', info.code ? fdEl('span', 'fd-mono', info.code) : '');
+    add('Colour', info.colour);
+    add('Brand', info.brand);
+    const swatch = fdColourSwatch(info.hex);
+    if (swatch) {
+      const hex = fdEl('span', 'fd-hex');
+      hex.appendChild(swatch);
+      hex.appendChild(fdEl('span', 'fd-mono', info.hex.toUpperCase()));
+      add('HEX', hex);
+    } else {
+      add('HEX', info.hex);
+    }
+    const last = group.last_order;
+    if (last) {
+      const when = fdEl('span', 'fd-spec-order');
+      when.appendChild(document.createTextNode(fdDate(last.date)));
+      const ref = fdLink(last.reference, fdOrderUrl(last.order), 'fd-link fd-spec-ref');
+      ref.title = `${last.reference} \u00b7 ${last.part_name}`;
+      when.appendChild(ref);
+      add('Last ordered', when);
+    } else {
+      add('Last ordered', '');
+    }
+    const prices = fdEl('span', 'fd-spec-prices');
+    for (const kind of ['spool', 'refill']) {
+      const latest = (group.parts || []).filter(part => part.kind === kind && part.last_order?.price != null)
+        .sort((a, b) => String(b.last_order.date).localeCompare(String(a.last_order.date)))[0];
+      if (!latest) continue;
+      const line = fdEl('span', '', `${fdMoney(latest.last_order.price, latest.last_order.currency)} `);
+      line.appendChild(fdEl('span', 'fd-dim', fdKindLabel(kind).toLowerCase()));
+      line.title = `${latest.name} \u00b7 ${latest.last_order.reference} \u00b7 ${fdDate(latest.last_order.date)}`;
+      prices.appendChild(line);
+    }
+    add('Last price', prices.childNodes.length ? prices : '');
+    return list;
+  }
+
+  renderVariants(group) {
+    const wrap = fdEl('div', 'fd-variants');
+    const table = fdEl('table', 'fd-vtable');
+    const head = fdEl('tr');
+    for (const label of ['Variant', 'Sealed', 'Opened', 'On order', 'Used', 'Last price', '']) head.appendChild(fdEl('th', '', label));
+    table.appendChild(fdEl('thead')).appendChild(head);
+    const body = fdEl('tbody');
+    const cell = (value, unit, tone = '', label = '') => {
+      const td = fdEl('td', 'fd-vnum');
+      td.dataset.label = label;
+      const zero = !Number(value);
+      td.textContent = zero ? '\u2013' : fdQty(value, unit);
+      if (zero) td.classList.add('fd-dim');
+      else if (tone) td.classList.add(tone);
+      return td;
+    };
+    for (const part of group.parts) {
+      const row = fdEl('tr');
+      const name = fdEl('td', 'fd-vname');
+      const label = fdEl('div', 'fd-vlabel');
+      label.appendChild(fdBadge(fdKindLabel(part.kind), part.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
+      label.appendChild(fdLink(part.name, fdPartUrl(part.pk), 'fd-vlink'));
+      if (Number(part.minimum_stock) > 0 && Number(part.in_stock) < Number(part.minimum_stock)) {
+        label.appendChild(fdBadge('Below min', 'fd-badge-red', `Minimum stock ${fdNumber(part.minimum_stock)}, in stock ${fdNumber(part.in_stock)}`));
+      }
+      if (!part.active) label.appendChild(fdBadge('Inactive', 'fd-badge-red'));
+      name.appendChild(label);
+      row.appendChild(name);
+      const sealed = cell(part.sealed, part.unit_bucket, 'fd-vsealed', 'Sealed');
+      if (Number(part.unlocated) || Number(part.review)) {
+        const extra = [Number(part.unlocated) && `${fdQty(part.unlocated, part.unit_bucket)} without a location`,
+          Number(part.review) && `${fdQty(part.review, part.unit_bucket)} needs review`].filter(Boolean).join(', ');
+        sealed.title = `Also ${extra}`;
+      }
+      row.appendChild(sealed);
+      const opened = cell(part.opened, part.unit_bucket, '', 'Opened');
+      if (part.reels) opened.title = fdPlural(part.reels, 'reel') + ' with an ID';
+      row.appendChild(opened);
+      row.appendChild(cell(part.on_order, part.unit_bucket, 'fd-vorder', 'On order'));
+      const used = cell(part.used, part.unit_bucket, '', 'Used');
+      if (part.used_reels) used.title = `${fdPlural(part.used_reels, 'reel')} used up in the selected period`;
+      row.appendChild(used);
+      const price = fdEl('td', 'fd-vnum');
+      price.dataset.label = 'Last price';
+      if (part.last_order?.price != null) {
+        price.textContent = fdMoney(part.last_order.price, part.last_order.currency);
+        price.title = `${part.last_order.reference} \u00b7 ${fdDate(part.last_order.date)}`;
+      } else {
+        price.textContent = '\u2013';
+        price.classList.add('fd-dim');
+      }
+      row.appendChild(price);
+      const action = fdEl('td', 'fd-vaction');
+      const noun = fdKindLabel(part.kind).toLowerCase();
+      if (part.sealed_entries) {
+        action.appendChild(fdButton(`Open ${noun}`, () => this.openReel(group.key, null, part.pk), {
+          variant: 'fd-btn-primary fd-btn-sm', title: `Start using a sealed ${noun} of ${part.name}`,
+        }));
+      } else {
+        action.appendChild(fdEl('span', 'fd-dim fd-vnone', `No sealed ${noun}`));
+      }
+      row.appendChild(action);
+      body.appendChild(row);
+    }
+    table.appendChild(body);
+    wrap.appendChild(table);
+    return wrap;
   }
 
   statusPills(group) {
@@ -1461,7 +1598,7 @@ class FilamentDashboard {
 
   // ── Open reel ──────────────────────────────────────────────────────────────
 
-  async openReel(head, stockPk) {
+  async openReel(head, stockPk, partPk) {
     const modal = fdModal({ title: 'Open a reel', subtitle: 'Loading\u2026', thumbnail: null, width: 600 });
     modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }));
     modal.body.appendChild(fdEl('div', 'fd-dim', 'Loading sealed stock\u2026'));
@@ -1475,10 +1612,13 @@ class FilamentDashboard {
     }
     if (!modal.dialog.isConnected) return;
     modal.dialog.querySelector('.fd-modal-header .fd-thumb')?.replaceWith(fdThumb(detail.thumbnail, detail.name, 'fd-thumb-sm'));
-    modal.setTitle('Open a reel', detail.name);
-    const sealed = detail.stock.filter(stock => stock.state === 'sealed' && !stock.serialized);
+    const variant = partPk ? detail.parts.find(part => part.pk === partPk) : null;
+    const sealed = detail.stock.filter(stock => stock.state === 'sealed' && !stock.serialized && (!variant || stock.part === variant.pk));
+    const noun = variant ? fdKindLabel(variant.kind).toLowerCase() : 'reel';
+    modal.setTitle(`Open a ${noun}`, variant ? variant.name : detail.name);
+    if (variant) modal.dialog.querySelector('.fd-modal-header .fd-thumb')?.replaceWith(fdThumb(variant.thumbnail, variant.name, 'fd-thumb-sm'));
     if (!sealed.length) {
-      modal.body.replaceChildren(fdEl('div', 'fd-alert', 'There is no sealed stock left for this filament.'));
+      modal.body.replaceChildren(fdEl('div', 'fd-alert', `There is no sealed ${variant ? noun : 'stock'} left for this filament.`));
       return;
     }
     if (!locations.length) {
@@ -1491,7 +1631,7 @@ class FilamentDashboard {
     const form = fdEl('form', 'fd-form');
     form.appendChild(fdEl('p', 'fd-intro', 'Opening moves one sealed spool or refill into your opened location and gives it a reel ID to write on the spool.'));
 
-    form.appendChild(fdEl('div', 'fd-step', '1 \u00b7 Which package are you opening?'));
+    form.appendChild(fdEl('div', 'fd-step', sealed.length > 1 ? '1 \u00b7 Which package are you opening?' : '1 \u00b7 Package'));
     form.appendChild(fdChoices('fd-open-stock', sealed.map(stock => ({
       value: stock.pk,
       label: stock.part_name,
@@ -1544,7 +1684,7 @@ class FilamentDashboard {
     form.appendChild(error);
     modal.body.replaceChildren(form);
 
-    const submit = fdSubmit('Open reel', modal, error, async () => {
+    const submit = fdSubmit(`Open ${noun}`, modal, error, async () => {
       if (!form.reportValidity() || !picker.validate()) return;
       const payload = {
         stock_item: selected.pk,
@@ -1559,7 +1699,7 @@ class FilamentDashboard {
       modal.setTitle('Reel opened', `${reel.part.name} \u00b7 ${fdKindLabel(reel.kind)} \u00b7 ${reel.stock?.location || ''}`);
       const more = sealed.length > 1 || Number(selected.quantity) - Number(payload.quantity || 1) > 0;
       fdShowCode(modal, reel.code, `Write ${reel.code} on the spool or its label. Use it later to record what\u2019s left and to retire the reel.`,
-        more ? [fdButton('Open another', () => { modal.close(); this.openReel(head); }, { variant: 'fd-btn-subtle' })] : []);
+        more ? [fdButton('Open another', () => { modal.close(); this.openReel(head, null, partPk); }, { variant: 'fd-btn-subtle' })] : []);
       this.afterChange();
     });
     form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
@@ -1966,7 +2106,7 @@ class FilamentDashboard {
       steps.appendChild(item);
     };
     step('Sealed stock', 'Spools and refills in any location other than your opened location count as sealed.');
-    step('Open reel', 'When you start a spool or refill, press Open reel. One package moves to the opened location and gets a 4-character reel ID such as M2SX. Write it on the spool.');
+    step('Open a spool or refill', 'When you start one, press Open spool or Open refill on its variant row. One package moves to the opened location and gets a 4-character reel ID such as M2SX. Write it on the spool.');
     step('Update remaining (optional)', 'Record roughly how much is left. Reels at or below the low threshold are flagged as almost empty.');
     step('Retire', 'When a reel is empty, retire it. Its stock is removed and it counts as used, which drives the burn rate.');
     modal.body.appendChild(steps);
@@ -2146,9 +2286,20 @@ function fdInjectStyles() {
     .fd-card::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: transparent; z-index: 1; }
     .fd-card-red::before { background: var(--mantine-color-red-filled, #fa5252); }
     .fd-card-orange::before { background: var(--mantine-color-orange-filled, #fd7e14); }
-    .fd-media { flex: 0 0 128px; border-right: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-default-hover); }
-    .fd-media-link { display: block; position: relative; padding: 10px; }
-    .fd-media .fd-thumb { width: 108px; height: 108px; border: none; background: transparent; }
+    .fd-media { flex: 0 0 176px; border-right: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-default-hover);
+      display: flex; flex-direction: column; }
+    .fd-media-link { display: block; position: relative; padding: 12px 12px 6px; }
+    .fd-media .fd-thumb { width: 152px; height: 120px; border: none; background: transparent; }
+    .fd-specs { margin: 0; padding: 4px 12px 12px; display: flex; flex-direction: column; gap: 5px; font-size: 0.74rem; }
+    .fd-spec { display: flex; flex-direction: column; min-width: 0; }
+    .fd-spec dt { font-size: 0.62rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--mantine-color-dimmed); }
+    .fd-spec dd { margin: 0; line-height: 1.35; word-break: break-word; }
+    .fd-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .fd-hex { display: inline-flex; align-items: center; gap: 6px; }
+    .fd-colour { width: 14px; height: 14px; border-radius: 4px; border: 1px solid rgba(0,0,0,.25); flex-shrink: 0; display: inline-block; }
+    .fd-spec-order { display: inline-flex; flex-wrap: wrap; gap: 0 6px; }
+    .fd-spec-ref { font-size: 0.7rem; }
+    .fd-spec-prices { display: flex; flex-direction: column; }
     .fd-group-overlay { position: absolute; top: 8px; right: 8px; background: var(--mantine-color-blue-filled); color: #fff;
       border-radius: 4px; padding: 3px 4px; display: flex; pointer-events: none; }
     .fd-thumb { display: flex; align-items: center; justify-content: center; border-radius: 6px; overflow: hidden; flex-shrink: 0;
@@ -2163,6 +2314,7 @@ function fdInjectStyles() {
     .fd-name { font-weight: 600; font-size: 0.98rem; color: var(--mantine-color-text); text-decoration: none; line-height: 1.3; word-break: break-word; }
     .fd-name:hover { color: var(--mantine-color-anchor); text-decoration: underline; }
     .fd-subtitle { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 0.76rem; color: var(--mantine-color-dimmed); }
+    .fd-partname { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.72rem; }
     .fd-pills { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
     .fd-pills-left { justify-content: flex-start; }
     .fd-none { font-size: 0.82rem; }
@@ -2208,6 +2360,38 @@ function fdInjectStyles() {
     .fd-hint-orange .fd-hint-dot { background: var(--mantine-color-orange-filled, #fd7e14); }
     .fd-hint-yellow .fd-hint-dot { background: var(--mantine-color-yellow-filled, #fab005); }
 
+    .fd-variants { border: 1px solid var(--mantine-color-default-border); border-radius: 8px; overflow-x: auto; }
+    .fd-vtable { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+    .fd-vtable th { text-align: right; padding: 6px 10px; font-size: 0.64rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+      color: var(--mantine-color-dimmed); background: var(--mantine-color-default-hover); border-bottom: 1px solid var(--mantine-color-default-border); white-space: nowrap; }
+    .fd-vtable th:first-child { text-align: left; }
+    .fd-vtable td { padding: 6px 10px; border-bottom: 1px solid var(--mantine-color-default-border); vertical-align: middle; }
+    .fd-vtable tr:last-child td { border-bottom: none; }
+    .fd-vtable tbody tr:hover { background: var(--mantine-color-default-hover); }
+    .fd-vname { width: 100%; min-width: 220px; }
+    .fd-vlabel { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .fd-vlabel .fd-badge { min-width: 44px; justify-content: center; }
+    .fd-vlink { color: var(--mantine-color-text); text-decoration: none; font-size: 0.78rem; }
+    .fd-vlink:hover { color: var(--mantine-color-anchor); text-decoration: underline; }
+    .fd-vnum { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .fd-vsealed { color: var(--mantine-color-green-text); font-weight: 600; }
+    .fd-vorder { color: var(--mantine-color-violet-text); }
+    .fd-vaction { text-align: right; white-space: nowrap; width: 1%; }
+    .fd-vnone { font-size: 0.72rem; }
+    .fd-variants { container: fd-variants / inline-size; }
+    @container fd-variants (max-width: 620px) {
+      .fd-vtable thead { display: none; }
+      .fd-vtable, .fd-vtable tbody { display: block; }
+      .fd-vtable tr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 8px 10px;
+        border-bottom: 1px solid var(--mantine-color-default-border); }
+      .fd-vtable tr:last-child { border-bottom: none; }
+      .fd-vtable td { padding: 0; border: none; }
+      .fd-vname { flex: 1 1 100%; min-width: 0; }
+      .fd-vnum.fd-dim { display: none; }
+      .fd-vnum[data-label]::before { content: attr(data-label); margin-right: 5px; font-size: 0.62rem; font-weight: 700;
+        letter-spacing: 0.05em; text-transform: uppercase; color: var(--mantine-color-dimmed); }
+      .fd-vaction { margin-left: auto; width: auto; }
+    }
     .fd-card-footer { display: flex; align-items: center; gap: 8px; padding-top: 8px; border-top: 1px solid var(--mantine-color-default-border); }
     .fd-toggle-btn .fd-icon { transition: transform .2s; }
     .fd-toggle-btn.fd-open .fd-icon { transform: rotate(180deg); }
@@ -2351,7 +2535,9 @@ function fdInjectStyles() {
     @media (max-width: 640px) {
       .fd-card { flex-direction: column; }
       .fd-media { flex: none; border-right: none; border-bottom: 1px solid var(--mantine-color-default-border); }
+      .fd-media { flex-direction: row; align-items: flex-start; }
       .fd-media .fd-thumb { width: 72px; height: 72px; }
+      .fd-specs { flex-direction: row; flex-wrap: wrap; gap: 6px 16px; padding-top: 12px; }
       .fd-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .fd-item { flex-wrap: wrap; }
       .fd-code-picker .fd-choices { flex-direction: column; }
