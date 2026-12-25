@@ -276,7 +276,73 @@ The variant modal shows its stock in sections:
 
 Type an ID in the **Reel ID** box in the toolbar to see any reel, including retired ones, with its full history.
 
-Each reel shows **Bambu RFID: Not linked yet**. That is where a future RFID reader or Bambu Lab printer integration will show the spool's tag UUID; nothing reads tags yet.
+Each reel shows its **Printer slot**, linked **Bambu RFID** tag and whether **Printer estimates** are on. See [Bambu Lab printers](#bambu-lab-printers).
+
+#### Bambu Lab printers
+
+Optional. A small **collector** container keeps a local MQTT connection to each Bambu Lab printer (LAN, no Bambu cloud). Bambu has no public REST API; local MQTT on TCP 8883 is the only source of AMS data. The collector reports which spool is in each AMS or external slot, its RFID tag, material, colour and the printer's remaining estimate. The plugin decides what that means for reels. It is the single source of truth for printers, tag links, rules and history.
+
+```
+Bambu printers ──MQTT/TLS 8883──▶ collector container ──HTTPS (API token)──▶ InvenTree + Part Tiles
+               ──SSDP UDP 2021──▶  (discovery, optional)                      (registry, tag links, UI, audit)
+```
+
+Press the **printer** button in the dashboard toolbar:
+
+- **Slots & tags** (everyone): every printer, AMS unit and slot with colour, material, printer estimate and the reel in it. States: *Linked*, *Unlinked tag* (press **Link…** and enter the reel ID on the spool), *No tag* (press **Assign…** for spools without a Bambu RFID), *Manual* (**Clear** removes a hand assignment), *Tag in two slots*, *Retired reel* (unlink the tag), *Empty*, *Not current* (no recent report) and *Not tracked*. **Unlinked tags** lists every tag seen that has no reel yet.
+- **Settings** (staff): collector key approval, printers found on the network, adding/editing printers and access codes, certificate trust, AMS and slot names, **Position verified** and **Do not track this slot**, and recent printer activity.
+
+How it behaves:
+
+- A Bambu RFID tag is linked to a reel once. After that, inserting the spool in any AMS moves the reel's **Printer slot** automatically, and printer estimates are saved as remaining readings (source *printer*) when **Printer remaining estimates** is on. A reading is saved when the spool is inserted or the estimate changes. Printer estimates win over manual ones; a manual estimate stays until the printer reports a new value.
+- A reused tag (for example, a refill on an old spool) must be unlinked first. Unlinking needs a reason and is audited.
+- Turn printer estimates off per reel (reel details) or per filament (**Printer estimates** in the variant modal). Slots are still tracked.
+- When the printer estimate reaches **Suggest retiring at (%)** the reel appears under **Reels to retire**. Reels are never retired automatically.
+- The dashboard shows a banner when the collector is offline or not approved, a printer cannot connect, or a printer stops reporting.
+- Unknown tags and conflicts notify the **Printer notification group** (default: all staff).
+
+##### Setup
+
+1. **Service user.** Create an InvenTree user such as `bambu-collector` (no roles or groups needed). Create an API token for it (Admin › Users › API tokens, or log in as that user). Choose it in the plugin setting **Printer collector user**. Only that user can call the collector endpoints.
+2. **Token secret.** On the Docker host, save the token. The container runs as uid 10001, so the file must be readable:
+   ```bash
+   mkdir -p secrets && printf '%s' 'inv-…token…' > secrets/bambu_collector_token && chmod 644 secrets/bambu_collector_token
+   ```
+3. **Start the collector.** The InvenTree compose file defines `bambu-collector` under the `bambu` profile:
+   ```bash
+   docker compose --profile bambu up -d --build bambu-collector
+   docker compose logs -f bambu-collector
+   ```
+   It uses host networking so it can hear printer discovery broadcasts, and calls InvenTree on `http://127.0.0.1:${INVENTREE_HTTP_PORT}`. Its RSA key and delivery queue live in the `bambu-collector-data` volume.
+4. **Approve the collector.** The log prints a fingerprint. Open **Printers › Settings**, compare the fingerprint and press **Approve**. Revoking the key wipes all stored access codes. A new container generates a new key that needs approval again.
+5. **Add printers.** Discovered printers appear under **Found on the network**; press **Add…**. Or use **Add printer…** with the serial number and IP. Enter the **access code** shown on the printer's network settings. The code is encrypted with the collector's public key; InvenTree cannot read it back. LAN-only mode is not required. Give each printer a DHCP reservation.
+6. **Trust the certificate.** The collector reads the printer's TLS certificate without sending credentials, then offers it. Compare the subject (the printer serial) and press **Trust certificate**. The collector then connects only to that exact certificate. A changed certificate (factory reset or board swap) stops the connection until you trust it again.
+7. **Link tags.** Load Bambu spools; their tags appear as **Unlinked tags**. Link each one to the reel ID on the spool. Assign untagged spools by hand.
+8. Turn on **Printer remaining estimates** once the slot data looks right.
+
+Plugin settings: **Printer remaining estimates** (default off), **Printer collector user**, **Printer notification group**, **Printer data freshness (minutes)** (15), **Printer full refresh (minutes)** (15), **Unlinked tag reminder (hours)** (0 = once per insertion), **Suggest retiring at (%)** (0 = off), **Printer history retention (days)** (90; audit events are kept), **Printer discovery** (on).
+
+##### Networking and VLANs
+
+- The collector needs **TCP 8883** to every printer. Routing across VLANs is fine.
+- Discovery needs the printers' **SSDP NOTIFY broadcasts on UDP 2021** to reach the Docker host. Broadcasts do not cross VLANs. Either relay UDP 2021 or add those printers by IP; discovery is only a convenience.
+- Bambu printers accept a small number of local MQTT clients (Bambu Studio, Handy, Home Assistant and so on). The collector uses one connection per printer and backs off when a printer refuses because of the client limit.
+- Check health with `docker inspect -f '{{.State.Health.Status}}' inventree-stable-bambu-collector`. Inside the container, `http://127.0.0.1:8765/` returns key status, queue depth and per-printer state.
+
+##### Tested hardware
+
+| | Status |
+|---|---|
+| X2D | SSDP discovery and TLS certificate fetch verified on real hardware |
+| X1C, H2C, X2D MQTT reports | Parsed from Bambu Studio's published message format. Pilot on each printer before enabling estimates |
+| AMS (original), AMS 2 Pro, AMS HT, external spool | Supported by the parser (tray presence, RFID UUID, remaining, humidity). Verify slot numbering with **Position verified** |
+| Non-Bambu spools | No RFID. Assign by hand; printers report no remaining estimate |
+
+Pilot each printer: add it, trust the certificate, then check that **Slots & tags** matches the physical AMS (slot numbers, colours, empty slots) before turning on **Printer remaining estimates**.
+
+The collector code is in [`collector/`](collector/). Tests: `docker build -t part-tiles-bambu-collector:dev collector && docker run --rm -v $PWD/collector/tests:/app/tests:ro part-tiles-bambu-collector:dev python -m unittest discover -s tests`.
+
+The future RFID check-in/out and label-printing services can use the same pattern: a separate container with its own service user, calling plugin endpoints, with Part Tiles as the source of truth.
 
 ---
 

@@ -1,0 +1,310 @@
+import base64
+from datetime import timedelta
+from unittest import mock
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from django.contrib.auth import get_user_model
+from django.utils import timezone
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.test import APIRequestFactory, force_authenticate
+
+from stock.models import StockItem
+
+from tile_view_plugin import dashboard, printers, reels
+from tile_view_plugin.api import CollectorConfigView, CollectorObservationView, PrintersView, SlotUpdateView
+from tile_view_plugin.models import (
+    AmsAttachment,
+    AmsUnit,
+    CollectorKey,
+    Printer,
+    ReelTag,
+    RemainingReading,
+    Slot,
+)
+
+from plugin_settings import plugin_settings
+from test_filament import FilamentBase
+
+UUID_A = "A1B2C3D4E5F60718293A4B5C6D7E8F90"
+UUID_B = "0F1E2D3C4B5A69788796A5B4C3D2E1F0"
+
+
+def private_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=3072)
+
+
+def public_pem(key):
+    return key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode()
+
+
+def decrypt(key, ciphertext):
+    return key.decrypt(
+        base64.b64decode(ciphertext),
+        padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+    ).decode()
+
+
+class PrinterBase(FilamentBase):
+    keys = None
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if PrinterBase.keys is None:
+            PrinterBase.keys = [private_key(), private_key()]
+
+    def setUp(self):
+        super().setUp()
+        self.collector = get_user_model().objects.create(username="collector")
+        self.settings = {
+            "FILAMENT_CATEGORY": self.filament.pk, "OPENED_FILAMENT_LOCATION": self.opened.pk,
+            "BAMBU_COLLECTOR_USER": self.collector.pk, "BAMBU_AUTO_REMAINING": True,
+        }
+        self.use_settings()
+        self.clock = timezone.now() - timedelta(minutes=5)
+        self.notify = self.enterContext(mock.patch.object(printers, "notify"))
+        self.printer = Printer.objects.create(serial="PRINTER0001", name="X1C", host="10.0.0.5", model="BL-P001")
+        self.other = Printer.objects.create(serial="PRINTER0002", name="H2C", host="10.0.0.6", model="O1C")
+
+    def use_settings(self, **changes):
+        self.settings.update(changes)
+        self.enterContext(plugin_settings(**self.settings))
+
+    def reel(self):
+        return self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
+
+    def ingest(self, printer=None, slots=(), ams=None, seconds=1):
+        self.clock += timedelta(seconds=seconds)
+        printer = printer or self.printer
+        if ams is None:
+            ams = [{"index": 0, "serial": "AMS0001", "kind": "ams"}]
+        return printers.ingest(self.plugin, {
+            "schema": 1, "printer": printer.serial, "observed_at": self.clock.isoformat(), "ams": ams, "slots": list(slots),
+        })
+
+    @staticmethod
+    def tray(tray=0, uuid=UUID_A, remain=80, present=True, **extra):
+        return {"kind": "ams", "ams_index": 0, "tray": tray, "present": present, "tray_uuid": uuid,
+                "material": "PLA", "remain": remain, **extra}
+
+    def link(self, reel, identifier=UUID_A):
+        return printers.link_tag(self.plugin, self.user, {"namespace": "bambu-uuid", "identifier": identifier, "code": reel.code})
+
+    def slot(self, tray=0, unit="sn:AMS0001"):
+        return Slot.objects.get(key=f"ams:{unit}:{tray}")
+
+    def printer_readings(self, reel):
+        return list(RemainingReading.objects.filter(reel=reel, source="printer").values_list("entered_value", flat=True))
+
+
+class CollectorTrustTests(PrinterBase):
+    def enroll(self, key):
+        return printers.enroll({"public_key": public_pem(key), "version": "test"})["fingerprint"]
+
+    def test_access_codes_only_reach_the_approved_key_and_never_read_back(self):
+        first = self.enroll(self.keys[0])
+        with self.assertRaises(ValidationError):
+            printers.update_printer(self.user, self.printer.serial, {"access_code": "12345678"})
+        printers.approve_key(self.user, first)
+        printers.update_printer(self.user, self.printer.serial, {"access_code": "12345678"})
+        key = CollectorKey.objects.get(fingerprint=first)
+        config, _ = printers.collector_config(self.plugin, key)
+        entry = next(item for item in config["printers"] if item["serial"] == self.printer.serial)
+        self.assertEqual(decrypt(self.keys[0], entry["access_code"]), "12345678")
+        self.assertIsNone(printers.collector_config(self.plugin, None)[0]["printers"][0]["access_code"])
+        overview = printers.overview(self.plugin, self.user)
+        self.assertNotIn("12345678", str(overview))
+        self.assertNotIn(entry["access_code"], str(overview))
+        self.assertEqual(overview["printers"][1]["access_code"], "set")
+
+        second = self.enroll(self.keys[1])
+        printers.approve_key(self.user, second)
+        self.printer.refresh_from_db()
+        self.assertEqual(self.printer.access_code_ciphertext, "")
+        self.assertEqual(CollectorKey.objects.get(fingerprint=first).status, "revoked")
+        with self.assertRaises(PermissionDenied):
+            self.enroll(self.keys[0])
+
+    def test_collector_endpoints_require_the_collector_user_and_support_etags(self):
+        factory = APIRequestFactory()
+
+        def get(user, **headers):
+            request = factory.get("/plugin/tileview/filament/collector/config/", **headers)
+            force_authenticate(request, user=user)
+            return CollectorConfigView.as_view(plugin=self.plugin)(request)
+
+        self.assertEqual(get(self.user).status_code, 403)
+        response = get(self.collector)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(get(self.collector, HTTP_IF_NONE_MATCH=response["ETag"]).status_code, 304)
+        observation = factory.post("/x/", {"schema": 1}, format="json")
+        force_authenticate(observation, user=self.collector)
+        self.assertEqual(CollectorObservationView.as_view(plugin=self.plugin)(observation).status_code, 403)
+
+    def test_discovery_follows_dhcp_changes_by_serial(self):
+        printers.report_discovered({"printers": [
+            {"serial": "printer0001", "host": "10.0.0.99", "name": "X1C"},
+            {"serial": "NEWPRINTER9", "host": "10.0.0.50", "name": "New", "model": "N6"},
+        ]})
+        self.printer.refresh_from_db()
+        self.assertEqual(self.printer.host, "10.0.0.99")
+        discovered = printers.overview(self.plugin, self.user)["discovered"]
+        self.assertEqual([item["serial"] for item in discovered], ["NEWPRINTER9"])
+        self.assertEqual(printers.create_printer(self.user, {"serial": "NEWPRINTER9"}).host, "10.0.0.50")
+
+    def test_admin_views_are_staff_only(self):
+        clerk = get_user_model().objects.create(username="clerk", is_superuser=True)
+        self.ingest(slots=[self.tray()])
+        response = self.api(SlotUpdateView, "post", {"excluded": True}, user=clerk, pk=self.slot().pk)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.api(PrintersView, user=clerk).status_code, 200)
+        self.assertNotIn("collector", self.api(PrintersView, user=clerk).data)
+
+
+class IngestTests(PrinterBase):
+    def test_linked_tag_places_reel_and_saves_estimates_only_on_change(self):
+        reel = self.reel()
+        quantity = reel.stock_item.quantity
+        self.link(reel)
+        self.ingest(slots=[self.tray(remain=80)])
+        slot = self.slot()
+        self.assertEqual((slot.reel_id, slot.reel_source), (reel.pk, "rfid"))
+        self.ingest(slots=[self.tray(remain=80)])
+        self.ingest(slots=[self.tray(remain=75)])
+        self.assertEqual(self.printer_readings(reel), [80, 75])
+        reading = RemainingReading.objects.filter(reel=reel).last()
+        self.assertEqual((reading.mode, reading.slot_label), ("percent", "X1C \u203a AMS 1 slot 1"))
+        self.assertEqual(StockItem.objects.get(pk=reel.stock_item_id).quantity, quantity)
+        payload = dashboard.reel_payload(reel, self.scope)
+        self.assertEqual(payload["rfid_uuid"], UUID_A)
+        self.assertEqual(payload["printer"]["placement"]["label"], "X1C \u203a AMS 1 slot 1")
+
+    def test_stale_and_out_of_order_snapshots_are_ignored(self):
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray(remain=80)])
+        self.assertEqual(self.ingest(slots=[self.tray(remain=10)], seconds=-30), {"status": "stale"})
+        self.clock = timezone.now() - timedelta(hours=1)
+        self.printer.observed_at = None
+        self.printer.save()
+        self.assertFalse(self.ingest(slots=[self.tray(remain=60)])["fresh"])
+        self.assertEqual(self.printer_readings(reel), [80])
+        with self.assertRaises(ValidationError):
+            self.clock = timezone.now() + timedelta(minutes=10)
+            self.ingest(slots=[self.tray()])
+
+    def test_manual_estimate_holds_until_the_reel_is_reinserted(self):
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray(remain=80)])
+        reels.record_remaining(self.scope, self.user, code=reel.code, value="0.5")
+        self.ingest(slots=[self.tray(remain=80)])
+        self.assertEqual(RemainingReading.objects.filter(reel=reel).last().source, "dashboard")
+        self.ingest(slots=[self.tray(present=False, uuid="", remain=None)])
+        self.assertIsNone(self.slot().reel_id)
+        self.ingest(slots=[self.tray(remain=80)])
+        self.assertEqual(self.printer_readings(reel), [80, 80])
+
+    def test_global_switch_and_exclusions_track_without_writing_or_replaying(self):
+        reel = self.reel()
+        self.link(reel)
+        self.use_settings(BAMBU_AUTO_REMAINING=False)
+        self.ingest(slots=[self.tray(remain=80)])
+        self.assertEqual(self.slot().reel_id, reel.pk)
+        self.use_settings(BAMBU_AUTO_REMAINING=True)
+        self.ingest(slots=[self.tray(remain=80)])
+        self.assertEqual(self.printer_readings(reel), [])
+        printers.set_part_auto(self.user, self.scope, self.spool.pk, {"enabled": False})
+        self.ingest(slots=[self.tray(remain=70)])
+        printers.set_part_auto(self.user, self.scope, self.spool.pk, {"enabled": True})
+        printers.set_reel_auto(self.user, reel.code, {"enabled": False})
+        self.ingest(slots=[self.tray(remain=60)])
+        self.assertEqual(self.printer_readings(reel), [])
+        printers.set_reel_auto(self.user, reel.code, {"enabled": True})
+        self.ingest(slots=[self.tray(remain=55)])
+        self.assertEqual(self.printer_readings(reel), [55])
+
+    def test_unlinked_tags_queue_notify_once_and_link_in_place(self):
+        self.ingest(slots=[self.tray()])
+        self.ingest(slots=[self.tray()])
+        self.assertEqual(self.notify.call_count, 1)
+        overview = printers.overview(self.plugin, self.user)
+        self.assertEqual([(tag["identifier"], tag["in_slot"]) for tag in overview["unlinked"]], [(UUID_A, True)])
+        self.assertEqual(overview["printers"][1]["ams"][0]["slots"][0]["state"], "unlinked")
+        reel = self.reel()
+        self.link(reel)
+        self.assertEqual(self.slot().reel_id, reel.pk)
+        self.assertEqual(printers.overview(self.plugin, self.user)["unlinked"], [])
+
+    def test_tag_reuse_requires_unlink_and_relink(self):
+        first, second = self.reel(), self.reel()
+        self.link(first)
+        self.ingest(slots=[self.tray()])
+        with self.assertRaises(reels.ReelConflict):
+            self.link(second)
+        with self.assertRaises(ValidationError):
+            printers.unlink_tag(self.user, {"namespace": "bambu-uuid", "identifier": UUID_A})
+        printers.unlink_tag(self.user, {"namespace": "bambu-uuid", "identifier": UUID_A, "reason": "Respooled"})
+        self.assertIsNone(self.slot().reel_id)
+        self.link(second)
+        self.assertEqual(self.slot().reel_id, second.pk)
+        self.assertEqual(ReelTag.objects.filter(identifier=UUID_A).count(), 2)
+
+    def test_same_tag_in_two_live_slots_is_a_conflict(self):
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray(remain=80)])
+        self.ingest(self.other, slots=[self.tray(remain=40)], ams=[{"index": 0, "serial": "AMS0002", "kind": "ams_2_pro"}])
+        conflicted = self.slot(unit="sn:AMS0002")
+        self.assertIsNone(conflicted.reel_id)
+        self.assertEqual(self.slot().reel_id, reel.pk)
+        self.assertEqual(self.printer_readings(reel), [80])
+        states = {slot["label"]: slot["state"] for row in printers.overview(self.plugin, self.user)["printers"]
+                  for unit in row["ams"] for slot in unit["slots"]}
+        self.assertEqual(set(states.values()), {"conflict"})
+        self.notify.assert_called_once()
+
+    def test_retired_reel_tag_is_flagged_not_placed(self):
+        reel = self.reel()
+        self.link(reel)
+        self.retire(reel)
+        self.ingest(slots=[self.tray()])
+        self.assertIsNone(self.slot().reel_id)
+        self.assertEqual(self.notify.call_args[0][2], "Retired reel loaded")
+
+    def test_ams_follows_its_serial_between_printers(self):
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray()])
+        self.ingest(slots=[], ams=[])  # AMS unplugged
+        self.assertIsNone(self.slot().reel_id)
+        self.ingest(self.other, slots=[self.tray(ams_index=1)], ams=[{"index": 1, "serial": "AMS0001", "kind": "ams"}])
+        unit = AmsUnit.objects.get(key="sn:AMS0001")
+        self.assertEqual((unit.printer_id, unit.ams_index), (self.other.pk, 1))
+        self.assertEqual(AmsAttachment.objects.filter(unit=unit).count(), 2)
+        self.assertEqual(printers.slot_label(self.slot()), "H2C \u203a AMS 2 slot 1")
+
+    def test_excluded_slots_and_manual_assignment(self):
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray()])
+        printers.update_slot(self.user, self.slot().pk, {"excluded": True})
+        self.ingest(slots=[self.tray(remain=50)])
+        self.assertIsNone(self.slot().reel_id)
+        self.assertEqual(self.printer_readings(reel), [80])
+        printers.update_slot(self.user, self.slot().pk, {"excluded": False})
+
+        plain = self.reel()
+        self.ingest(slots=[self.tray(tray=1, uuid="", tag_uid="0000000000000000")])
+        with self.assertRaises(reels.ReelConflict):
+            printers.assign_slot(self.user, self.slot().pk, plain.code)
+        printers.assign_slot(self.user, self.slot(1).pk, plain.code)
+        self.ingest(slots=[self.tray(tray=1, uuid="", remain=30)])
+        slot = self.slot(1)
+        self.assertEqual((slot.reel_id, slot.reel_source), (plain.pk, "manual"))
+        self.assertEqual(self.printer_readings(plain), [])
+        self.ingest(slots=[self.tray(tray=1, present=False, uuid="", remain=None)])
+        self.assertIsNone(self.slot(1).reel_id)

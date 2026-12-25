@@ -7,6 +7,15 @@ from plugin import InvenTreePlugin
 from plugin.mixins import AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin
 
 from .scope import (
+    AUTO_REMAINING,
+    COLLECTOR_USER,
+    DISCOVERY,
+    FRESH_MINUTES,
+    NOTIFY_GROUP,
+    PUSHALL_MINUTES,
+    REMINDER_HOURS,
+    RETENTION_DAYS,
+    RETIRE_PERCENT,
     FILAMENT_CATEGORY,
     FORECAST_COVER_DAYS,
     LOW_REMAINING_PERCENT,
@@ -40,6 +49,20 @@ def validate_low_percent(value):
         raise ValidationError({"value": "Enter a percentage from 1 to 99."})
 
 
+def range_validator(low, high, label):
+    def validate(value):
+        if not low <= int(value) <= high:
+            raise ValidationError({"value": f"Enter {label} from {low} to {high}."})
+    return validate
+
+
+validate_fresh_minutes = range_validator(1, 240, "minutes")
+validate_pushall_minutes = range_validator(5, 1440, "minutes")
+validate_reminder_hours = range_validator(0, 720, "hours")
+validate_retire_percent = range_validator(0, 50, "a percentage")
+validate_retention_days = range_validator(7, 3650, "days")
+
+
 def dashboard_unavailable(request, *args, **kwargs):
     if app_ready():
         return JsonResponse({"detail": "Not found."}, status=404)
@@ -55,7 +78,7 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
     TITLE = "Part Tile View"
     AUTHOR = "Integral Media Inc."
     DESCRIPTION = "A dedicated gallery view with scalable part images, plus a filament inventory dashboard."
-    VERSION = "2.1.0"
+    VERSION = "2.2.0"
 
     SETTINGS = {
         OPENED_LOCATION: {
@@ -81,6 +104,61 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             "description": "Alert when an opened reel's latest remaining estimate is at or below this percentage.",
             "default": 20,
             "validator": [int, validate_low_percent],
+        },
+        AUTO_REMAINING: {
+            "name": "Printer remaining estimates",
+            "description": "Save remaining estimates reported by Bambu printers for RFID-linked reels. "
+                           "Off = observation only (slots and tags are still tracked).",
+            "default": False,
+            "validator": bool,
+        },
+        COLLECTOR_USER: {
+            "name": "Printer collector user",
+            "description": "The service user whose API token the Bambu collector uses. It needs no roles.",
+            "model": "auth.user",
+        },
+        NOTIFY_GROUP: {
+            "name": "Printer notification group",
+            "description": "Notify this group about unlinked tags, tag conflicts and certificate changes. "
+                           "Empty = all staff users.",
+            "model": "auth.group",
+        },
+        FRESH_MINUTES: {
+            "name": "Printer data freshness (minutes)",
+            "description": "Printer observations older than this are shown as stale and never saved as estimates.",
+            "default": 15,
+            "validator": [int, validate_fresh_minutes],
+        },
+        PUSHALL_MINUTES: {
+            "name": "Printer full refresh (minutes)",
+            "description": "How often the collector asks each printer for a full status report (minimum 5).",
+            "default": 15,
+            "validator": [int, validate_pushall_minutes],
+        },
+        REMINDER_HOURS: {
+            "name": "Unlinked tag reminder (hours)",
+            "description": "Repeat unlinked-tag and conflict notifications after this many hours. 0 = notify once per insertion.",
+            "default": 0,
+            "validator": [int, validate_reminder_hours],
+        },
+        RETIRE_PERCENT: {
+            "name": "Suggest retiring at (%)",
+            "description": "Suggest retiring a reel when its printer estimate is at or below this percentage. "
+                           "Reels are never retired automatically.",
+            "default": 0,
+            "validator": [int, validate_retire_percent],
+        },
+        RETENTION_DAYS: {
+            "name": "Printer history retention (days)",
+            "description": "Delete routine printer observation events after this many days. Audit events are kept.",
+            "default": 90,
+            "validator": [int, validate_retention_days],
+        },
+        DISCOVERY: {
+            "name": "Printer discovery",
+            "description": "Let the collector report Bambu printers it discovers on the local network.",
+            "default": True,
+            "validator": bool,
         },
     }
 
@@ -109,6 +187,29 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/reels/<str:code>/relink/", self.filament_view("relink"), name="filament-relink"),
             path("filament/reels/<str:code>/void/", self.filament_view("void"), name="filament-void"),
             path("filament/retirements/<int:pk>/reverse/", self.filament_view("reverse"), name="filament-reverse"),
+            path("filament/reels/<str:code>/auto-remaining/", self.filament_view("reel-auto"), name="filament-reel-auto"),
+            path("filament/parts/<int:part>/auto-remaining/", self.filament_view("part-auto"), name="filament-part-auto"),
+            path("filament/printers/", self.filament_view("printers"), name="filament-printers"),
+            path("filament/printers/add/", self.filament_view("printer-create"), name="filament-printer-create"),
+            path("filament/printers/collector/approve/", self.filament_view("collector-approve"), name="filament-collector-approve"),
+            path("filament/printers/collector/revoke/", self.filament_view("collector-revoke"), name="filament-collector-revoke"),
+            path("filament/printers/discovered/<str:serial>/dismiss/", self.filament_view("discovered-dismiss"), name="filament-discovered-dismiss"),
+            path("filament/printers/ams/<int:pk>/", self.filament_view("ams-update"), name="filament-ams-update"),
+            path("filament/printers/slots/<int:pk>/", self.filament_view("slot-update"), name="filament-slot-update"),
+            path("filament/printers/slots/<int:pk>/assign/", self.filament_view("slot-assign"), name="filament-slot-assign"),
+            path("filament/printers/slots/<int:pk>/clear/", self.filament_view("slot-clear"), name="filament-slot-clear"),
+            path("filament/printers/tags/link/", self.filament_view("tag-link"), name="filament-tag-link"),
+            path("filament/printers/tags/unlink/", self.filament_view("tag-unlink"), name="filament-tag-unlink"),
+            path("filament/printers/<str:serial>/", self.filament_view("printer-update"), name="filament-printer-update"),
+            path("filament/printers/<str:serial>/delete/", self.filament_view("printer-delete"), name="filament-printer-delete"),
+            path("filament/printers/<str:serial>/test/", self.filament_view("printer-test"), name="filament-printer-test"),
+            path("filament/printers/<str:serial>/certificate/", self.filament_view("printer-certificate"), name="filament-printer-certificate"),
+            path("filament/collector/enroll/", self.filament_view("collector-enroll"), name="filament-collector-enroll"),
+            path("filament/collector/config/", self.filament_view("collector-config"), name="filament-collector-config"),
+            path("filament/collector/heartbeat/", self.filament_view("collector-heartbeat"), name="filament-collector-heartbeat"),
+            path("filament/collector/discovered/", self.filament_view("collector-discovered"), name="filament-collector-discovered"),
+            path("filament/collector/certificate/", self.filament_view("collector-certificate"), name="filament-collector-certificate"),
+            path("filament/collector/observations/", self.filament_view("collector-observations"), name="filament-collector-observations"),
             re_path(r"^filament/", dashboard_unavailable, name="filament-unknown"),
         ]
 

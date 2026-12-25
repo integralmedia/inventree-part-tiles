@@ -10,7 +10,7 @@ from part.models import Part
 from stock.models import StockItem
 from users.permissions import check_user_permission
 
-from . import dashboard, reels
+from . import dashboard, printers, reels
 from .scope import FilamentScope
 
 
@@ -43,6 +43,7 @@ class FilamentChangeView(FilamentView):
     http_method_names = ["post", "options"]
     required_alternate_scopes = map_scope(roles=["stock"], override_all_actions="change")
     staff_only = False
+    staff_message = "Only staff can make filament corrections."
 
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
@@ -52,7 +53,7 @@ class FilamentChangeView(FilamentView):
         if not check_user_permission(request.user, StockItem, "change"):
             raise PermissionDenied("You need permission to change stock.")
         if self.staff_only and not request.user.is_staff:
-            raise PermissionDenied("Only staff can make filament corrections.")
+            raise PermissionDenied(self.staff_message)
 
     def reel_response(self, reel, status=200):
         return Response(dashboard.reel_payload(reel, self.scope(), history=True), status=status)
@@ -182,6 +183,176 @@ class ReverseView(FilamentChangeView):
         return self.reel_response(reel)
 
 
+class CollectorView(APIView):
+    """Endpoints for the printer collector service. Only the configured collector user may call them."""
+
+    permission_classes = [IsAuthenticated]
+    plugin = None
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        printers.check_collector(self.plugin, request.user)
+
+    def collector_key(self, request):
+        return printers.key_from_request(request)
+
+
+class CollectorEnrollView(CollectorView):
+    def post(self, request):
+        return Response(printers.enroll(request.data))
+
+
+class CollectorConfigView(CollectorView):
+    def get(self, request):
+        payload, etag = printers.collector_config(self.plugin, self.collector_key(request))
+        if request.headers.get("If-None-Match") == etag:
+            response = Response(status=304)
+        else:
+            response = Response(payload)
+        response["ETag"] = etag
+        response["Cache-Control"] = "no-store"
+        return response
+
+
+class CollectorHeartbeatView(CollectorView):
+    def post(self, request):
+        return Response(printers.heartbeat(self.plugin, self.collector_key(request), request.data))
+
+
+class CollectorDiscoveredView(CollectorView):
+    def post(self, request):
+        return Response(printers.report_discovered(request.data))
+
+
+class CollectorCertificateView(CollectorView):
+    def post(self, request):
+        return Response(printers.offer_certificate(request.data))
+
+
+class CollectorObservationView(CollectorView):
+    def post(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.ingest(self.plugin, request.data))
+
+
+class PrintersView(FilamentView):
+    def get(self, request):
+        self.check_view(request)
+        return Response(printers.overview(self.plugin, request.user))
+
+
+class PrinterChangeView(FilamentChangeView):
+    """Tag links, manual slot assignment and estimate exclusions: anyone who can change stock."""
+
+    def overview(self, request, status=200):
+        return Response(printers.overview(self.plugin, request.user), status=status)
+
+
+class PrinterAdminView(PrinterChangeView):
+    """Printer registry and collector trust: staff only."""
+
+    staff_only = True
+    staff_message = "Only staff can change printer settings."
+
+
+class PrinterCreateView(PrinterAdminView):
+    def post(self, request):
+        printers.create_printer(request.user, request.data)
+        return self.overview(request, 201)
+
+
+class PrinterUpdateView(PrinterAdminView):
+    def post(self, request, serial):
+        printers.update_printer(request.user, serial, request.data)
+        return self.overview(request)
+
+
+class PrinterDeleteView(PrinterAdminView):
+    def post(self, request, serial):
+        printers.delete_printer(request.user, serial)
+        return self.overview(request)
+
+
+class PrinterTestView(PrinterAdminView):
+    def post(self, request, serial):
+        printers.request_test(request.user, serial)
+        return self.overview(request)
+
+
+class PrinterCertificateView(PrinterAdminView):
+    def post(self, request, serial):
+        printers.approve_certificate(request.user, serial, request.data.get("sha256"))
+        return self.overview(request)
+
+
+class DiscoveredDismissView(PrinterAdminView):
+    def post(self, request, serial):
+        printers.dismiss_discovered(request.user, serial)
+        return self.overview(request)
+
+
+class CollectorApproveView(PrinterAdminView):
+    def post(self, request):
+        printers.approve_key(request.user, request.data.get("fingerprint"))
+        return self.overview(request)
+
+
+class CollectorRevokeView(PrinterAdminView):
+    def post(self, request):
+        printers.revoke_key(request.user, request.data.get("fingerprint"))
+        return self.overview(request)
+
+
+class AmsUpdateView(PrinterAdminView):
+    def post(self, request, pk):
+        printers.update_ams(request.user, pk, request.data)
+        return self.overview(request)
+
+
+class SlotUpdateView(PrinterAdminView):
+    def post(self, request, pk):
+        printers.update_slot(request.user, pk, request.data)
+        return self.overview(request)
+
+
+class SlotAssignView(PrinterChangeView):
+    def post(self, request, pk):
+        printers.assign_slot(request.user, pk, request.data.get("code"))
+        return self.overview(request)
+
+
+class SlotClearView(PrinterChangeView):
+    def post(self, request, pk):
+        printers.clear_slot(request.user, pk)
+        return self.overview(request)
+
+
+class TagLinkView(PrinterChangeView):
+    def post(self, request):
+        printers.link_tag(self.plugin, request.user, request.data)
+        return self.overview(request)
+
+
+class TagUnlinkView(PrinterChangeView):
+    def post(self, request):
+        printers.unlink_tag(request.user, request.data)
+        return self.overview(request)
+
+
+class ReelAutoRemainingView(FilamentChangeView):
+    def post(self, request, code):
+        reel = printers.set_reel_auto(request.user, code, request.data)
+        return self.reel_response(reel)
+
+
+class PartAutoRemainingView(FilamentChangeView):
+    def post(self, request, part):
+        printers.set_part_auto(request.user, self.scope(), part, request.data)
+        return Response({"part": part, "excluded": bool(printers.excluded_part_ids([part]))})
+
+
 VIEWS = {
     "summary": SummaryView,
     "group": GroupView,
@@ -197,4 +368,27 @@ VIEWS = {
     "relink": RelinkView,
     "void": VoidView,
     "reverse": ReverseView,
+    "reel-auto": ReelAutoRemainingView,
+    "part-auto": PartAutoRemainingView,
+    "printers": PrintersView,
+    "printer-create": PrinterCreateView,
+    "printer-update": PrinterUpdateView,
+    "printer-delete": PrinterDeleteView,
+    "printer-test": PrinterTestView,
+    "printer-certificate": PrinterCertificateView,
+    "discovered-dismiss": DiscoveredDismissView,
+    "collector-approve": CollectorApproveView,
+    "collector-revoke": CollectorRevokeView,
+    "ams-update": AmsUpdateView,
+    "slot-update": SlotUpdateView,
+    "slot-assign": SlotAssignView,
+    "slot-clear": SlotClearView,
+    "tag-link": TagLinkView,
+    "tag-unlink": TagUnlinkView,
+    "collector-enroll": CollectorEnrollView,
+    "collector-config": CollectorConfigView,
+    "collector-heartbeat": CollectorHeartbeatView,
+    "collector-discovered": CollectorDiscoveredView,
+    "collector-certificate": CollectorCertificateView,
+    "collector-observations": CollectorObservationView,
 }

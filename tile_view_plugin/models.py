@@ -93,6 +93,8 @@ class ReelEvent(AppendOnly):
         VOIDED = "voided", "Voided"
         REMAINING = "remaining", "Remaining estimate"
         DISMISSED = "dismissed", "Low alert dismissed"
+        TAGGED = "tagged", "Printer tag linked"
+        UNTAGGED = "untagged", "Printer tag unlinked"
 
     reel = models.ForeignKey(FilamentReel, on_delete=models.PROTECT, related_name="events")
     action = models.CharField(max_length=12, choices=Action.choices)
@@ -167,6 +169,9 @@ class RemainingReading(AppendOnly):
     mode = models.CharField(max_length=8, choices=Mode.choices)
     entered_value = models.DecimalField(max_digits=15, decimal_places=5)
     fraction = models.DecimalField(max_digits=6, decimal_places=5)
+    source = models.CharField(max_length=30, default="dashboard")
+    observed_at = models.DateTimeField(null=True, blank=True)
+    slot_label = models.CharField(max_length=200, blank=True)
 
     class Meta:
         ordering = ["recorded_at", "pk"]
@@ -184,3 +189,233 @@ class LowAlertDismissal(AppendOnly):
 
     class Meta:
         ordering = ["dismissed_at", "pk"]
+
+
+# ── Bambu printer integration ────────────────────────────────────────────────
+# Part Tiles owns the printer/AMS/slot registry and tag links. The external collector
+# only reads configuration and reports observations; it never touches these tables directly.
+
+
+class CollectorKey(models.Model):
+    """A collector's public key. Access codes are encrypted to the single approved key."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Waiting for approval"
+        APPROVED = "approved", "Approved"
+        REVOKED = "revoked", "Revoked"
+
+    fingerprint = models.CharField(max_length=64, unique=True)
+    public_key = models.TextField()
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING, db_index=True)
+    collector_version = models.CharField(max_length=40, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    approved_by_name = models.CharField(max_length=150, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    last_seen_at = models.DateTimeField(null=True, blank=True)
+    heartbeat = models.JSONField(default=dict, blank=True)
+    last_pruned_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["status"], condition=Q(status="approved"), name="tileview_one_approved_collector"),
+        ]
+
+
+class Printer(models.Model):
+    serial = models.CharField(max_length=40, unique=True)
+    name = models.CharField(max_length=100)
+    model = models.CharField(max_length=20, blank=True)
+    host = models.CharField(max_length=255)
+    enabled = models.BooleanField(default=True)
+    access_code_ciphertext = models.TextField(blank=True)
+    access_code_key = models.ForeignKey(CollectorKey, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    access_code_set_at = models.DateTimeField(null=True, blank=True)
+    tls_pinned_pem = models.TextField(blank=True)
+    tls_pinned_sha256 = models.CharField(max_length=64, blank=True)
+    tls_pinned_subject = models.CharField(max_length=200, blank=True)
+    tls_pinned_at = models.DateTimeField(null=True, blank=True)
+    tls_pinned_by_name = models.CharField(max_length=150, blank=True)
+    tls_offered_pem = models.TextField(blank=True)
+    tls_offered_sha256 = models.CharField(max_length=64, blank=True)
+    tls_offered_subject = models.CharField(max_length=200, blank=True)
+    tls_offered_issuer = models.CharField(max_length=200, blank=True)
+    tls_offered_at = models.DateTimeField(null=True, blank=True)
+    test_requested_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=20, default="unknown")
+    status_detail = models.CharField(max_length=250, blank=True)
+    status_at = models.DateTimeField(null=True, blank=True)
+    last_message_at = models.DateTimeField(null=True, blank=True)
+    observed_at = models.DateTimeField(null=True, blank=True)
+    firmware = models.CharField(max_length=40, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    created_by_name = models.CharField(max_length=150, blank=True)
+
+    class Meta:
+        ordering = ["name", "serial"]
+
+    def __str__(self):
+        return self.name or self.serial
+
+
+class DiscoveredPrinter(models.Model):
+    serial = models.CharField(max_length=40, unique=True)
+    name = models.CharField(max_length=100, blank=True)
+    model = models.CharField(max_length=20, blank=True)
+    host = models.CharField(max_length=255)
+    firmware = models.CharField(max_length=40, blank=True)
+    connect_mode = models.CharField(max_length=20, blank=True)
+    first_seen_at = models.DateTimeField(default=timezone.now)
+    last_seen_at = models.DateTimeField(default=timezone.now)
+    dismissed = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["-last_seen_at"]
+
+
+class AmsUnit(models.Model):
+    """An AMS, keyed by its serial so it (and its slots) follows it between printers."""
+
+    key = models.CharField(max_length=80, unique=True)
+    serial = models.CharField(max_length=40, blank=True)
+    kind = models.CharField(max_length=20, blank=True)
+    name = models.CharField(max_length=100, blank=True)
+    printer = models.ForeignKey(Printer, on_delete=models.SET_NULL, null=True, blank=True, related_name="ams_units")
+    ams_index = models.IntegerField(null=True, blank=True)
+    position_identified = models.BooleanField(default=False)
+    retired = models.BooleanField(default=False)
+    first_seen_at = models.DateTimeField(default=timezone.now)
+    last_seen_at = models.DateTimeField(default=timezone.now)
+    humidity = models.IntegerField(null=True, blank=True)
+    temperature = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+
+    class Meta:
+        ordering = ["printer_id", "ams_index", "pk"]
+
+
+class AmsAttachment(models.Model):
+    unit = models.ForeignKey(AmsUnit, on_delete=models.CASCADE, related_name="attachments")
+    printer = models.ForeignKey(Printer, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    printer_serial = models.CharField(max_length=40)
+    ams_index = models.IntegerField(null=True, blank=True)
+    attached_at = models.DateTimeField(default=timezone.now)
+    detached_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-attached_at", "-pk"]
+
+
+class Slot(models.Model):
+    """One AMS tray or external spool holder, with its last observation and current reel."""
+
+    class Kind(models.TextChoices):
+        AMS = "ams", "AMS tray"
+        EXTERNAL = "external", "External spool"
+
+    class Source(models.TextChoices):
+        NONE = "", "None"
+        RFID = "rfid", "RFID"
+        MANUAL = "manual", "Manual assignment"
+
+    key = models.CharField(max_length=120, unique=True)
+    kind = models.CharField(max_length=10, choices=Kind.choices)
+    printer = models.ForeignKey(Printer, on_delete=models.SET_NULL, null=True, blank=True, related_name="slots")
+    ams = models.ForeignKey(AmsUnit, on_delete=models.CASCADE, null=True, blank=True, related_name="slots")
+    tray = models.IntegerField()
+    name = models.CharField(max_length=100, blank=True)
+    verified = models.BooleanField(default=False)
+    excluded = models.BooleanField(default=False)
+    first_seen_at = models.DateTimeField(default=timezone.now)
+    observed_at = models.DateTimeField(null=True, blank=True)
+    present = models.BooleanField(null=True)
+    identity_ns = models.CharField(max_length=20, blank=True)
+    identity = models.CharField(max_length=64, blank=True, db_index=True)
+    material = models.CharField(max_length=40, blank=True)
+    sub_brand = models.CharField(max_length=80, blank=True)
+    color = models.CharField(max_length=12, blank=True)
+    remain = models.IntegerField(null=True, blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+    inserted_at = models.DateTimeField(null=True, blank=True)
+    reel = models.ForeignKey(FilamentReel, on_delete=models.SET_NULL, null=True, blank=True, related_name="slots")
+    reel_source = models.CharField(max_length=10, choices=Source.choices, blank=True, default="")
+    reel_since = models.DateTimeField(null=True, blank=True)
+    session_remain = models.IntegerField(null=True, blank=True)
+    notified_identity = models.CharField(max_length=64, blank=True)
+    notified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["printer_id", "ams_id", "tray"]
+
+
+class ReelTag(models.Model):
+    """An audited link from a physical tag identity to a reel. Unlinked rows are kept as history."""
+
+    namespace = models.CharField(max_length=20)
+    identifier = models.CharField(max_length=64)
+    reel = models.ForeignKey(FilamentReel, on_delete=models.PROTECT, related_name="tags")
+    active = models.BooleanField(default=True)
+    linked_at = models.DateTimeField(default=timezone.now)
+    linked_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    linked_by_name = models.CharField(max_length=150, blank=True)
+    unlinked_at = models.DateTimeField(null=True, blank=True)
+    unlinked_by_name = models.CharField(max_length=150, blank=True)
+    unlink_reason = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-linked_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["namespace", "identifier"], condition=Q(active=True), name="tileview_one_active_tag_link"),
+        ]
+
+
+class ObservedTag(models.Model):
+    """Every tag identity the printers have reported; those without an active link form the unlinked queue."""
+
+    namespace = models.CharField(max_length=20)
+    identifier = models.CharField(max_length=64)
+    first_seen_at = models.DateTimeField(default=timezone.now)
+    last_seen_at = models.DateTimeField(default=timezone.now)
+    last_slot = models.ForeignKey(Slot, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-last_seen_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["namespace", "identifier"], name="tileview_observed_tag_unique"),
+        ]
+
+
+class AutoRemainingExclusion(models.Model):
+    """Blocks printer-reported remaining estimates for one part or one reel. Removing the row re-enables them."""
+
+    part = models.ForeignKey("part.Part", on_delete=models.CASCADE, null=True, blank=True, related_name="+")
+    reel = models.ForeignKey(FilamentReel, on_delete=models.CASCADE, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(default=timezone.now)
+    created_by_name = models.CharField(max_length=150, blank=True)
+    reason = models.TextField(blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["part"], condition=Q(part__isnull=False), name="tileview_one_part_exclusion"),
+            models.UniqueConstraint(fields=["reel"], condition=Q(reel__isnull=False), name="tileview_one_reel_exclusion"),
+            models.CheckConstraint(condition=Q(part__isnull=True) ^ Q(reel__isnull=True), name="tileview_exclusion_target"),
+        ]
+
+
+class PrinterEvent(models.Model):
+    """Registry audit and meaningful observation changes. Non-audit rows are pruned after the retention period."""
+
+    kind = models.CharField(max_length=30, db_index=True)
+    audit = models.BooleanField(default=False)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    user_name = models.CharField(max_length=150, blank=True)
+    printer = models.ForeignKey(Printer, on_delete=models.SET_NULL, null=True, blank=True, related_name="events")
+    slot = models.ForeignKey(Slot, on_delete=models.SET_NULL, null=True, blank=True, related_name="events")
+    reel = models.ForeignKey(FilamentReel, on_delete=models.SET_NULL, null=True, blank=True, related_name="printer_events")
+    message = models.CharField(max_length=250, blank=True)
+    detail = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]

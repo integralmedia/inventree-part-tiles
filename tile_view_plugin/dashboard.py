@@ -20,6 +20,7 @@ from part.models import Part, PartCategory
 from stock.models import StockItem, StockLocation
 
 from .models import FilamentReel, LowAlertDismissal, ReelRetirement, RemainingReading
+from . import printers
 from .opened_filament import with_opened_stock
 from .preferences import FILTER_KEYS, OPENED_FILAMENT_FILTER
 from .reels import alert_state, location_name, num, reading_mode, reel_exceptions
@@ -215,6 +216,7 @@ class Snapshot:
         self.dismissals = defaultdict(list)
         for dismissal in LowAlertDismissal.objects.filter(reel_id__in=reel_ids).order_by("pk"):
             self.dismissals[dismissal.reel_id].append(dismissal)
+        self.printer = printers.reel_info(self.reels)
         self.exceptions = {
             reel.pk: reel_exceptions(reel, reel.stock_item, scope.opened_ids, reel.stock_item_id in self.in_stock_ids)
             for reel in self.reels
@@ -608,6 +610,7 @@ def summary(request, scope, params, panel_category, include_on_order):
         "cover_threshold": scope.cover_days,
         "low_percent": scope.low_percent,
         "reorder_count": sum(1 for group in groups if group["reorder"]),
+        "printer_health": printers.health(scope.plugin),
     }
 
 
@@ -642,6 +645,9 @@ def reading_payload(reading):
         "percent": num(round(reading.fraction * 100, 1)),
         "recorded_at": stamp(reading.recorded_at),
         "recorded_by": reading.recorded_by_name,
+        "source": reading.source,
+        "observed_at": stamp(reading.observed_at),
+        "slot": reading.slot_label,
     }
 
 
@@ -675,8 +681,10 @@ def retirement_payload(record):
     }
 
 
-def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None, history=False):
+def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None, printer=None, history=False):
     item = reel.stock_item
+    if printer is None:
+        printer = printers.reel_info([reel])[reel.pk]
     if available is None:
         available = item is not None and StockItem.objects.filter(StockItem.IN_STOCK_FILTER, pk=item.pk).exists()
     if readings is None:
@@ -684,9 +692,11 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
     if dismissals is None:
         dismissals = list(reel.dismissals.order_by("pk"))
     active = reel.status == FilamentReel.Status.ACTIVE
+    tags = printer["tags"]
     payload = {
         "code": reel.code,
-        "rfid_uuid": None,
+        "rfid_uuid": tags[0]["identifier"] if tags else None,
+        "printer": printer,
         "status": reel.status,
         "status_label": reel.get_status_display(),
         "kind": reel.kind,
@@ -768,6 +778,7 @@ def group_detail(scope, head):
     snapshot = Snapshot(scope, members)
     spools = snapshot.spools
     images = thumbnails(members)
+    excluded = printers.excluded_part_ids(members)
     parts = [
         {
             "pk": pk,
@@ -779,6 +790,7 @@ def group_detail(scope, head):
             "is_template": index.parts[pk]["is_template"],
             "on_order": num(snapshot.on_order.get(pk) or 0),
             "minimum_stock": num(index.parts[pk]["minimum_stock"] or 0),
+            "auto_remaining_excluded": pk in excluded,
             "thumbnail": images.get(pk) or group_thumbnail(members, images),
         }
         for pk in members
@@ -801,10 +813,12 @@ def group_detail(scope, head):
             "state": snapshot.item_state(item),
             "reel": reel_payload(
                 reel, scope, available=True, readings=snapshot.readings[reel.pk], dismissals=snapshot.dismissals[reel.pk],
+                printer=snapshot.printer[reel.pk],
             ) if reel else None,
         })
     missing = [
-        reel_payload(reel, scope, available=False, readings=snapshot.readings[reel.pk], dismissals=snapshot.dismissals[reel.pk])
+        reel_payload(reel, scope, available=False, readings=snapshot.readings[reel.pk], dismissals=snapshot.dismissals[reel.pk],
+                     printer=snapshot.printer[reel.pk])
         for reel in snapshot.reels if reel.stock_item_id not in snapshot.in_stock_ids
     ]
     history = ReelRetirement.objects.filter(part_pk__in=members).select_related("reel", "reversal").order_by("-retired_at", "-pk")
@@ -839,18 +853,32 @@ def attention(scope):
     snapshot = Snapshot(scope, index.parts.keys())
     exceptions = []
     low = []
+    payloads = {}
+
+    def payload(reel):
+        if reel.pk not in payloads:
+            payloads[reel.pk] = reel_payload(
+                reel, scope, available=reel.stock_item_id in snapshot.in_stock_ids, readings=snapshot.readings[reel.pk],
+                dismissals=snapshot.dismissals[reel.pk], printer=snapshot.printer[reel.pk],
+            )
+        return payloads[reel.pk]
+
     for reel in snapshot.reels:
-        payload = None
         if snapshot.exceptions[reel.pk]:
-            payload = reel_payload(reel, scope, available=reel.stock_item_id in snapshot.in_stock_ids,
-                                   readings=snapshot.readings[reel.pk], dismissals=snapshot.dismissals[reel.pk])
-            exceptions.append(payload)
+            exceptions.append(payload(reel))
         if snapshot.alert(reel) == "open":
-            low.append(payload or reel_payload(reel, scope, available=reel.stock_item_id in snapshot.in_stock_ids,
-                                               readings=snapshot.readings[reel.pk], dismissals=snapshot.dismissals[reel.pk]))
+            low.append(payload(reel))
+    retire = [payload(reel) for reel in printers.retire_suggestions(scope.plugin, snapshot.reels, snapshot.readings)]
     exceptions.sort(key=lambda reel: reel["code"])
     low.sort(key=lambda reel: (Decimal(reel["latest_reading"]["percent"]), reel["code"]))
-    return {"exceptions": exceptions, "low_alerts": low, "low_percent": scope.low_percent}
+    retire.sort(key=lambda reel: (Decimal(reel["latest_reading"]["percent"]), reel["code"]))
+    return {
+        "exceptions": exceptions,
+        "low_alerts": low,
+        "retire_suggestions": retire,
+        "low_percent": scope.low_percent,
+        "printer_health": printers.health(scope.plugin),
+    }
 
 
 def opened_locations(scope):
