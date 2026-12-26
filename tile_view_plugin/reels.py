@@ -26,6 +26,7 @@ from .models import (
     RetirementReversal,
 )
 from .scope import spool_part_ids, unit_key
+from .stock_hooks import plugin_operation
 
 CODE_ATTEMPTS = 20
 FRACTION_PLACES = Decimal("0.00001")
@@ -446,7 +447,8 @@ def split_reel(scope, user, *, code, expected_quantity, remaining=None, quantity
         raise ValidationError({"remaining": "Confirm how much is left on this reel."})
 
     before = reel_snapshot(reel)
-    split = item.splitStock(rest, item.location, user, notes=f"Split off filament reel {reel.code}: extra packages without a reel ID")
+    with plugin_operation():
+        split = item.splitStock(rest, item.location, user, notes=f"Split off filament reel {reel.code}: extra packages without a reel ID")
     if split is None:
         raise ReelConflict("InvenTree could not split this stock item.")
     item = lock_item(item.pk)
@@ -483,6 +485,30 @@ def confirm_single_package(scope, user, *, code, expected_quantity, source="dash
     return reel
 
 
+# A reel can still be retired when its stock was deleted, used up or recounted outside the
+# dashboard, so it never stays active without stock.
+RETIRABLE_PROBLEMS = {"missing", "depleted", "quantity_changed"}
+
+
+def _retire_without_stock(reel, item, user, reason, note, source):
+    """Close a reel whose stock already left InvenTree; nothing is removed, the last recorded quantity is logged."""
+    label = ReelRetirement.Reason(reason).label
+    retirement = ReelRetirement.objects.create(
+        reel=reel, retired_by=user, retired_by_name=user_name(user), source=source, reason=reason, note=note,
+        quantity=reel.registered_quantity, unit=reel.unit, kind=reel.kind,
+        part=item.part if item else reel.part, part_pk=item.part_id if item else reel.part_pk,
+        part_name=(item.part.full_name if item else reel.part_name)[:250], stock_item=item,
+        stock_item_pk=reel.stock_item_pk, location_pk=reel.location_pk, location_name=reel.location_name,
+        stock_deleted=item is None,
+    )
+    before = reel_snapshot(reel)
+    reel.status = FilamentReel.Status.RETIRED
+    reel.save()
+    record_event(reel, ReelEvent.Action.RETIRED, user, source=source, reason=note or label, before=before,
+                 after=reel_snapshot(reel) | {"retirement": retirement.pk, "reason": reason, "stock_already_gone": True})
+    return retirement
+
+
 @transaction.atomic
 def retire_reel(scope, user, *, code, reason, expected_quantity, expected_location, note="", source="dashboard"):
     """Remove an opened reel's whole recorded stock through InvenTree and record why."""
@@ -497,8 +523,11 @@ def retire_reel(scope, user, *, code, reason, expected_quantity, expected_locati
         raise ReelConflict(f"Reel {reel.code} is already {reel.get_status_display().lower()}.")
     item = lock_item(reel.stock_item_id)
     problems = reel_exceptions(reel, item, scope.opened_ids, in_stock(item))
-    if problems:
-        raise ReelConflict("Resolve this reel's stock exceptions first: " + "; ".join(p["label"] for p in problems) + ".")
+    blocking = [p for p in problems if p["code"] not in RETIRABLE_PROBLEMS]
+    if blocking:
+        raise ReelConflict("Resolve this reel's stock exceptions first: " + "; ".join(p["label"] for p in blocking) + ".")
+    if item is None or item.quantity <= 0:
+        return _retire_without_stock(reel, item, user, reason, note, source)
     _check_filament_item(scope, item)
     _check_expected(item, expected_quantity, expected_location, check_location=True)
     if item.is_allocated():

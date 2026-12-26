@@ -99,6 +99,8 @@ class ReelEvent(AppendOnly):
         UNTAGGED = "untagged", "Printer tag unlinked"
         SPLIT = "split", "Extra packages split off"
         CONFIRMED = "confirmed", "Confirmed as one package"
+        STOCK_SPLIT = "stock_split", "Stock split in InvenTree"
+        STOCK_MERGED = "stock_merged", "Stock merged in InvenTree"
 
     reel = models.ForeignKey(FilamentReel, on_delete=models.PROTECT, related_name="events")
     action = models.CharField(max_length=12, choices=Action.choices)

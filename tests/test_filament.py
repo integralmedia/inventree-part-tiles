@@ -199,7 +199,7 @@ class ReelIdentityTests(FilamentBase):
         self.assertEqual((pool.quantity, reel.registered_quantity, reel.stock_item_id), (1, 1, pool.pk))
         self.assertEqual((split.quantity, split.location_id), (1, self.drawer.pk))
         self.assertEqual(reels.reel_exceptions(reel, pool, self.scope.opened_ids, True), [])
-        self.assertTrue(ReelEvent.objects.filter(reel=reel, action="split").exists())
+        self.assertEqual(list(reel.events.filter(action__in=["split", "stock_split"]).values_list("action", flat=True)), ["split"])
         self.assertEqual(reel.readings.get().fraction, Decimal("0.7"))
         self.assertFalse(ReelRetirement.objects.exists())
         self.assertEqual(self.register(split).stock_item_id, split.pk)
@@ -281,20 +281,110 @@ class RetirementTests(FilamentBase):
         self.assertEqual((reel.status, reel.stock_item.quantity), ("active", 1))
         self.assertFalse(ReelRetirement.objects.exists())
 
-    def test_native_stock_change_is_an_exception_and_blocks_retirement(self):
+    def test_native_quantity_change_is_flagged_and_reel_can_still_be_retired(self):
         reel = self.open(self.stock(self.refill, self.sealed, 1), quantity="1")
         StockItem.objects.filter(pk=reel.stock_item_id).update(quantity=Decimal("0.4"))
-        with self.assertRaises(reels.ReelConflict):
-            self.retire(reel)
         attention = dashboard.attention(self.scope)
         self.assertEqual([r["code"] for r in attention["exceptions"]], [reel.code])
         self.assertEqual(attention["exceptions"][0]["exceptions"][0]["code"], "quantity_changed")
+        StockItem.objects.filter(pk=reel.stock_item_id).update(location=self.sealed)
+        with self.assertRaises(reels.ReelConflict):
+            self.retire(reel)
+        StockItem.objects.filter(pk=reel.stock_item_id).update(location=self.drawer)
+        self.assertEqual(self.retire(reel).quantity, Decimal("0.4"))
+        self.assertFalse(StockItem.objects.filter(pk=reel.stock_item_pk, quantity__gt=0).exists())
+
+    def test_reel_whose_stock_is_gone_retires_without_touching_stock(self):
+        deleted = self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
+        StockItem.objects.get(pk=deleted.stock_item_id).delete()
+        deleted.refresh_from_db()
+        response = self.api(RetireView, "post", {"reason": "consumed"}, code=deleted.code)
+        self.assertEqual(response.status_code, 200, response.data)
+        record = ReelRetirement.objects.get(reel=deleted)
+        self.assertEqual((record.quantity, record.stock_deleted, record.stock_item_pk), (1, True, deleted.stock_item_pk))
+        emptied = self.open(self.stock(self.refill, self.sealed, 1), quantity="1")
+        StockItem.objects.filter(pk=emptied.stock_item_id).update(quantity=0)
+        self.assertEqual(self.retire(emptied).quantity, 1)
+        self.assertEqual(FilamentReel.objects.filter(status="active").count(), 0)
 
     def test_retire_api_requires_stock_change_permission(self):
         reel = self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
         viewer = get_user_model().objects.create(username="viewer")
         response = self.api(RetireView, "post", {"reason": "consumed"}, user=viewer, code=reel.code)
         self.assertEqual(response.status_code, 403)
+
+
+class NativeStockOperationTests(FilamentBase):
+    """Splits and merges done in InvenTree itself keep every reel ID attached to stock."""
+
+    def counted_reel(self, quantity):
+        part = Part.objects.filter(name="PLA Marble refill").first() or Part.objects.create(name="PLA Marble refill", category=self.pla)
+        item = self.stock(part, self.drawer, quantity)
+        return item, reels._create_reel(item, self.user, FilamentReel.Origin.REGISTERED, None, "dashboard")
+
+    def problems(self, reel):
+        reel.refresh_from_db()
+        opened_ids = FilamentScope(self.plugin).opened_ids
+        return [p["code"] for p in reels.reel_exceptions(reel, reel.stock_item, opened_ids, True)]
+
+    def test_native_split_keeps_reel_on_original_stock_and_syncs_quantity(self):
+        item, reel = self.counted_reel(3)
+        child = item.splitStock(Decimal(2), self.drawer, self.user)
+        self.assertEqual(self.problems(reel), [])
+        self.assertEqual((reel.stock_item_id, reel.registered_quantity), (item.pk, 1))
+        self.assertFalse(FilamentReel.objects.filter(stock_item=child).exists())
+        event = reel.events.get(action="stock_split")
+        self.assertEqual((event.source, event.after["split_to"]), ("inventree", child.pk))
+        self.assertFalse(ReelRetirement.objects.exists())
+
+    def test_native_merge_moves_reel_to_surviving_stock(self):
+        item, reel = self.counted_reel(1)
+        item_pk = item.pk
+        survivor = self.stock(item.part, self.drawer, 1)
+        survivor.merge_stock_items([item], user=self.user)
+        self.assertFalse(StockItem.objects.filter(pk=item_pk).exists())
+        self.assertEqual(self.problems(reel), ["multiple"])
+        self.assertEqual((reel.status, reel.stock_item_id, reel.stock_item_pk, reel.registered_quantity), ("active", survivor.pk, survivor.pk, 2))
+        self.assertEqual(reel.events.get(action="stock_merged").after["merged_from"], item_pk)
+        reels.split_reel(self.scope, self.user, code=reel.code, expected_quantity="2", remaining="100")
+        self.assertEqual(self.problems(reel), [])
+
+    def test_native_merge_into_reel_stock_and_transfer_merge_follow_the_reel(self):
+        item, reel = self.counted_reel(1)
+        item.merge_stock_items([self.stock(item.part, self.drawer, 1)], user=self.user)
+        self.assertEqual((self.problems(reel), reel.stock_item_id, reel.registered_quantity), (["multiple"], item.pk, 2))
+        other_drawer = StockLocation.objects.create(name="Drawer B", parent=self.opened)
+        target = self.stock(item.part, other_drawer, 1)
+        self.client.force_login(self.user)
+        response = self.client.post("/api/stock/transfer/", {
+            "items": [{"pk": item.pk, "quantity": "2", "merge": True}], "location": other_drawer.pk,
+        }, content_type="application/json")
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertFalse(StockItem.objects.filter(pk=item.pk).exists())
+        reel.refresh_from_db()
+        self.assertEqual((reel.stock_item_id, reel.registered_quantity, reel.location_pk), (target.pk, 3, other_drawer.pk))
+
+    def test_stock_with_two_reel_ids_cannot_be_merged(self):
+        first, reel_a = self.counted_reel(1)
+        second, reel_b = self.counted_reel(1)
+        self.assertFalse(first.can_merge(second))
+        first.merge_stock_items([second], user=self.user)
+        self.assertEqual(StockItem.objects.filter(pk__in=[first.pk, second.pk]).count(), 2)
+        self.client.force_login(self.user)
+        response = self.client.post("/api/stock/merge/", {
+            "items": [{"item": first.pk}, {"item": second.pk}], "location": self.drawer.pk,
+        }, content_type="application/json")
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn(reel_a.code, response.content.decode())
+        other_drawer = StockLocation.objects.create(name="Drawer B", parent=self.opened)
+        second.location = other_drawer
+        second.save()
+        response = self.client.post("/api/stock/transfer/", {
+            "items": [{"pk": first.pk, "quantity": "1", "merge": True}], "location": other_drawer.pk,
+        }, content_type="application/json")
+        self.assertEqual(response.status_code, 201, response.content)
+        for reel, item in ((reel_a, first), (reel_b, second)):
+            self.assertEqual((self.problems(reel), reel.stock_item_id), ([], item.pk))
 
 
 class CorrectionTests(FilamentBase):

@@ -1,3 +1,5 @@
+import logging
+
 from django.core.exceptions import ValidationError
 from django.http import JsonResponse
 from django.urls import path, re_path
@@ -23,6 +25,8 @@ from .scope import (
     app_ready,
     filament_category,
 )
+
+logger = logging.getLogger("inventree")
 
 
 def validate_opened_location(value):
@@ -63,6 +67,16 @@ validate_retire_percent = range_validator(0, 50, "a percentage")
 validate_retention_days = range_validator(7, 3650, "days")
 
 
+def install_stock_hooks():
+    """Keep reel IDs attached when stock is split or merged in InvenTree (see stock_hooks)."""
+    try:
+        from .stock_hooks import install
+
+        install()
+    except Exception:
+        logger.exception("tileview: could not install the reel stock hooks")
+
+
 def dashboard_unavailable(request, *args, **kwargs):
     if app_ready():
         return JsonResponse({"detail": "Not found."}, status=404)
@@ -78,7 +92,7 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
     TITLE = "Part Tile View"
     AUTHOR = "Integral Media Inc."
     DESCRIPTION = "A dedicated gallery view with scalable part images, plus a filament inventory dashboard."
-    VERSION = "2.5.0"
+    VERSION = "2.6.0"
 
     SETTINGS = {
         OPENED_LOCATION: {
@@ -161,6 +175,10 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             "validator": bool,
         },
     }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        install_stock_hooks()
 
     def setup_urls(self):
         from .opened_filament import OpenedFilamentPartList, OpenedFilamentView

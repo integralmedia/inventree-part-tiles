@@ -311,6 +311,17 @@ function fdCanSplit(reel) {
     && reel.exceptions.every(problem => problem.code === 'multiple');
 }
 
+/** Stock deleted, used up or recounted outside the dashboard: the reel can still be retired so it never stays orphaned. */
+const FD_RETIRABLE = new Set(['missing', 'depleted', 'quantity_changed']);
+function fdCanRetire(reel) {
+  return reel.status === 'active' && reel.exceptions.every(problem => FD_RETIRABLE.has(problem.code));
+}
+
+/** The reel's stock entry no longer holds anything. */
+function fdStockGone(reel) {
+  return !reel.stock || !(Number(reel.stock.quantity) > 0);
+}
+
 /** A kg reel flagged as several packages can be split, or confirmed as one large reel. */
 function fdCanConfirmSingle(reel) {
   return fdCanSplit(reel) && reel.unit_bucket === 'kg' && reel.exceptions.some(problem => problem.code === 'multiple');
@@ -1753,6 +1764,9 @@ class FilamentDashboard {
       if (fdCanConfirmSingle(reel)) {
         actions.appendChild(fdButton('One reel', () => this.confirmSingle(reel), { variant: 'fd-btn-sm', title: 'This stock really is one large reel' }));
       }
+    } else if (fdCanRetire(reel)) {
+      actions.appendChild(fdButton('Review', () => this.showReel(reel.code), { variant: 'fd-btn-sm fd-btn-warn' }));
+      actions.appendChild(fdButton('Retire', () => this.retireReel(reel), { variant: 'fd-btn-sm fd-btn-danger-subtle', title: 'Close this reel ID' }));
     } else if (reel.status === 'active') {
       actions.appendChild(fdButton('Review', () => this.showReel(reel.code), { variant: 'fd-btn-sm fd-btn-warn' }));
     }
@@ -2234,7 +2248,7 @@ class FilamentDashboard {
 
   retireReel(reel, onDone) {
     const modal = this.reelModal(reel, 'Retire reel');
-    if (reel.exceptions.length) {
+    if (!fdCanRetire(reel)) {
       modal.body.appendChild(fdEl('div', 'fd-alert fd-alert-yellow',
         `This reel needs review first: ${reel.exceptions.map(problem => problem.label).join('; ')}. Fix the stock in InvenTree or ask staff to relink the reel.`));
       modal.setFooter(fdButton('Close', () => modal.close(), { variant: 'fd-btn-primary' }));
@@ -2253,8 +2267,9 @@ class FilamentDashboard {
     }));
     form.appendChild(noteField);
     const qty = fdQty(reel.stock?.quantity, reel.unit_bucket);
-    form.appendChild(fdEl('div', 'fd-summary fd-summary-red',
-      `Removes the remaining ${qty} from InvenTree stock #${reel.stock?.pk} and closes reel ID ${reel.code}. IDs are never reused.`));
+    form.appendChild(fdEl('div', 'fd-summary fd-summary-red', fdStockGone(reel)
+      ? `The stock for this reel is already gone from InvenTree (deleted or used up outside the dashboard). Nothing is removed; this records the last known ${fdQty(reel.registered_quantity, reel.unit_bucket)} and closes reel ID ${reel.code}. IDs are never reused.`
+      : `Removes the remaining ${qty} from InvenTree stock #${reel.stock?.pk} and closes reel ID ${reel.code}. IDs are never reused.`));
     const error = fdErrorBox();
     form.appendChild(error);
     modal.body.appendChild(form);
@@ -2492,7 +2507,9 @@ class FilamentDashboard {
       const actions = fdEl('div', 'fd-modal-actions');
       if (!reel.exceptions.length) {
         actions.appendChild(fdButton('Update remaining', () => { modal.close(); this.updateRemaining(reel, () => this.showReel(reel.code)); }));
-        actions.appendChild(fdButton('Retire', () => { modal.close(); this.retireReel(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-danger-subtle', disabled: !reel.stock }));
+      }
+      if (fdCanRetire(reel)) {
+        actions.appendChild(fdButton('Retire', () => { modal.close(); this.retireReel(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-danger-subtle' }));
       }
       if (reel.alert === 'open') actions.appendChild(fdButton('Dismiss alert', () => this.dismissAlert(reel, refresh), { variant: 'fd-btn-subtle' }));
       if (fdCanSplit(reel)) actions.appendChild(fdButton('Split reel\u2026', () => { modal.close(); this.splitReel(reel, () => this.showReel(reel.code)); }, { variant: reel.exceptions.length ? 'fd-btn-warn' : 'fd-btn-subtle' }));

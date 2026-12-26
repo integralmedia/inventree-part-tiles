@@ -281,6 +281,14 @@ Each reel ID gets its own stock entry. When **Assign ID** is used on an opened s
 
 **Remaining** records an estimate in kg or percent; reels at or below **Low reel alert (%)** count as almost empty. **Retire** marks a reel fully consumed (counts as usage), damaged/unusable or other, and removes its stock. Leave the stock quantity at its nominal package amount (for example 1 kg) until the reel is retired. Burn rate is calculated only from fully consumed retirements recorded by the dashboard.
 
+Splitting and merging stock in InvenTree's own stock pages keeps reel IDs attached to stock:
+
+- **Split** — the reel ID stays on the original stock entry and its recorded quantity follows the stock. The split-off entry has no ID; assign one from the dashboard.
+- **Merge** (including **Merge** on a stock transfer) — when one of the merged entries carries a reel ID, the ID moves to the surviving entry. If that entry now holds several packages it is flagged for review; split it. Entries that each carry a reel ID are never merged: InvenTree's merge form shows which IDs block it, and a transfer moves the stock without merging. Retire a reel first if the stock really should be combined.
+- These changes show in the reel history as **Stock split in InvenTree** or **Stock merged in InvenTree**. Nothing counts as usage.
+
+A reel whose stock was deleted, used up or recounted in InvenTree stays listed under **Needs review** and can always be retired. When its stock is already gone, retiring records the reel's last known quantity and leaves stock untouched.
+
 Type an ID in the **Reel ID** box in the toolbar to see any reel, including retired ones, with its full history.
 
 Each reel shows its **Printer slot**, linked **Bambu RFID** tag and whether **Printer estimates** are on. See [Bambu Lab printers](#bambu-lab-printers).
