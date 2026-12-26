@@ -22,8 +22,8 @@ from stock.models import StockItem, StockLocation
 from .models import FilamentReel, LowAlertDismissal, ReelRetirement, RemainingReading
 from . import printers
 from .opened_filament import with_opened_stock
-from .preferences import FILTER_KEYS, OPENED_FILAMENT_FILTER
-from .reels import alert_state, location_name, num, reading_mode, reel_exceptions
+from .preferences import DASHBOARD_FILTERS, FILTER_KEYS, NEEDS_REVIEW_FILTER, OPENED_FILAMENT_FILTER
+from .reels import alert_state, holds_several, location_name, num, reading_mode, reel_exceptions
 from .scope import comparable, info_parameters, spool_part_ids, unit_key
 
 DEFAULT_DAYS = 90
@@ -123,7 +123,7 @@ def candidate_part_ids(request, scope, params, panel_category):
     query = QueryDict(mutable=True)
     if params.get("search"):
         query["search"] = params["search"]
-    for key in FILTER_KEYS - {OPENED_FILAMENT_FILTER}:
+    for key in FILTER_KEYS - DASHBOARD_FILTERS:
         if params.get(key) in ("true", "false"):
             query[key] = params[key]
 
@@ -177,7 +177,7 @@ def new_bucket(key):
         "label": UNIT_LABELS.get(key, key),
         "comparable": comparable(key),
         "sealed": {"quantity": zero(), "spool": zero(), "refill": zero(), "entries": 0},
-        "opened": {"quantity": zero(), "spool": zero(), "refill": zero(), "entries": 0, "identified": 0, "unidentified": 0},
+        "opened": {"quantity": zero(), "spool": zero(), "refill": zero(), "entries": 0, "identified": 0, "unidentified": 0, "unsplit": 0},
         "unlocated": {"quantity": zero(), "entries": 0},
         "exceptions": {"quantity": zero(), "reels": 0},
         "on_order": zero(),
@@ -358,6 +358,9 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
         segment["identified" if reel else "unidentified"] += 1
         if not reel:
             row["unidentified_entries"] += 1
+            if holds_several(item.part.units, item.quantity):
+                row["unsplit_entries"] += 1
+                segment["unsplit"] += 1
         if reel and snapshot.exceptions[reel.pk]:
             continue
         readings = snapshot.readings[reel.pk] if reel else []
@@ -428,12 +431,14 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
         "buckets": results,
         "below_minimum": minimum,
         "exception_reels": exception_reels,
+        "unsplit_entries": sum(rows[pk]["unsplit_entries"] for pk in members),
         "low_alerts": low_alerts,
         "reorder_cover": any(f["reorder"] for f in forecasts),
         "reorder_minimum": bool(minimum),
         "on_order_changed": any(f["on_order_changed"] for f in forecasts),
     }
     group["reorder"] = group["reorder_cover"] or group["reorder_minimum"]
+    group["needs_review"] = bool(group["exception_reels"] or group["unsplit_entries"])
     covers = [f["_cover"] for f in forecasts if f["_cover"] is not None]
     burns = {b["unit"]: b["_forecast"]["_burn"] for b in results if b["_forecast"] and b["_forecast"]["_burn"]}
     group["_sort"] = {
@@ -465,7 +470,7 @@ def variant_row(pk, index, snapshot):
         "in_stock": zero(), "sealed": zero(), "opened": zero(), "unlocated": zero(), "review": zero(),
         "sealed_entries": 0, "sealed_stock_entries": 0, "reels": 0,
         "in_use_loads": 0, "in_use_remaining": zero(), "in_use_nominal": 0,
-        "unidentified_entries": 0, "review_loads": 0,
+        "unidentified_entries": 0, "unsplit_entries": 0, "review_loads": 0,
         "on_order": snapshot.on_order.get(pk) or zero(),
         "used": zero(), "used_reels": 0,
         "last_order": None,
@@ -589,6 +594,8 @@ def summary(request, scope, params, panel_category, include_on_order):
     members = {head: index.members(head) for head in heads}
     snapshot = Snapshot(scope, {pk for group in members.values() for pk in group}, start, end)
     groups = [build_group(head, members[head], index, snapshot, covered_days, scope, include_on_order) for head in heads]
+    if params.get(NEEDS_REVIEW_FILTER) == "true":
+        groups = [group for group in groups if group["needs_review"]]
     groups = sort_groups(groups, ordering)
     page = groups[offset:offset + limit]
     for group in page:
@@ -610,6 +617,7 @@ def summary(request, scope, params, panel_category, include_on_order):
         "cover_threshold": scope.cover_days,
         "low_percent": scope.low_percent,
         "reorder_count": sum(1 for group in groups if group["reorder"]),
+        "review_count": sum(1 for group in groups if group["needs_review"]),
         "printer_health": printers.health(scope.plugin),
     }
 
@@ -869,11 +877,21 @@ def attention(scope):
         if snapshot.alert(reel) == "open":
             low.append(payload(reel))
     retire = [payload(reel) for reel in printers.retire_suggestions(scope.plugin, snapshot.reels, snapshot.readings)]
+    unsplit = [
+        {
+            "pk": item.pk, "part": {"pk": item.part_id, "name": item.part.full_name}, "quantity": num(item.quantity),
+            "unit_bucket": unit_key(item.part.units), "location": location_name(item.location),
+        }
+        for item in snapshot.items
+        if item.pk not in snapshot.reel_by_item and scope.is_opened(item.location_id)
+        and holds_several(item.part.units, item.quantity)
+    ]
     exceptions.sort(key=lambda reel: reel["code"])
     low.sort(key=lambda reel: (Decimal(reel["latest_reading"]["percent"]), reel["code"]))
     retire.sort(key=lambda reel: (Decimal(reel["latest_reading"]["percent"]), reel["code"]))
     return {
         "exceptions": exceptions,
+        "unsplit": unsplit,
         "low_alerts": low,
         "retire_suggestions": retire,
         "low_percent": scope.low_percent,

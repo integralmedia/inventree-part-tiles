@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inventree-part-tiles"
-version = "2.4.2"
+version = "2.5.0"
 description = "InvenTree plugin: large-tile gallery view for part categories"
 readme = "README.md"
 authors = [{ name = "Integral Media Inc." }]

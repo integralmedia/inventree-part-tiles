@@ -66,6 +66,8 @@ class FilamentReel(models.Model):
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
     )
     registered_by_name = models.CharField(max_length=150, blank=True)
+    # A kg reel above 1 kg is flagged as possibly several packages until someone states it is one.
+    single_package = models.BooleanField(default=False)
 
     class Meta:
         ordering = ["code"]
@@ -96,6 +98,7 @@ class ReelEvent(AppendOnly):
         TAGGED = "tagged", "Printer tag linked"
         UNTAGGED = "untagged", "Printer tag unlinked"
         SPLIT = "split", "Extra packages split off"
+        CONFIRMED = "confirmed", "Confirmed as one package"
 
     reel = models.ForeignKey(FilamentReel, on_delete=models.PROTECT, related_name="events")
     action = models.CharField(max_length=12, choices=Action.choices)

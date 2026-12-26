@@ -9,9 +9,11 @@ from users.models import UserProfile
 
 PREFERENCES_KEY = "tileview"
 OPENED_FILAMENT_FILTER = "opened_filament"
+NEEDS_REVIEW_FILTER = "needs_review"
+DASHBOARD_FILTERS = {OPENED_FILAMENT_FILTER, NEEDS_REVIEW_FILTER}
 FILTER_KEYS = {
     "active", "is_template", "virtual", "assembly", "component",
-    "purchaseable", "salable", "trackable", "has_stock", OPENED_FILAMENT_FILTER,
+    "purchaseable", "salable", "trackable", "has_stock", OPENED_FILAMENT_FILTER, NEEDS_REVIEW_FILTER,
 }
 DISPLAY_FIELDS = ("name", "IPN", "description", "in_stock", "category", "revision", "active")
 
@@ -27,8 +29,8 @@ class TilePreferencesSerializer(serializers.Serializer):
     def validate_filters(self, value):
         if value.keys() - FILTER_KEYS or any(type(flag) is not bool for flag in value.values()):
             raise serializers.ValidationError("Use supported Tile View filters with boolean values.")
-        if value.get(OPENED_FILAMENT_FILTER) is False:
-            raise serializers.ValidationError("Omit the opened filament filter to turn it off.")
+        if any(value.get(key) is False for key in DASHBOARD_FILTERS):
+            raise serializers.ValidationError("Omit the opened filament and needs review filters to turn them off.")
         return value
 
     def validate(self, attrs):

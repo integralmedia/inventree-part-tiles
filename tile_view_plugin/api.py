@@ -203,6 +203,14 @@ class SplitView(FilamentChangeView):
         return Response(payload)
 
 
+class OnePackageView(FilamentChangeView):
+    def post(self, request, code):
+        reel = reels.confirm_single_package(
+            self.scope(), request.user, code=code, expected_quantity=request.data.get("expected_quantity"),
+        )
+        return self.reel_response(reel)
+
+
 class DismissView(FilamentChangeView):
     def post(self, request, code):
         dismissal = reels.dismiss_alert(self.scope(), request.user, code=code)
@@ -419,6 +427,7 @@ VIEWS = {
     "open": OpenView,
     "register": RegisterView,
     "split": SplitView,
+    "one-package": OnePackageView,
     "reel": LookupView,
     "reel-choices": ReelChoicesView,
     "retire": RetireView,

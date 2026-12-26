@@ -9,6 +9,8 @@ const FD_API = '/plugin/tileview/filament/';
 const FD_PAGE_SIZE = 25;
 const FD_DEBOUNCE_MS = 350;
 const FD_OPENED_FILTER = 'opened_filament';
+const FD_REVIEW_FILTER = 'needs_review';
+const FD_DASHBOARD_FILTERS = [FD_OPENED_FILTER, FD_REVIEW_FILTER];
 const FD_LAST_LOCATION_KEY = 'inventree_filament_open_location';
 const FD_PERIODS = [30, 90, 180, 365];
 const FD_CODE_HELP = '4 characters: letters A\u2013Z (no I or O) and digits 2\u20139.';
@@ -41,6 +43,7 @@ const FD_FILTERS = [
   { section: 'Inventory' },
   { key: 'has_stock', label: 'Has stock' },
   { key: FD_OPENED_FILTER, label: 'Opened filament only' },
+  { key: FD_REVIEW_FILTER, label: 'Needs review only' },
 ];
 // Left to right: the reel lifecycle from past usage to future deliveries.
 const FD_SEGMENTS = [
@@ -48,7 +51,7 @@ const FD_SEGMENTS = [
   { key: 'opened', label: 'Opened', color: 'var(--mantine-color-blue-6, #228be6)', help: 'In the opened filament location' },
   { key: 'sealed', label: 'Sealed', color: 'var(--mantine-color-green-6, #40c057)', help: 'In any other location' },
   { key: 'unlocated', label: 'No location', color: 'var(--mantine-color-yellow-6, #fab005)', help: 'Stock without a location' },
-  { key: 'exceptions', label: 'Needs review', color: 'var(--mantine-color-orange-6, #fd7e14)', help: 'Reels whose stock changed outside the dashboard' },
+  { key: 'exceptions', label: 'Needs review', color: 'var(--mantine-color-orange-6, #fd7e14)', help: 'Reels whose stock changed outside the dashboard, or that cover several packages' },
   { key: 'on_order', label: 'On order', color: 'var(--mantine-color-violet-5, #845ef7)', striped: true, help: 'Open purchase orders' },
 ];
 const FD_REASONS = [
@@ -308,9 +311,14 @@ function fdCanSplit(reel) {
     && reel.exceptions.every(problem => problem.code === 'multiple');
 }
 
-/** kg reels are never flagged automatically (a 3 kg spool exists), so hint when one entry holds more than 1 kg. */
-function fdMaybeMultiple(reel) {
-  return fdCanSplit(reel) && !reel.exceptions.length && reel.unit_bucket === 'kg';
+/** A kg reel flagged as several packages can be split, or confirmed as one large reel. */
+function fdCanConfirmSingle(reel) {
+  return fdCanSplit(reel) && reel.unit_bucket === 'kg' && reel.exceptions.some(problem => problem.code === 'multiple');
+}
+
+/** Opened stock that probably holds several packages in one entry (more than 1 kg, or more than one counted package). */
+function fdUnsplit(stock) {
+  return Number(stock.quantity) > 1 && (stock.unit_bucket === 'kg' || fdCounted(stock.unit_bucket));
 }
 
 function fdInlineError(message) {
@@ -828,11 +836,12 @@ class FilamentDashboard {
       const row = fdEl('label', 'fd-menu-row');
       row.appendChild(fdEl('span', 'fd-menu-label', def.label));
       const options = [['', 'Any'], ['true', 'Yes']];
-      if (def.key !== FD_OPENED_FILTER) options.push(['false', 'No']);
+      if (!FD_DASHBOARD_FILTERS.includes(def.key)) options.push(['false', 'No']);
       const current = this.state.filters[def.key];
       const select = fdSelect(options, current === undefined ? '' : String(current));
       select.className = 'fd-menu-select';
       select.setAttribute('aria-label', def.label);
+      (this.filterSelects ||= {})[def.key] = select;
       select.addEventListener('change', () => {
         if (select.value === '') delete this.state.filters[def.key];
         else this.state.filters[def.key] = select.value === 'true';
@@ -847,6 +856,14 @@ class FilamentDashboard {
     this.filterButton = button;
     this.updateMenuLabels();
     return wrap;
+  }
+
+  showNeedsReview() {
+    this.state.filters[FD_REVIEW_FILTER] = true;
+    if (this.filterSelects?.[FD_REVIEW_FILTER]) this.filterSelects[FD_REVIEW_FILTER].value = 'true';
+    this.updateMenuLabels();
+    this.savePreferences();
+    this.reset();
   }
 
   buildCategoryMenu() {
@@ -1057,11 +1074,11 @@ class FilamentDashboard {
     const attention = this.attention;
     if (attention) {
       const low = attention.low_alerts.length;
-      const review = attention.exceptions.length;
+      const review = attention.exceptions.length + (attention.unsplit?.length || 0);
       kpi(low, low === 1 ? 'reel almost empty' : 'reels almost empty', low ? 'fd-tone-yellow' : 'fd-tone-ok',
         low ? () => this.showAttention() : null, `Remaining estimate at or below ${attention.low_percent}%`);
-      kpi(review, review === 1 ? 'reel to review' : 'reels to review', review ? 'fd-tone-orange' : 'fd-tone-ok',
-        review ? () => this.showAttention() : null, 'Reels whose InvenTree stock changed outside the dashboard');
+      kpi(review, 'to review', review ? 'fd-tone-orange' : 'fd-tone-ok',
+        review ? () => this.showAttention() : null, 'Reels whose InvenTree stock changed outside the dashboard, and opened stock holding several packages in one entry');
       const empty = attention.retire_suggestions?.length || 0;
       if (empty) {
         kpi(empty, empty === 1 ? 'reel to retire' : 'reels to retire', 'fd-tone-yellow', () => this.showAttention(),
@@ -1298,6 +1315,7 @@ class FilamentDashboard {
       const notes = [
         part.unidentified_entries && `${part.unidentified_entries} without ID`,
         part.review_loads && `${part.review_loads} to review`,
+        part.unsplit_entries && `${part.unsplit_entries} unsplit`,
         Number(part.unlocated) && `${fdQty(part.unlocated, part.unit_bucket)} unlocated`,
       ].filter(Boolean);
       if (notes.length) inUse.appendChild(fdEl('div', 'fd-dim fd-vnote', notes.join(' \u00b7 ')));
@@ -1333,7 +1351,8 @@ class FilamentDashboard {
       pills.appendChild(fdBadge(this.data?.include_on_order ? 'Covered by order' : 'Order would cover', 'fd-badge-violet',
         'Counting open purchase orders changes the reorder decision.'));
     }
-    if (group.exception_reels) pills.appendChild(fdBadge(`${group.exception_reels} to review`, 'fd-badge-orange'));
+    const review = (group.exception_reels || 0) + (group.unsplit_entries || 0);
+    if (review) pills.appendChild(fdBadge(`${review} to review`, 'fd-badge-orange'));
     if (group.low_alerts) pills.appendChild(fdBadge(`${group.low_alerts} almost empty`, 'fd-badge-yellow'));
     if (!pills.childNodes.length && group.buckets.length) pills.appendChild(fdBadge('Stock OK', 'fd-badge-green'));
     return pills;
@@ -1353,7 +1372,10 @@ class FilamentDashboard {
         : `Less than ${cover} days of cover. Reorder.` });
     }
     if (group.exception_reels) {
-      hints.push({ tone: 'fd-hint-orange', text: `${fdPlural(group.exception_reels, 'reel')} changed outside the dashboard. Select its variant to review.` });
+      hints.push({ tone: 'fd-hint-orange', text: `${fdPlural(group.exception_reels, 'reel needs', 'reels need')} review (stock changed outside the dashboard, or several packages on one ID). Select its variant.` });
+    }
+    if (group.unsplit_entries) {
+      hints.push({ tone: 'fd-hint-orange', text: `${fdPlural(group.unsplit_entries, 'opened stock entry holds', 'opened stock entries hold')} several packages. Select its variant and press Assign ID to split it.` });
     }
     if (group.low_alerts) {
       hints.push({ tone: 'fd-hint-yellow', text: `${fdPlural(group.low_alerts, 'reel is', 'reels are')} almost empty. Retire when finished.` });
@@ -1416,7 +1438,9 @@ class FilamentDashboard {
     };
     const details = {
       consumed: `${fdPlural(bucket.consumed.reels, 'reel')} used up`,
-      opened: bucket.opened.unidentified ? `${bucket.opened.identified} with ID \u00b7 ${bucket.opened.unidentified} without` : kinds(bucket.opened),
+      opened: bucket.opened.unidentified
+        ? `${bucket.opened.identified} with ID \u00b7 ${bucket.opened.unidentified} without${bucket.opened.unsplit ? ` \u00b7 ${bucket.opened.unsplit} unsplit` : ''}`
+        : kinds(bucket.opened),
       sealed: kinds(bucket.sealed),
       unlocated: fdPlural(bucket.unlocated.entries, 'entry', 'entries'),
       exceptions: fdPlural(bucket.exceptions.reels, 'reel'),
@@ -1434,7 +1458,7 @@ class FilamentDashboard {
       if (segment.striped) swatch.style.boxShadow = `inset 0 0 0 1px ${segment.color}`;
       item.appendChild(swatch);
       item.appendChild(fdEl('span', 'fd-legend-name', segment.label));
-      item.appendChild(fdEl('strong', '', fdQty(value, unit)));
+      if (value > 0) item.appendChild(fdEl('strong', '', fdQty(value, unit)));
       if (details[segment.key]) item.appendChild(fdEl('span', 'fd-dim', details[segment.key]));
       legend.appendChild(item);
     }
@@ -1662,8 +1686,9 @@ class FilamentDashboard {
     meta.appendChild(fdBadge(fdKindLabel(stock.kind), stock.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
     meta.appendChild(fdEl('span', '', stock.location || 'No location'));
     meta.appendChild(fdLink(`Stock #${stock.pk}`, fdStockUrl(stock.pk), 'fd-link fd-dim'));
-    if (stock.state === 'opened' && fdCounted(stock.unit_bucket) && Number(stock.quantity) > 1) {
-      meta.appendChild(fdBadge(`${fdNumber(stock.quantity, 0)} packages`, 'fd-badge-yellow', 'Assign ID splits one package off at a time'));
+    if (stock.state === 'opened' && !stock.reel && fdUnsplit(stock)) {
+      const label = fdCounted(stock.unit_bucket) ? `${fdNumber(stock.quantity, 0)} packages` : `${fdQty(stock.quantity, 'kg')} in one entry`;
+      meta.appendChild(fdBadge(label, 'fd-badge-orange', 'Needs review: Assign ID splits it so each package gets its own ID and stock entry'));
     }
     info.appendChild(meta);
     row.appendChild(info);
@@ -1701,8 +1726,6 @@ class FilamentDashboard {
     info.appendChild(meta);
     if (reel.exceptions.length) {
       info.appendChild(fdEl('div', 'fd-item-warning', reel.exceptions.map(problem => problem.label).join(' \u00b7 ')));
-    } else if (fdMaybeMultiple(reel)) {
-      info.appendChild(fdEl('div', 'fd-item-meta fd-dim', `${fdQty(reel.stock.quantity, 'kg')} in one stock entry. If that is more than one reel, use Split.`));
     }
     row.appendChild(info);
 
@@ -1725,11 +1748,11 @@ class FilamentDashboard {
     if (reel.status === 'active' && !reel.exceptions.length) {
       actions.appendChild(fdButton('Remaining', () => this.updateRemaining(reel), { variant: 'fd-btn-sm', title: 'Record how much is left' }));
       actions.appendChild(fdButton('Retire', () => this.retireReel(reel), { variant: 'fd-btn-sm fd-btn-danger-subtle', disabled: !reel.stock, title: 'The reel is finished or no longer usable' }));
-      if (fdMaybeMultiple(reel)) {
-        actions.appendChild(fdButton('Split', () => this.splitReel(reel), { variant: 'fd-btn-sm', title: 'Keep one reel on this ID; split the rest off without an ID so each can get its own' }));
-      }
     } else if (reel.status === 'active' && reel.exceptions.every(problem => problem.code === 'multiple')) {
       actions.appendChild(fdButton('Split', () => this.splitReel(reel), { variant: 'fd-btn-sm fd-btn-warn', title: 'Keep one package on this reel; split the rest off without an ID' }));
+      if (fdCanConfirmSingle(reel)) {
+        actions.appendChild(fdButton('One reel', () => this.confirmSingle(reel), { variant: 'fd-btn-sm', title: 'This stock really is one large reel' }));
+      }
     } else if (reel.status === 'active') {
       actions.appendChild(fdButton('Review', () => this.showReel(reel.code), { variant: 'fd-btn-sm fd-btn-warn' }));
     }
@@ -1748,6 +1771,7 @@ class FilamentDashboard {
     item('Copy reel ID', () => fdCopy(reel.code));
     if (reel.alert === 'open') item('Dismiss almost-empty alert', () => this.dismissAlert(reel));
     if (fdCanSplit(reel)) item('Split reel\u2026', () => this.splitReel(reel));
+    if (fdCanConfirmSingle(reel)) item('Confirm one reel\u2026', () => this.confirmSingle(reel));
     if (this.isStaff && reel.status === 'active') {
       item('Relink to other stock\u2026', () => this.relinkReel(reel));
       item('Void reel ID\u2026', () => this.voidReel(reel), true);
@@ -2145,6 +2169,19 @@ class FilamentDashboard {
     modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
   }
 
+  confirmSingle(reel, onDone) {
+    const modal = this.reelModal(reel, 'Confirm one reel', 520);
+    const quantity = fdQty(reel.stock?.quantity, 'kg');
+    modal.body.appendChild(fdEl('p', 'fd-intro', `Stock entries above 1 kg are flagged because they often hold several spools or refills. Confirm that ${reel.code} really is one ${fdKindLabel(reel.kind).toLowerCase()} of ${quantity}. If it is several, use Split reel instead.`));
+    const error = fdErrorBox();
+    modal.body.appendChild(error);
+    const submit = fdSubmit(`It is one ${quantity} reel`, modal, error, async () => {
+      await fdSend(`${FD_API}reels/${reel.code}/one-package/`, 'POST', { expected_quantity: reel.stock?.quantity });
+      await this.done(modal, `${reel.code} confirmed as one reel`, onDone);
+    });
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
+  }
+
   // ── Reel actions ───────────────────────────────────────────────────────────
 
   reelModal(reel, title, width) {
@@ -2459,6 +2496,7 @@ class FilamentDashboard {
       }
       if (reel.alert === 'open') actions.appendChild(fdButton('Dismiss alert', () => this.dismissAlert(reel, refresh), { variant: 'fd-btn-subtle' }));
       if (fdCanSplit(reel)) actions.appendChild(fdButton('Split reel\u2026', () => { modal.close(); this.splitReel(reel, () => this.showReel(reel.code)); }, { variant: reel.exceptions.length ? 'fd-btn-warn' : 'fd-btn-subtle' }));
+      if (fdCanConfirmSingle(reel)) actions.appendChild(fdButton('Confirm one reel\u2026', () => { modal.close(); this.confirmSingle(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-subtle' }));
       if (this.isStaff) {
         actions.appendChild(fdButton('Relink\u2026', () => { modal.close(); this.relinkReel(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-subtle' }));
         actions.appendChild(fdButton('Void ID\u2026', () => { modal.close(); this.voidReel(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-subtle fd-text-red' }));
@@ -3297,8 +3335,30 @@ class FilamentDashboard {
       }
       modal.body.appendChild(box);
     };
-    list('Needs review', 'Their stock was changed, moved or removed outside the dashboard.', data.exceptions,
+    list('Needs review', 'Their stock was changed, moved or removed outside the dashboard, or one reel ID covers several packages.', data.exceptions,
       reel => reel.exceptions.map(problem => problem.label).join(' \u00b7 '), 'Review', reel => this.showReel(reel.code));
+    const unsplit = data.unsplit || [];
+    if (unsplit.length) {
+      modal.body.appendChild(fdEl('div', 'fd-step', `Opened stock to split (${unsplit.length})`));
+      modal.body.appendChild(fdEl('p', 'fd-intro', 'Each holds several packages in one stock entry without reel IDs. Select the variant and press Assign ID to split it.'));
+      const box = fdEl('div', 'fd-section');
+      for (const stock of unsplit) {
+        const row = fdEl('div', 'fd-item');
+        const info = fdEl('div', 'fd-item-info');
+        info.appendChild(fdEl('div', 'fd-item-title', stock.part.name));
+        const meta = fdEl('div', 'fd-item-meta');
+        meta.appendChild(fdEl('span', '', fdCounted(stock.unit_bucket) ? fdPlural(Number(stock.quantity), 'package') : fdQty(stock.quantity, stock.unit_bucket)));
+        meta.appendChild(fdEl('span', '', stock.location));
+        meta.appendChild(fdLink(`Stock #${stock.pk}`, fdStockUrl(stock.pk), 'fd-link fd-dim'));
+        info.appendChild(meta);
+        row.appendChild(info);
+        box.appendChild(row);
+      }
+      modal.body.appendChild(box);
+    }
+    if (data.exceptions.length || unsplit.length) {
+      modal.body.appendChild(fdButton('Show only filaments that need review', () => { modal.close(); this.showNeedsReview(); }, { variant: 'fd-btn-sm' }));
+    }
     list('Almost empty', `Remaining estimate at or below ${data.low_percent}%. Retire them when finished.`, data.low_alerts,
       reel => `${fdNumber(reel.latest_reading?.percent, 0)}% left${reel.stock?.location ? ` \u00b7 ${reel.stock.location}` : ''}`,
       'Retire', reel => this.retireReel(reel));
@@ -3306,7 +3366,7 @@ class FilamentDashboard {
     list('Printer reports empty', 'The latest printer estimate is at or below the retire threshold. Retire them once the spool is really finished.', suggestions,
       reel => `${fdNumber(reel.latest_reading?.percent, 0)}% left${reel.printer?.placement ? ` \u00b7 ${reel.printer.placement.label}` : ''}`,
       'Retire', reel => this.retireReel(reel));
-    if (!data.exceptions.length && !data.low_alerts.length && !suggestions.length) modal.body.appendChild(fdEl('div', 'fd-alert', 'Nothing needs attention.'));
+    if (!data.exceptions.length && !unsplit.length && !data.low_alerts.length && !suggestions.length) modal.body.appendChild(fdEl('div', 'fd-alert', 'Nothing needs attention.'));
   }
 
   showHelp() {

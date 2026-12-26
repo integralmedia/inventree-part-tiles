@@ -17,7 +17,7 @@ from part.models import Part, PartCategory
 from stock.models import StockItem, StockLocation
 
 from tile_view_plugin import dashboard, reels
-from tile_view_plugin.api import LookupView, RegisterView, RelinkView, RetireView, SplitView, SummaryView, VariantRetirementsView
+from tile_view_plugin.api import AttentionView, LookupView, OnePackageView, RegisterView, RelinkView, RetireView, SplitView, SummaryView, VariantRetirementsView
 from tile_view_plugin.models import CODE_ALPHABET, FilamentReel, ReelEvent, ReelRetirement
 from tile_view_plugin.scope import FilamentScope
 from tile_view_plugin.tile_view import PartTilePlugin
@@ -227,6 +227,22 @@ class ReelIdentityTests(FilamentBase):
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual((response.data["exceptions"], response.data["split_stock"]["quantity"]), ([], "1"))
 
+    def test_kg_reel_above_one_kg_needs_split_or_confirmation(self):
+        flagged = self.register(self.stock(self.spool, self.drawer, 3))
+        codes = lambda reel: [p["code"] for p in reels.reel_exceptions(reel, reel.stock_item, self.scope.opened_ids, True)]
+        self.assertEqual(codes(flagged), ["multiple"])
+        with self.assertRaises(reels.ReelConflict):
+            self.retire(flagged)
+        response = self.api(OnePackageView, "post", {"expected_quantity": "3"}, code=flagged.code)
+        self.assertEqual((response.status_code, response.data["exceptions"]), (200, []), response.data)
+        self.assertTrue(ReelEvent.objects.filter(reel=flagged, action="confirmed").exists())
+        stated = reels.register_reel(self.scope, self.user, stock_item=self.stock(self.spool, self.drawer, 2).pk,
+                                     expected_quantity="2", confirm_single=True, quantity="2")
+        self.assertEqual(codes(stated), [])
+        with self.assertRaises(ValidationError):
+            reels.confirm_single_package(self.scope, self.user, code=self.register(self.stock(self.spool, self.drawer, 1)).code,
+                                         expected_quantity="1")
+
     def test_open_records_optional_remaining(self):
         reel = reels.open_reel(self.scope, self.user, stock_item=self.stock(self.spool, self.sealed, 2).pk,
                                location=self.drawer.pk, quantity="1", expected_quantity="2", confirm_single=True,
@@ -385,6 +401,21 @@ class SummaryTests(FilamentBase):
                          (2, 1, Decimal("1.2")))
         self.assertEqual((spool["unidentified_entries"], spool["review_loads"]), (1, 1))
         self.assertFalse(refill["in_use_loads"])
+
+    def test_unsplit_opened_stock_needs_review_and_filters(self):
+        self.stock(self.spool, self.sealed, 5)
+        self.stock(self.refill, self.drawer, 1)
+        other = Part.objects.create(name="PLA Basic White", category=self.pla, units="kg")
+        self.stock(other, self.drawer, 1)
+        self.assertEqual(self.summary()["review_count"], 0)
+        pool = self.stock(self.refill, self.drawer, 3)
+        data = self.summary()
+        group = next(g for g in data["results"] if g["key"] == self.template.pk)
+        refill = next(p for p in group["parts"] if p["pk"] == self.refill.pk)
+        self.assertEqual((data["review_count"], group["needs_review"], group["unsplit_entries"], refill["unsplit_entries"]),
+                         (1, True, 1, 1))
+        self.assertEqual([g["key"] for g in self.summary(needs_review="true")["results"]], [self.template.pk])
+        self.assertEqual([entry["pk"] for entry in self.api(AttentionView).data["unsplit"]], [pool.pk])
 
     def test_variant_retired_list_pages_current_loads_and_keeps_exact_lookup(self):
         oldest = self.open(self.stock(self.refill, self.sealed, 1), quantity="1")

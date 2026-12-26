@@ -177,6 +177,8 @@ Available filters: **Active**, **Assembly**, **Component**, **Purchaseable**, **
 
 Set **Opened filament only** to **Yes** to show filaments with on-hand stock in the configured opened-filament location or its sublocations. Templates count opened stock from their filament variants. Set it to **Any** to turn the filter off.
 
+On the Filament Dashboard, set **Needs review only** to **Yes** to show only filaments with a reel to review or opened stock that still needs splitting (see [Reel IDs](#reel-ids)).
+
 Multiple filters can be active simultaneously. Filters combine with any active search.
 
 ### Categories and Clear all
@@ -237,7 +239,7 @@ In normal (non-grouped) mode, parts load 48 at a time. As you scroll toward the 
 
 The **Filament Dashboard** panel appears on the configured filament category and its subcategories. It shows one card per filament (variant templates are grouped, like **Group Variants**). Each card has the part image on the left and all information to the right. It uses the same search, **Filters** and **Categories** menus as the Tile View. Sort by reorder urgency, most used, highest burn rate or name. The period menu offers the last 30, 90, 180 or 365 days, or a custom range. Your choices are saved to your account. Press **?** in the toolbar for a short guide.
 
-The chips above the list count filaments, filaments to reorder, reels almost empty and reels to review. Click the last two to see those reels with a button to deal with each one.
+The chips above the list count filaments, filaments to reorder, reels almost empty and items to review (reels needing review plus opened stock entries that still need splitting). Click the last two to see them with a button to deal with each one; the review list also has **Show only filaments that need review**, which turns on the **Needs review only** filter.
 
 Each card shows:
 
@@ -268,14 +270,14 @@ The confirmation screen shows the ID in large type to write on the spool. Choose
 The variant modal shows its stock in sections:
 
 - **In use** — each reel's ID, location, opened date and remaining amount, with **Remaining**, **Retire** and a **⋯** menu (details and history, copy ID, dismiss alert, and staff-only **Relink** and **Void ID**).
-- **Needs review** — reels whose stock item was changed outside the dashboard (moved, quantity or part changed, depleted, unavailable or deleted), or that cover several packages in one stock entry (**Split**).
-- **Opened without an ID** — press **Assign ID** for stock that was opened before reel tracking. Entries holding several packages show a badge.
+- **Needs review** — reels whose stock item was changed outside the dashboard (moved, quantity or part changed, depleted, unavailable or deleted), or that cover several packages in one stock entry (**Split**, or **One reel** for kg stock).
+- **Opened without an ID** — press **Assign ID** for stock that was opened before reel tracking. Entries holding several packages (more than 1 counted package, or more than 1 kg) show an orange badge and count as needing review until they are split.
 - **Sealed** (with **Open spool** or **Open refill**) and **No location**. On-order amounts stay on the dashboard.
 - **Retired loads** — hidden by default. Enable **Show retired** to browse them or enter an exact reel ID to find one without enabling the toggle. Staff can **Reverse** a retirement.
 
 Each reel ID gets its own stock entry. When **Assign ID** is used on an opened stock entry holding more than one package (for example a quantity of 2 refills), the dialog warns that it will split the entry: each new reel gets one package in a new stock entry and the rest stay without an ID. Choose how many reel IDs to assign at once, where the new entries go (defaults to the current location) and how much is left on each reel. For stock counted in kg, enter the amount per package. Splitting only moves stock; nothing counts as usage. Parts with no units set are treated as counted packages.
 
-**Split reel…** (reel **⋯** menu, reel details, or the **Split** button in Needs review) fixes a reel that already covers several packages: the reel keeps one package (or the kg amount you enter), the rest moves to a new stock entry in the same location without an ID, and you confirm how much is left on the reel (it starts at the reel's latest reading, such as a printer estimate). Split-off packages start at 100% when you assign their IDs. Reels counted in kg are never flagged automatically, because one entry can be a single large spool. An in-use kg reel holding more than 1 kg shows a hint and a **Split** button instead.
+**Split reel…** (reel **⋯** menu, reel details, or the **Split** button in Needs review) fixes a reel that already covers several packages: the reel keeps one package (or the kg amount you enter), the rest moves to a new stock entry in the same location without an ID, and you confirm how much is left on the reel (it starts at the reel's latest reading, such as a printer estimate). Split-off packages start at 100% when you assign their IDs. Reels counted in kg are flagged for review when they hold more than 1 kg. If the entry really is one large spool (for example a 3 kg reel), press **One reel** (or **Confirm one reel…** in the **⋯** menu or reel details) to clear the flag for good. Counted packages cannot be confirmed this way; split them instead.
 
 **Remaining** records an estimate in kg or percent; reels at or below **Low reel alert (%)** count as almost empty. **Retire** marks a reel fully consumed (counts as usage), damaged/unusable or other, and removes its stock. Leave the stock quantity at its nominal package amount (for example 1 kg) until the reel is retired. Burn rate is calculated only from fully consumed retirements recorded by the dashboard.
 

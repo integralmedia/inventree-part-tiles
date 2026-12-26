@@ -130,6 +130,7 @@ def reel_snapshot(reel):
         "unit": reel.unit,
         "registered_quantity": num(reel.registered_quantity),
         "location": reel.location_pk,
+        "single_package": reel.single_package,
     }
 
 
@@ -157,8 +158,10 @@ def reel_exceptions(reel, item, opened_ids, available):
         problems.append({"code": "part_changed", "label": "Stock part changed", "recorded": reel.part_name, "live": item.part.full_name})
     elif (item.part.units or "") != reel.unit:
         problems.append({"code": "unit_changed", "label": "Stock unit changed", "recorded": reel.unit or "unspecified", "live": item.part.units or "unspecified"})
-    if item.quantity > 1 and counted(item.part.units):
-        problems.append({"code": "multiple", "label": f"Covers {num(item.quantity)} packages; split it so each has its own ID", "recorded": None, "live": num(item.quantity)})
+    if holds_several(item.part.units, item.quantity) and not (reel.single_package and not counted(item.part.units)):
+        label = (f"Covers {num(item.quantity)} packages; split it so each has its own ID" if counted(item.part.units)
+                 else f"Holds {num(item.quantity)} kg in one entry; split it, or confirm it is one reel")
+        problems.append({"code": "multiple", "label": label, "recorded": None, "live": num(item.quantity)})
     if item.quantity > 0 and item.quantity != reel.registered_quantity:
         problems.append({"code": "quantity_changed", "label": "Stock quantity changed", "recorded": num(reel.registered_quantity), "live": num(item.quantity)})
     if item.location_id not in opened_ids:
@@ -209,6 +212,17 @@ def counted(units):
     return unit_key(units) in ("count", "unspecified")
 
 
+def holds_several(units, quantity):
+    """Whether one stock entry likely holds more than one physical package (above 1 kg for kg stock)."""
+    key = unit_key(units)
+    return quantity > 1 and (key == "kg" or key in ("count", "unspecified"))
+
+
+def _single(item, amount):
+    """An explicit package amount above 1 kg states that the package is one large reel."""
+    return not counted(item.part.units) and amount > 1
+
+
 def _package_amount(item, quantity):
     """Stock quantity that makes up one physical package, or None when kg/g stock gave none."""
     if counted(item.part.units):
@@ -244,8 +258,9 @@ def _add_reading(reel, user, value, field="remaining"):
     return reading
 
 
-def _create_reel(item, user, origin, code, source):
+def _create_reel(item, user, origin, code, source, single=False):
     fields = {
+        "single_package": single,
         "stock_item": item,
         "stock_item_pk": item.pk,
         "part": item.part,
@@ -321,7 +336,7 @@ def open_reel(scope, user, *, stock_item, location, expected_quantity, confirm_s
     if opened is None or opened.location_id != destination.pk or opened.quantity != amount:
         raise ReelConflict("The opened stock did not match the request. Nothing was changed.")
 
-    reel = _create_reel(opened, user, FilamentReel.Origin.OPENED, code, source)
+    reel = _create_reel(opened, user, FilamentReel.Origin.OPENED, code, source, single=_single(item, amount))
     record_event(reel, ReelEvent.Action.OPENED, user, source=source,
                  before=before, after=reel_snapshot(reel))
     if remaining not in (None, ""):
@@ -353,6 +368,7 @@ def register_reels(scope, user, *, stock_item, expected_quantity, confirm_single
     destination = item.location if location in (None, "") else _opened_destination(scope, location)
 
     amount = _package_amount(item, quantity)
+    single = amount is not None and _single(item, amount)
     if amount is None:
         if len(packages) != 1:
             raise ValidationError({"quantity": "Enter the stock quantity that belongs to each package."})
@@ -382,7 +398,7 @@ def register_reels(scope, user, *, stock_item, expected_quantity, confirm_single
         target = lock_item(target.pk)
         if target is None or target.location_id != destination.pk or target.quantity != amount:
             raise ReelConflict("The split stock did not match the request. Nothing was changed.")
-        reel = _create_reel(target, user, FilamentReel.Origin.REGISTERED, package.get("code"), source)
+        reel = _create_reel(target, user, FilamentReel.Origin.REGISTERED, package.get("code"), source, single=single)
         after = reel_snapshot(reel)
         if not whole:
             after["split_from"] = item.pk
@@ -437,12 +453,34 @@ def split_reel(scope, user, *, code, expected_quantity, remaining=None, quantity
     if item is None or item.quantity != keep:
         raise ReelConflict("The split stock did not match the request. Nothing was changed.")
     reel.registered_quantity = keep
+    reel.single_package = _single(item, keep)
     reel.save()
     record_event(reel, ReelEvent.Action.SPLIT, user, source=source,
                  reason=f"Split {num(rest)} off into stock #{split.pk}",
                  before=before, after=reel_snapshot(reel) | {"split_to": split.pk, "split_quantity": num(rest)})
     _add_reading(reel, user, remaining)
     return reel, split
+
+
+@transaction.atomic
+def confirm_single_package(scope, user, *, code, expected_quantity, source="dashboard"):
+    """Record that a kg reel above 1 kg really is one package, clearing its review flag."""
+    reel = lock_reel(code)
+    if reel.status != FilamentReel.Status.ACTIVE:
+        raise ReelConflict("Only active reels can be confirmed.")
+    item = lock_item(reel.stock_item_id)
+    _check_filament_item(scope, item)
+    _check_expected(item, expected_quantity)
+    if counted(item.part.units):
+        raise ValidationError({"code": "Stock counted in packages holds one package per unit. Split it instead."})
+    if not holds_several(item.part.units, item.quantity):
+        raise ValidationError({"code": "This reel is not flagged as several packages."})
+    before = reel_snapshot(reel)
+    reel.single_package = True
+    reel.save()
+    record_event(reel, ReelEvent.Action.CONFIRMED, user, source=source,
+                 reason=f"{num(item.quantity)} kg is one reel", before=before, after=reel_snapshot(reel))
+    return reel
 
 
 @transaction.atomic
