@@ -289,7 +289,7 @@ Bambu printers ──MQTT/TLS 8883──▶ collector container ──HTTPS (API
 
 Press the **printer** button in the dashboard toolbar:
 
-- **Slots & tags** (everyone): every printer, AMS unit and slot with colour, material, printer estimate and the reel in it. States: *Linked*, *Unlinked tag* (press **Link…** and enter the reel ID on the spool), *No tag* (press **Assign…** for spools without a Bambu RFID), *Manual* (**Clear** removes a hand assignment), *Tag in two slots*, *Retired reel* (unlink the tag), *Empty*, *Not current* (no recent report) and *Not tracked*. **Unlinked tags** lists every tag seen that has no reel yet.
+- **Slots & tags** (everyone): every printer, AMS unit and slot with colour, material, printer estimate and the reel in it. States: *Linked*, *Unlinked tag* (press **Link…** and enter the reel ID on the spool), *No tag* (press **Assign…** for spools without a Bambu RFID: search open reels by name, filament code, type or reel ID, or choose **Generate a new reel ID** and pick the sealed stock, or opened stock without an ID, that the spool came from; results are grouped by filament with spool and refill variants together and colour matches first), *Manual* (**Clear** removes a hand assignment), *Tag in two slots*, *Retired reel* (unlink the tag), *Empty*, *Not current* (no recent report) and *Not tracked*. **Unlinked tags** lists every tag seen that has no reel yet.
 - **Settings** (staff): collector key approval, printers found on the network, adding/editing printers and access codes, certificate trust, AMS and slot names, **Position verified** and **Do not track this slot**, and recent printer activity.
 
 How it behaves:

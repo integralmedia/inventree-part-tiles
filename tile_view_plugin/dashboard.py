@@ -881,6 +881,91 @@ def attention(scope):
     }
 
 
+def reel_choices(scope):
+    """Active reels and stock that can become a reel, grouped by filament with variants together.
+
+    Used to pick the reel for a printer slot: reels are searchable by name, filament code, type and reel ID,
+    and stock (sealed, or opened without an ID) is what a newly generated reel ID can come from.
+    """
+    index = PartIndex(scope)
+    items = [
+        item for item in StockItem.objects.filter(StockItem.IN_STOCK_FILTER, part_id__in=index.parts.keys())
+        .select_related("part", "location").order_by("part_id", "pk")
+        if not item.serialized
+    ]
+    by_item = {item.pk: item for item in items}
+    reels = list(FilamentReel.objects.filter(status=FilamentReel.Status.ACTIVE, stock_item_id__in=by_item).order_by("code"))
+    reeled = {reel.stock_item_id for reel in reels}
+    info = printers.reel_info(reels)
+    latest = {}
+    for reading in RemainingReading.objects.filter(reel_id__in=[reel.pk for reel in reels]).order_by("pk"):
+        latest[reading.reel_id] = reading
+    spools = spool_part_ids(index.parts.keys())
+
+    variants = defaultdict(lambda: {"reels": [], "stock": []})
+    for reel in reels:
+        item = by_item[reel.stock_item_id]
+        placement = info[reel.pk]["placement"]
+        reading = latest.get(reel.pk)
+        variants[item.part_id]["reels"].append({
+            "code": reel.code,
+            "location": location_name(item.location),
+            "quantity": num(item.quantity),
+            "remaining": num(round(reading.fraction * 100, 1)) if reading else None,
+            "tagged": bool(info[reel.pk]["tags"]),
+            "placement": {"slot": placement["slot"], "label": placement["label"], "source": placement["source"]} if placement else None,
+        })
+    for item in items:
+        if item.pk in reeled or item.location_id is None:
+            continue
+        variants[item.part_id]["stock"].append({
+            "pk": item.pk,
+            "part": item.part_id,
+            "part_name": item.part.full_name,
+            "kind": "spool" if item.part_id in spools else "refill",
+            "state": "opened" if scope.is_opened(item.location_id) else "sealed",
+            "quantity": num(item.quantity),
+            "unallocated": num(item.unallocated_quantity()),
+            "unit_bucket": unit_key(item.part.units),
+            "location": location_name(item.location),
+        })
+
+    heads = defaultdict(list)
+    for pk in variants:
+        heads[index.head(pk)].append(pk)
+    members = {head: index.members(head) for head in heads}
+    pks = {pk for group in members.values() for pk in group}
+    images = thumbnails(pks)
+    parameters = info_parameters(pks)
+    categories = dict(PartCategory.objects.filter(
+        pk__in={index.parts[head]["category_id"] for head in heads},
+    ).values_list("pk", "name"))
+    groups = []
+    for head, used in heads.items():
+        rows = [
+            {
+                "pk": pk,
+                "name": index.parts[pk]["name"],
+                "IPN": index.parts[pk]["IPN"] or "",
+                "kind": "spool" if pk in spools else "refill",
+                "unit_bucket": unit_key(index.parts[pk]["units"]),
+                **variants[pk],
+            }
+            for pk in used
+        ]
+        rows.sort(key=lambda row: (row["kind"] != "spool", row["name"].lower(), row["pk"]))
+        groups.append({
+            "head": head,
+            "name": index.parts[head]["name"],
+            "IPN": index.parts[head]["IPN"] or "",
+            "thumbnail": group_thumbnail(members[head], images),
+            "filament": filament_info(head, members[head], index, parameters, categories),
+            "variants": rows,
+        })
+    groups.sort(key=lambda group: (group["name"].lower(), group["head"]))
+    return {"groups": groups}
+
+
 def opened_locations(scope):
     locations = StockLocation.objects.filter(pk__in=scope.opened_ids, structural=False).order_by("pathstring")
     return [{"pk": location.pk, "name": location_name(location)} for location in locations]

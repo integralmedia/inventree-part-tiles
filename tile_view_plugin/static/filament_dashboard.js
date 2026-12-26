@@ -1753,9 +1753,11 @@ class FilamentDashboard {
 
   // ── Open reel ──────────────────────────────────────────────────────────────
 
-  // options.tag links a printer tag to the new reel in the same request; options.onDone runs after success.
+  // options.tag links a printer tag (or options.slot assigns a printer slot) to the new reel in the same request;
+  // options.onDone runs after success.
   async openReel(head, stockPk, partPk, options = {}) {
     const tag = options.tag || null;
+    const slot = options.slot || null;
     const modal = fdModal({ title: 'Open a reel', subtitle: 'Loading\u2026', thumbnail: null, width: 600 });
     modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }));
     modal.body.appendChild(fdEl('div', 'fd-dim', 'Loading sealed stock\u2026'));
@@ -1795,6 +1797,8 @@ class FilamentDashboard {
       : 'Opening moves one sealed spool into your opened location and gives the load a new reel ID to write on the spool.'));
     if (tag) {
       form.appendChild(fdEl('div', 'fd-alert', `The new reel is linked to printer tag ${fdTagShort(tag.identifier)}${tag.slot ? ` (${tag.slot})` : ''}. Choose the package that is on the spool in the printer.`));
+    } else if (slot) {
+      form.appendChild(fdEl('div', 'fd-alert', `The new reel is assigned to ${slot.label}. Choose the package that is on the spool in the printer.`));
     }
 
     form.appendChild(fdEl('div', 'fd-step', sealed.length > 1 ? '1 \u00b7 Which package are you opening?' : '1 \u00b7 Package'));
@@ -1861,13 +1865,15 @@ class FilamentDashboard {
       };
       if (selected.unit_bucket !== 'count') payload.quantity = amount.value;
       if (tag) payload.tag = { namespace: tag.namespace, identifier: tag.identifier };
+      if (slot) payload.slot = slot.pk;
       const reel = await fdSend(`${FD_API}reels/open/`, 'POST', payload);
       localStorage.setItem(FD_LAST_LOCATION_KEY, location.value);
-      modal.setTitle(tag ? 'Reel opened and linked' : 'Reel opened', `${reel.part.name} \u00b7 ${fdKindLabel(reel.kind)} \u00b7 ${reel.stock?.location || ''}`);
-      const more = !tag && (sealed.length > 1 || Number(selected.quantity) - Number(payload.quantity || 1) > 0);
-      fdShowCode(modal, reel.code, tag
-        ? `Write ${reel.code} on the spool or its label. Tag ${fdTagShort(tag.identifier)} is linked to it, so the printer keeps its slot and remaining estimate up to date.`
-        : `Write ${reel.code} on the spool or its label. Use it later to record what\u2019s left and to retire the reel.`,
+      modal.setTitle(tag ? 'Reel opened and linked' : (slot ? 'Reel opened and assigned' : 'Reel opened'), `${reel.part.name} \u00b7 ${fdKindLabel(reel.kind)} \u00b7 ${reel.stock?.location || ''}`);
+      const more = !tag && !slot && (sealed.length > 1 || Number(selected.quantity) - Number(payload.quantity || 1) > 0);
+      let message = `Write ${reel.code} on the spool or its label. Use it later to record what\u2019s left and to retire the reel.`;
+      if (tag) message = `Write ${reel.code} on the spool or its label. Tag ${fdTagShort(tag.identifier)} is linked to it, so the printer keeps its slot and remaining estimate up to date.`;
+      else if (slot) message = `Write ${reel.code} on the spool or its label. It is assigned to ${slot.label} until you clear it or the printer reports the slot empty.`;
+      fdShowCode(modal, reel.code, message,
         more ? [fdButton('Open another', () => { modal.close(); this.openReel(head, null, partPk); }, { variant: 'fd-btn-subtle' })] : []);
       options.onDone?.(reel);
       this.afterChange();
@@ -1876,7 +1882,9 @@ class FilamentDashboard {
     modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
   }
 
-  registerReel(stock, detail) {
+  // options.slot assigns a printer slot to the new reel in the same request; options.onDone runs after success.
+  registerReel(stock, detail, options = {}) {
+    const slot = options.slot || null;
     const part = detail.parts.find(p => p.pk === stock.part);
     const modal = fdModal({ title: 'Assign a reel ID', subtitle: stock.part_name, thumbnail: part?.thumbnail ?? detail.thumbnail });
     const form = fdEl('form', 'fd-form');
@@ -1890,6 +1898,7 @@ class FilamentDashboard {
       form.appendChild(fdEl('div', 'fd-alert fd-alert-yellow',
         `This stock entry holds ${fdQty(stock.quantity, 'kg')}. A reel ID stands for one physical spool or refill. If it holds several, split the stock in InvenTree first so each package gets its own ID.`));
     }
+    if (slot) form.appendChild(fdEl('div', 'fd-alert', `The new reel ID is assigned to ${slot.label}.`));
     form.appendChild(fdEl('div', 'fd-step', 'Reel ID'));
     const picker = fdCodePicker();
     form.appendChild(picker.element);
@@ -1898,14 +1907,19 @@ class FilamentDashboard {
     modal.body.appendChild(form);
     const submit = fdSubmit('Assign ID', modal, error, async () => {
       if (!picker.validate()) return;
-      const reel = await fdSend(`${FD_API}reels/register/`, 'POST', {
+      const payload = {
         stock_item: stock.pk,
         expected_quantity: stock.quantity,
         confirm_single: true,
         code: picker.value(),
-      });
+      };
+      if (slot) payload.slot = slot.pk;
+      const reel = await fdSend(`${FD_API}reels/register/`, 'POST', payload);
       modal.setTitle('Reel ID assigned', `${reel.part.name} \u00b7 ${fdKindLabel(reel.kind)}`);
-      fdShowCode(modal, reel.code, `Write ${reel.code} on the spool or its label.`);
+      fdShowCode(modal, reel.code, slot
+        ? `Write ${reel.code} on the spool or its label. It is assigned to ${slot.label}.`
+        : `Write ${reel.code} on the spool or its label.`);
+      options.onDone?.(reel);
       this.afterChange();
     });
     form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
@@ -2550,25 +2564,201 @@ class FilamentDashboard {
   }
 
   assignSlotDialog(slot, send) {
-    const modal = fdModal({ title: 'Assign reel to slot', subtitle: slot.label });
+    const modal = fdModal({ title: 'Assign reel to slot', subtitle: slot.label, width: 640 });
     const form = fdEl('form', 'fd-form');
     form.appendChild(fdEl('p', 'fd-intro', 'For spools without a Bambu RFID tag. The assignment stays until you clear it or the printer reports the slot empty. Remaining estimates are not taken from untagged spools.'));
+    let mode = 'existing';
+    let groups = null;
+    let selectedStock = null;
+    form.appendChild(fdEl('div', 'fd-code-picker')).appendChild(fdChoices(`fd-assign-${slot.pk}`, [
+      { value: 'existing', label: 'Use an open reel', help: 'The spool already has a reel ID.' },
+      { value: 'new', label: 'Generate a new reel ID', help: 'Choose the stock the spool came from.' },
+    ], mode, next => {
+      mode = next;
+      sync();
+      search.focus();
+    }));
+
+    const search = fdInput('search', { placeholder: 'Name, filament code, type or reel ID' });
+    search.autocomplete = 'off';
+    search.setAttribute('aria-label', 'Search filament');
+    form.appendChild(search);
+    const list = fdEl('div', 'fd-pick-list');
+    list.appendChild(fdEl('div', 'fd-dim fd-pick-empty', 'Loading reels and stock\u2026'));
+    form.appendChild(list);
     const code = fdReelCodeInput();
-    const picker = this.suggestionPicker(slot.suggestions, code);
-    if (picker) form.appendChild(picker);
-    form.appendChild(fdField('Reel ID', code, FD_CODE_HELP));
+    const codeField = fdField('Reel ID', code, `Pick a reel above or type the ID on the spool. ${FD_CODE_HELP}`);
+    form.appendChild(codeField);
     const error = fdErrorBox();
     form.appendChild(error);
     modal.body.appendChild(form);
+
+    const rank = new Map((slot.suggestions || []).map((match, index) => [match.part, { index, match }]));
+    const render = () => {
+      if (!groups) return;
+      const terms = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+      const view = this.slotChoiceList(groups, terms, mode, rank, slot, {
+        code: code.value,
+        stock: selectedStock?.stock.pk,
+        onReel: reel => {
+          code.value = reel.code;
+          error.hidden = true;
+          render();
+        },
+        onStock: (stock, group) => {
+          selectedStock = { stock, group };
+          error.hidden = true;
+          render();
+        },
+      });
+      list.replaceChildren(...view);
+    };
+    const sync = () => {
+      codeField.hidden = mode !== 'existing';
+      code.required = mode === 'existing';
+      submit.textContent = mode === 'existing' ? 'Assign' : 'Continue\u2026';
+      error.hidden = true;
+      render();
+    };
+    search.addEventListener('input', fdDebounce(render, 150));
+    search.addEventListener('keydown', event => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      const only = list.querySelectorAll('.fd-pick-item:not(:disabled)');
+      if (only.length === 1) only[0].click();
+    });
+    code.addEventListener('input', () => render());
+
     const submit = fdSubmit('Assign', modal, error, async () => {
-      if (!form.reportValidity()) return;
-      const value = code.value.trim().toUpperCase();
-      await send(`slots/${slot.pk}/assign/`, { code: value }, `Assigned ${value} to ${fdSlotName(slot)}`);
+      if (mode === 'existing') {
+        if (!form.reportValidity()) return;
+        const value = code.value.trim().toUpperCase();
+        await send(`slots/${slot.pk}/assign/`, { code: value }, `Assigned ${value} to ${fdSlotName(slot)}`);
+        modal.close();
+        return;
+      }
+      if (!selectedStock) throw new Error('Choose the stock the new reel comes from.');
+      const { stock, group } = selectedStock;
+      const options = {
+        slot,
+        onDone: reel => {
+          fdToast(`${stock.state === 'sealed' ? 'Opened' : 'Registered'} ${reel.code} and assigned it to ${fdSlotName(slot)}`);
+          send.reload?.();
+        },
+      };
       modal.close();
+      if (stock.state === 'sealed') this.openReel(group.head, stock.pk, stock.part, options);
+      else this.registerReel(stock, { parts: [], thumbnail: group.thumbnail }, options);
     });
     form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
     modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
-    code.focus();
+    sync();
+    search.focus();
+
+    fdFetch(`${FD_API}reels/choices/`).then(data => {
+      groups = data.groups;
+      render();
+    }).catch(err => {
+      list.replaceChildren(fdInlineError(`Could not load reels: ${err.message}`));
+    });
+  }
+
+  /**
+   * Filament groups with their variants, filtered by every search term. In "existing" mode each variant lists its
+   * open reels; in "new" mode it lists the sealed stock and opened stock without an ID that a new reel can come from.
+   */
+  slotChoiceList(groups, terms, mode, rank, slot, { code, stock: stockPk, onReel, onStock }) {
+    const limit = 60;
+    let shown = 0;
+    let hidden = 0;
+    const ordered = [...groups].sort((a, b) => (rank.get(a.head)?.index ?? Infinity) - (rank.get(b.head)?.index ?? Infinity));
+    const blocks = [];
+    for (const group of ordered) {
+      const filament = group.filament || {};
+      const label = fdFilamentLabel({ ...filament, name: group.name });
+      const groupText = [label, group.name, group.IPN, filament.code, filament.type, filament.colour, filament.brand].join(' ');
+      const variants = [];
+      for (const variant of group.variants) {
+        const variantText = `${groupText} ${variant.name} ${variant.IPN} ${fdKindLabel(variant.kind)}`.toLowerCase();
+        const entries = mode === 'existing' ? variant.reels : variant.stock;
+        const matches = entries.filter(entry => {
+          const own = mode === 'existing' ? `${entry.code} ${entry.location}` : `${entry.location} stock #${entry.pk} ${entry.state}`;
+          return terms.every(term => `${variantText} ${own.toLowerCase()}`.includes(term));
+        });
+        if (!matches.length) continue;
+        const box = fdEl('div', 'fd-pick-variant');
+        const head = fdEl('div', 'fd-pick-vname');
+        head.appendChild(fdBadge(fdKindLabel(variant.kind), variant.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
+        head.appendChild(fdEl('span', '', variant.name));
+        box.appendChild(head);
+        const items = fdEl('div', 'fd-pick-items');
+        for (const entry of matches) {
+          if (shown >= limit) {
+            hidden += 1;
+            continue;
+          }
+          shown += 1;
+          items.appendChild(mode === 'existing'
+            ? this.slotReelItem(entry, slot, code, onReel)
+            : this.slotStockItem(entry, stockPk, () => onStock(entry, group)));
+        }
+        if (items.childElementCount) {
+          box.appendChild(items);
+          variants.push(box);
+        }
+      }
+      if (!variants.length) continue;
+      const block = fdEl('div', 'fd-pick-group');
+      const head = fdEl('div', 'fd-pick-head');
+      head.appendChild(fdColourSwatch(filament.hex) || fdEl('span', 'fd-colour fd-colour-empty'));
+      head.appendChild(fdEl('span', 'fd-pick-name', label));
+      if (label !== group.name) head.appendChild(fdEl('span', 'fd-dim', group.name));
+      const match = rank.get(group.head)?.match;
+      if (match) {
+        head.appendChild(fdBadge(match.close ? 'Close match' : 'Possible match', match.close ? 'fd-badge-green' : 'fd-badge-variant',
+          'Matches the colour and material the printer reports'));
+      }
+      block.appendChild(head);
+      block.append(...variants);
+      blocks.push(block);
+    }
+    if (!blocks.length) {
+      const what = mode === 'existing' ? 'open reels' : 'sealed or unidentified stock';
+      blocks.push(fdEl('div', 'fd-dim fd-pick-empty', terms.length ? `No ${what} match \u201c${terms.join(' ')}\u201d.` : `There are no ${what} in the filament category.`));
+    }
+    if (hidden) blocks.push(fdEl('div', 'fd-dim fd-pick-empty', `${hidden} more not shown. Refine the search.`));
+    return blocks;
+  }
+
+  slotReelItem(reel, slot, code, onPick) {
+    const elsewhere = reel.placement && reel.placement.slot !== slot.pk ? reel.placement : null;
+    const blocked = elsewhere?.source === 'rfid';
+    const selected = reel.code === String(code || '').trim().toUpperCase();
+    const button = fdButton('', () => onPick(reel), {
+      variant: `fd-pick-item${selected ? ' fd-pick-on' : ''}`,
+      disabled: blocked,
+      title: blocked ? `${reel.code} is reported by its tag in ${elsewhere.label}` : `Use ${reel.code}`,
+    });
+    button.type = 'button';
+    button.setAttribute('aria-pressed', String(selected));
+    button.appendChild(fdEl('span', 'fd-pick-code', reel.code));
+    const remaining = reel.remaining != null ? `${fdNumber(reel.remaining, 0)}% left` : null;
+    const where = elsewhere ? `${elsewhere.source === 'rfid' ? 'In' : 'Assigned to'} ${elsewhere.label}` : (reel.tagged ? 'RFID linked' : null);
+    button.appendChild(fdEl('span', 'fd-pick-meta', [reel.location || 'No location', remaining, where].filter(Boolean).join(' \u00b7 ')));
+    return button;
+  }
+
+  slotStockItem(stock, selectedPk, onPick) {
+    const selected = stock.pk === selectedPk;
+    const button = fdButton('', onPick, { variant: `fd-pick-item${selected ? ' fd-pick-on' : ''}` });
+    button.type = 'button';
+    button.setAttribute('role', 'radio');
+    button.setAttribute('aria-checked', String(selected));
+    button.appendChild(fdBadge(stock.state === 'sealed' ? 'Sealed' : 'Opened, no ID', stock.state === 'sealed' ? 'fd-badge-green' : 'fd-badge-yellow',
+      stock.state === 'sealed' ? 'Opens one package and gives it a new reel ID' : 'Gives this opened package a new reel ID without moving it'));
+    button.appendChild(fdEl('span', 'fd-pick-meta', `${stock.location || 'No location'} \u00b7 Stock #${stock.pk}`));
+    button.appendChild(fdEl('span', 'fd-pick-qty', fdQty(stock.quantity, stock.unit_bucket)));
+    return button;
   }
 
   unlinkTagDialog(tag, code, send) {
@@ -3390,6 +3580,23 @@ function fdInjectStyles() {
     .fd-suggest-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .fd-suggest-name { font-weight: 500; color: inherit; }
     .fd-suggest-reels { display: flex; gap: 6px; flex-wrap: wrap; padding-left: 20px; }
+    .fd-pick-list { display: flex; flex-direction: column; gap: 10px; max-height: 340px; overflow-y: auto; padding: 8px 10px;
+      border: 1px solid var(--mantine-color-default-border); border-radius: 8px; font-size: 0.82rem; }
+    .fd-pick-empty { padding: 6px 2px; }
+    .fd-pick-group { display: flex; flex-direction: column; gap: 6px; }
+    .fd-pick-group + .fd-pick-group { border-top: 1px solid var(--mantine-color-default-border); padding-top: 10px; }
+    .fd-pick-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .fd-pick-head .fd-colour { width: 12px; height: 12px; flex: none; }
+    .fd-pick-name { font-weight: 600; }
+    .fd-pick-variant { display: flex; flex-direction: column; gap: 4px; padding-left: 20px; }
+    .fd-pick-vname { display: flex; align-items: center; gap: 6px; font-size: 0.78rem; color: var(--mantine-color-dimmed); }
+    .fd-pick-items { display: flex; flex-direction: column; gap: 4px; }
+    .fd-btn.fd-pick-item { display: flex; align-items: center; gap: 10px; width: 100%; justify-content: flex-start; text-align: left;
+      padding: 5px 10px; font-weight: 400; white-space: normal; }
+    .fd-btn.fd-pick-on, .fd-btn.fd-pick-on:hover { border-color: var(--mantine-color-blue-filled); background: var(--mantine-color-blue-light); }
+    .fd-pick-code { font-family: ui-monospace, monospace; letter-spacing: 0.08em; font-weight: 700; }
+    .fd-pick-meta { flex: 1; min-width: 0; color: var(--mantine-color-dimmed); font-size: 0.78rem; }
+    .fd-pick-qty { font-weight: 600; white-space: nowrap; }
     .fd-chip-code { font-family: ui-monospace, monospace; letter-spacing: 0.08em; font-weight: 600; }
     .fd-btn.fd-chip-selected, .fd-btn.fd-chip-selected:hover { background: var(--mantine-color-blue-filled, #228be6); color: #fff; border-color: transparent; }
     .fd-slot-actions { display: flex; gap: 4px; flex-wrap: wrap; margin-top: auto; }

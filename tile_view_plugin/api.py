@@ -56,6 +56,13 @@ class FilamentChangeView(FilamentView):
         if self.staff_only and not request.user.is_staff:
             raise PermissionDenied(self.staff_message)
 
+    def place(self, request, reel, tag, slot):
+        if tag is not None:
+            printers.link_tag(self.plugin, request.user, {**tag, "code": reel.code})
+        elif slot is not None:
+            printers.assign_slot(request.user, slot, reel.code)
+        reel.refresh_from_db()
+
     def reel_response(self, reel, status=200):
         return Response(dashboard.reel_payload(reel, self.scope(), history=True), status=status)
 
@@ -94,19 +101,34 @@ class LocationsView(FilamentView):
         return Response(dashboard.opened_locations(self.scope()))
 
 
+class ReelChoicesView(FilamentView):
+    def get(self, request):
+        self.check_view(request)
+        return Response(dashboard.reel_choices(self.scope()))
+
+
 class LookupView(FilamentView):
     def get(self, request, code):
         self.check_view(request)
         return Response(dashboard.lookup(self.scope(), code))
 
 
+def placement_target(data):
+    """The optional printer tag or slot a new reel is placed in, in the same request that creates it."""
+    tag = data.get("tag")
+    if tag is not None and not isinstance(tag, dict):
+        raise ValidationError({"tag": "Send the tag as an object with namespace and identifier."})
+    slot = int_value(data, "slot", required=False)
+    if tag is not None and slot is not None:
+        raise ValidationError({"slot": "Send either a tag or a slot, not both."})
+    return tag, slot
+
+
 class OpenView(FilamentChangeView):
     def post(self, request):
         data = request.data
-        tag = data.get("tag")
-        if tag is not None and not isinstance(tag, dict):
-            raise ValidationError({"tag": "Send the tag as an object with namespace and identifier."})
-        # Opening and linking the printer tag succeed or fail together.
+        tag, slot = placement_target(data)
+        # Opening and linking the printer tag or assigning the slot succeed or fail together.
         with transaction.atomic():
             reel = reels.open_reel(
                 self.scope(), request.user,
@@ -117,22 +139,23 @@ class OpenView(FilamentChangeView):
                 confirm_single=data.get("confirm_single"),
                 code=data.get("code"),
             )
-            if tag is not None:
-                printers.link_tag(self.plugin, request.user, {**tag, "code": reel.code})
-                reel.refresh_from_db()
+            self.place(request, reel, tag, slot)
         return self.reel_response(reel, 201)
 
 
 class RegisterView(FilamentChangeView):
     def post(self, request):
         data = request.data
-        reel = reels.register_reel(
-            self.scope(), request.user,
-            stock_item=int_value(data, "stock_item"),
-            expected_quantity=data.get("expected_quantity"),
-            confirm_single=data.get("confirm_single"),
-            code=data.get("code"),
-        )
+        tag, slot = placement_target(data)
+        with transaction.atomic():
+            reel = reels.register_reel(
+                self.scope(), request.user,
+                stock_item=int_value(data, "stock_item"),
+                expected_quantity=data.get("expected_quantity"),
+                confirm_single=data.get("confirm_single"),
+                code=data.get("code"),
+            )
+            self.place(request, reel, tag, slot)
         return self.reel_response(reel, 201)
 
 
@@ -371,6 +394,7 @@ VIEWS = {
     "open": OpenView,
     "register": RegisterView,
     "reel": LookupView,
+    "reel-choices": ReelChoicesView,
     "retire": RetireView,
     "remaining": RemainingView,
     "dismiss": DismissView,

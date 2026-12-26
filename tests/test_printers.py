@@ -13,7 +13,9 @@ from stock.models import StockItem
 
 from tile_view_plugin import dashboard, printers, reels
 from tile_view_plugin.scope import FilamentScope
-from tile_view_plugin.api import CollectorConfigView, CollectorObservationView, OpenView, PrintersView, SlotUpdateView
+from tile_view_plugin.api import (
+    CollectorConfigView, CollectorObservationView, OpenView, PrintersView, ReelChoicesView, RegisterView, SlotUpdateView,
+)
 from tile_view_plugin.models import (
     AmsAttachment,
     AmsUnit,
@@ -246,6 +248,51 @@ class IngestTests(PrinterBase):
         bulk.refresh_from_db()
         self.assertEqual((bulk.quantity, bulk.location_id), (1, self.sealed.pk))
         self.assertEqual(FilamentReel.objects.count(), 1)
+
+    def test_new_reel_can_be_assigned_to_an_untagged_slot_atomically(self):
+        self.ingest(slots=[self.tray(uuid="", tag_uid="0000000000000000")])
+        sealed = self.stock(self.refill, self.sealed, 1)
+        payload = {"stock_item": sealed.pk, "location": self.opened.pk, "quantity": "1", "expected_quantity": "1",
+                   "confirm_single": True, "slot": self.slot().pk}
+        response = self.api(OpenView, "post", payload)
+        self.assertEqual(response.status_code, 201)
+        slot = self.slot()
+        self.assertEqual((slot.reel.code, slot.reel_source), (response.data["code"], "manual"))
+
+        opened = self.stock(self.spool, self.drawer, 1)
+        response = self.api(RegisterView, "post", {"stock_item": opened.pk, "expected_quantity": "1", "confirm_single": True,
+                                                   "slot": self.slot().pk})
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(self.slot().reel.code, response.data["code"])
+
+        self.ingest(slots=[self.tray()])  # the slot now reads a tag, so manual assignment is refused
+        another = self.stock(self.spool, self.drawer, 1)
+        response = self.api(RegisterView, "post", {"stock_item": another.pk, "expected_quantity": "1", "confirm_single": True,
+                                                   "slot": self.slot().pk})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(FilamentReel.objects.count(), 2)
+        response = self.api(OpenView, "post", {**payload, "tag": {"namespace": "bambu-uuid", "identifier": UUID_A}})
+        self.assertEqual(response.status_code, 400)
+
+    def test_reel_choices_group_variants_with_open_reels_and_unidentified_stock(self):
+        tagged = self.reel()
+        self.link(tagged)
+        self.ingest(slots=[self.tray()])
+        plain = self.open(self.stock(self.refill, self.sealed, 2), quantity="1")
+        unidentified = self.stock(self.spool, self.drawer, 1)
+        self.stock(self.spool, None, 1)  # no location: cannot be opened from the slot dialog
+        response = self.api(ReelChoicesView)
+        self.assertEqual(response.status_code, 200)
+        [group] = response.data["groups"]
+        self.assertEqual(group["head"], self.template.pk)
+        spool, refill = group["variants"]
+        self.assertEqual((spool["pk"], spool["kind"], refill["pk"], refill["kind"]),
+                         (self.spool.pk, "spool", self.refill.pk, "refill"))
+        self.assertEqual([reel["code"] for reel in spool["reels"]], [tagged.code])
+        self.assertEqual((spool["reels"][0]["tagged"], spool["reels"][0]["placement"]["source"]), (True, "rfid"))
+        self.assertEqual([(item["pk"], item["state"]) for item in spool["stock"]], [(unidentified.pk, "opened")])
+        self.assertEqual([reel["code"] for reel in refill["reels"]], [plain.code])
+        self.assertEqual([(item["state"], item["quantity"]) for item in refill["stock"]], [("sealed", "1")])
 
     def test_unlinked_tags_queue_notify_once_and_link_in_place(self):
         self.ingest(slots=[self.tray()])
