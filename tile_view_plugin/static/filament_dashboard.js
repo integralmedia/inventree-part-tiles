@@ -308,6 +308,11 @@ function fdCanSplit(reel) {
     && reel.exceptions.every(problem => problem.code === 'multiple');
 }
 
+/** kg reels are never flagged automatically (a 3 kg spool exists), so hint when one entry holds more than 1 kg. */
+function fdMaybeMultiple(reel) {
+  return fdCanSplit(reel) && !reel.exceptions.length && reel.unit_bucket === 'kg';
+}
+
 function fdInlineError(message) {
   const el = fdEl('div', 'fd-alert fd-alert-red', message);
   el.setAttribute('role', 'alert');
@@ -1696,6 +1701,8 @@ class FilamentDashboard {
     info.appendChild(meta);
     if (reel.exceptions.length) {
       info.appendChild(fdEl('div', 'fd-item-warning', reel.exceptions.map(problem => problem.label).join(' \u00b7 ')));
+    } else if (fdMaybeMultiple(reel)) {
+      info.appendChild(fdEl('div', 'fd-item-meta fd-dim', `${fdQty(reel.stock.quantity, 'kg')} in one stock entry. If that is more than one reel, use Split.`));
     }
     row.appendChild(info);
 
@@ -1718,6 +1725,9 @@ class FilamentDashboard {
     if (reel.status === 'active' && !reel.exceptions.length) {
       actions.appendChild(fdButton('Remaining', () => this.updateRemaining(reel), { variant: 'fd-btn-sm', title: 'Record how much is left' }));
       actions.appendChild(fdButton('Retire', () => this.retireReel(reel), { variant: 'fd-btn-sm fd-btn-danger-subtle', disabled: !reel.stock, title: 'The reel is finished or no longer usable' }));
+      if (fdMaybeMultiple(reel)) {
+        actions.appendChild(fdButton('Split', () => this.splitReel(reel), { variant: 'fd-btn-sm', title: 'Keep one reel on this ID; split the rest off without an ID so each can get its own' }));
+      }
     } else if (reel.status === 'active' && reel.exceptions.every(problem => problem.code === 'multiple')) {
       actions.appendChild(fdButton('Split', () => this.splitReel(reel), { variant: 'fd-btn-sm fd-btn-warn', title: 'Keep one package on this reel; split the rest off without an ID' }));
     } else if (reel.status === 'active') {
