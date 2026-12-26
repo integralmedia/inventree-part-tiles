@@ -261,16 +261,21 @@ Select a variant and press **Open spool** or **Open refill** next to a sealed st
 1. Which package to open (already selected when the variant has only one sealed package).
 2. Where it goes (one of your opened locations; the last one is remembered).
 3. The reel ID: generate one, or type the ID already printed on your label.
+4. Optionally, how much is left (defaults to full).
 
 The confirmation screen shows the ID in large type to write on the spool. Choose **Open another** to continue with the next package.
 
 The variant modal shows its stock in sections:
 
 - **In use** — each reel's ID, location, opened date and remaining amount, with **Remaining**, **Retire** and a **⋯** menu (details and history, copy ID, dismiss alert, and staff-only **Relink** and **Void ID**).
-- **Needs review** — reels whose stock item was changed outside the dashboard (moved, quantity or part changed, depleted, unavailable or deleted).
-- **Opened without an ID** — press **Assign ID** for stock that was opened before reel tracking.
+- **Needs review** — reels whose stock item was changed outside the dashboard (moved, quantity or part changed, depleted, unavailable or deleted), or that cover several packages in one stock entry (**Split**).
+- **Opened without an ID** — press **Assign ID** for stock that was opened before reel tracking. Entries holding several packages show a badge.
 - **Sealed** (with **Open spool** or **Open refill**) and **No location**. On-order amounts stay on the dashboard.
 - **Retired loads** — hidden by default. Enable **Show retired** to browse them or enter an exact reel ID to find one without enabling the toggle. Staff can **Reverse** a retirement.
+
+Each reel ID gets its own stock entry. When **Assign ID** is used on an opened stock entry holding more than one package (for example a quantity of 2 refills), the dialog warns that it will split the entry: each new reel gets one package in a new stock entry and the rest stay without an ID. Choose how many reel IDs to assign at once, where the new entries go (defaults to the current location) and how much is left on each reel. For stock counted in kg, enter the amount per package. Splitting only moves stock; nothing counts as usage. Parts with no units set are treated as counted packages.
+
+**Split reel…** (reel **⋯** menu, reel details, or the **Split** button in Needs review) fixes a reel that already covers several packages: the reel keeps one package (or the kg amount you enter), the rest moves to a new stock entry in the same location without an ID, and you confirm how much is left on the reel.
 
 **Remaining** records an estimate in kg or percent; reels at or below **Low reel alert (%)** count as almost empty. **Retire** marks a reel fully consumed (counts as usage), damaged/unusable or other, and removes its stock. Leave the stock quantity at its nominal package amount (for example 1 kg) until the reel is retired. Burn rate is calculated only from fully consumed retirements recorded by the dashboard.
 

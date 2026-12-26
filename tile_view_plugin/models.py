@@ -95,6 +95,7 @@ class ReelEvent(AppendOnly):
         DISMISSED = "dismissed", "Low alert dismissed"
         TAGGED = "tagged", "Printer tag linked"
         UNTAGGED = "untagged", "Printer tag unlinked"
+        SPLIT = "split", "Extra packages split off"
 
     reel = models.ForeignKey(FilamentReel, on_delete=models.PROTECT, related_name="events")
     action = models.CharField(max_length=12, choices=Action.choices)

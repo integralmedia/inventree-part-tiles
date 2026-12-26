@@ -928,6 +928,7 @@ def reel_choices(scope):
             "unallocated": num(item.unallocated_quantity()),
             "unit_bucket": unit_key(item.part.units),
             "location": location_name(item.location),
+            "location_pk": item.location_id,
         })
 
     heads = defaultdict(list)

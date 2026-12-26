@@ -270,6 +270,44 @@ function fdKindLabel(kind) {
   return kind === 'spool' ? 'Spool' : 'Refill';
 }
 
+/** Stock counted in packages: each-units or no unit (InvenTree's default of pieces). */
+function fdCounted(bucket) {
+  return bucket === 'count' || bucket === 'unspecified';
+}
+
+/** Slider + number for "how much is left": kg of the package, or percent. Returns { element, input }. */
+function fdRemainingInput({ kg, max, value, label, required = true }) {
+  const slider = fdInput('range', { min: 0, max, step: kg ? 0.01 : 1, value: value ?? max });
+  slider.classList.add('fd-slider');
+  slider.setAttribute('aria-label', label);
+  const number = fdInput('number', { min: 0, max, step: kg ? 'any' : 1, value: value ?? max, required });
+  number.classList.add('fd-number');
+  if (!required && value == null) number.value = '';
+  const row = fdEl('div', 'fd-slider-row');
+  row.appendChild(slider);
+  const wrap = fdEl('div', 'fd-number-wrap');
+  wrap.appendChild(number);
+  wrap.appendChild(fdEl('span', 'fd-dim', kg ? 'kg' : '%'));
+  row.appendChild(wrap);
+  slider.addEventListener('input', () => { number.value = slider.value; });
+  number.addEventListener('input', () => { if (number.value !== '') slider.value = number.value; });
+  const field = fdField(label, row);
+  number.id = `${row.id}-value`;
+  field.querySelector('label').htmlFor = number.id;
+  return {
+    element: field,
+    input: number,
+    setMax: next => { slider.max = next; number.max = next; },
+    set: next => { slider.value = next; number.value = next; },
+  };
+}
+
+/** Split is offered while a reel's stock could hold more than one package and nothing else needs review. */
+function fdCanSplit(reel) {
+  return reel.status === 'active' && reel.stock && Number(reel.stock.quantity) > 1
+    && reel.exceptions.every(problem => problem.code === 'multiple');
+}
+
 function fdInlineError(message) {
   const el = fdEl('div', 'fd-alert fd-alert-red', message);
   el.setAttribute('role', 'alert');
@@ -1619,6 +1657,9 @@ class FilamentDashboard {
     meta.appendChild(fdBadge(fdKindLabel(stock.kind), stock.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
     meta.appendChild(fdEl('span', '', stock.location || 'No location'));
     meta.appendChild(fdLink(`Stock #${stock.pk}`, fdStockUrl(stock.pk), 'fd-link fd-dim'));
+    if (stock.state === 'opened' && fdCounted(stock.unit_bucket) && Number(stock.quantity) > 1) {
+      meta.appendChild(fdBadge(`${fdNumber(stock.quantity, 0)} packages`, 'fd-badge-yellow', 'Assign ID splits one package off at a time'));
+    }
     info.appendChild(meta);
     row.appendChild(info);
     row.appendChild(fdEl('div', 'fd-item-qty', fdQty(stock.quantity, stock.unit_bucket)));
@@ -1677,6 +1718,8 @@ class FilamentDashboard {
     if (reel.status === 'active' && !reel.exceptions.length) {
       actions.appendChild(fdButton('Remaining', () => this.updateRemaining(reel), { variant: 'fd-btn-sm', title: 'Record how much is left' }));
       actions.appendChild(fdButton('Retire', () => this.retireReel(reel), { variant: 'fd-btn-sm fd-btn-danger-subtle', disabled: !reel.stock, title: 'The reel is finished or no longer usable' }));
+    } else if (reel.status === 'active' && reel.exceptions.every(problem => problem.code === 'multiple')) {
+      actions.appendChild(fdButton('Split', () => this.splitReel(reel), { variant: 'fd-btn-sm fd-btn-warn', title: 'Keep one package on this reel; split the rest off without an ID' }));
     } else if (reel.status === 'active') {
       actions.appendChild(fdButton('Review', () => this.showReel(reel.code), { variant: 'fd-btn-sm fd-btn-warn' }));
     }
@@ -1694,6 +1737,7 @@ class FilamentDashboard {
     item('Details & history', () => this.showReel(reel.code));
     item('Copy reel ID', () => fdCopy(reel.code));
     if (reel.alert === 'open') item('Dismiss almost-empty alert', () => this.dismissAlert(reel));
+    if (fdCanSplit(reel)) item('Split reel\u2026', () => this.splitReel(reel));
     if (this.isStaff && reel.status === 'active') {
       item('Relink to other stock\u2026', () => this.relinkReel(reel));
       item('Void reel ID\u2026', () => this.voidReel(reel), true);
@@ -1820,7 +1864,7 @@ class FilamentDashboard {
     const amount = fdInput('number', { min: 0, step: 'any', required: true });
     const amountField = fdField('Amount in this package', amount, 'Bambu Lab spools and refills are normally 1 kg. Only this amount moves; the rest stays sealed.');
     const syncAmount = () => {
-      const count = selected.unit_bucket === 'count';
+      const count = fdCounted(selected.unit_bucket);
       amountField.hidden = count;
       amount.required = !count;
       amount.max = selected.unallocated;
@@ -1833,6 +1877,9 @@ class FilamentDashboard {
       locations.some(loc => String(loc.pk) === remembered) ? remembered : String(locations[0].pk));
     grid.appendChild(fdField('Move to', location, 'Where you keep opened filament.'));
     form.appendChild(grid);
+    const openLeft = fdRemainingInput({ kg: false, max: 100, label: 'How much is left? (optional)', required: false });
+    form.appendChild(openLeft.element);
+    form.appendChild(fdEl('div', 'fd-field-help', 'Leave empty for a full, unused package.'));
 
     form.appendChild(fdEl('div', 'fd-step', '3 \u00b7 Reel ID'));
     const picker = fdCodePicker();
@@ -1841,7 +1888,7 @@ class FilamentDashboard {
     const summary = fdEl('div', 'fd-summary');
     form.appendChild(summary);
     const updateSummary = () => {
-      const qty = selected.unit_bucket === 'count' ? `1 ${fdKindLabel(selected.kind).toLowerCase()}` : fdQty(amount.value || 0, selected.unit_bucket);
+      const qty = fdCounted(selected.unit_bucket) ? `1 ${fdKindLabel(selected.kind).toLowerCase()}` : fdQty(amount.value || 0, selected.unit_bucket);
       const target = location.selectedOptions[0]?.text || 'the opened location';
       summary.textContent = `${qty} of ${selected.part_name} moves from ${selected.location || 'no location'} to ${target} and gets a reel ID.`;
     };
@@ -1863,7 +1910,8 @@ class FilamentDashboard {
         confirm_single: true,
         code: picker.value(),
       };
-      if (selected.unit_bucket !== 'count') payload.quantity = amount.value;
+      if (!fdCounted(selected.unit_bucket)) payload.quantity = amount.value;
+      if (openLeft.input.value !== '') payload.remaining = selected.unit_bucket === 'kg' ? Math.round(Number(amount.value) * Number(openLeft.input.value) * 10) / 1000 : openLeft.input.value;
       if (tag) payload.tag = { namespace: tag.namespace, identifier: tag.identifier };
       if (slot) payload.slot = slot.pk;
       const reel = await fdSend(`${FD_API}reels/open/`, 'POST', payload);
@@ -1882,45 +1930,194 @@ class FilamentDashboard {
     modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
   }
 
-  // options.slot assigns a printer slot to the new reel in the same request; options.onDone runs after success.
-  registerReel(stock, detail, options = {}) {
+  // Opened stock gets reel IDs one package at a time: each package is split off the stock entry so it can be
+  // moved and retired on its own. options.slot assigns a printer slot to the (single) new reel in the same
+  // request; options.onDone runs after success.
+  async registerReel(stock, detail, options = {}) {
     const slot = options.slot || null;
     const part = detail.parts.find(p => p.pk === stock.part);
-    const modal = fdModal({ title: 'Assign a reel ID', subtitle: stock.part_name, thumbnail: part?.thumbnail ?? detail.thumbnail });
+    const modal = fdModal({ title: 'Assign a reel ID', subtitle: stock.part_name, thumbnail: part?.thumbnail ?? detail.thumbnail, width: 600 });
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }));
+    let locations = [];
+    try {
+      locations = await this.loadLocations();
+    } catch (error) {
+      modal.body.replaceChildren(fdInlineError(error.message));
+      return;
+    }
+    if (!modal.dialog.isConnected) return;
+    const counted = fdCounted(stock.unit_bucket);
+    const kg = stock.unit_bucket === 'kg';
+    const total = Number(stock.quantity);
+    const free = Number(stock.unallocated ?? stock.quantity);
+    const noun = fdKindLabel(stock.kind).toLowerCase();
+
     const form = fdEl('form', 'fd-form');
-    form.appendChild(fdEl('p', 'fd-intro', 'For a package that was opened before reel tracking. Stock is not moved or changed.'));
+    form.appendChild(fdEl('p', 'fd-intro', 'For packages that were opened before reel tracking. Each reel ID gets its own stock entry, so reels can be moved and retired independently. No stock is used up.'));
     const card = fdEl('div', 'fd-recap');
     card.appendChild(fdBadge(fdKindLabel(stock.kind), stock.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
-    card.appendChild(fdEl('strong', '', fdQty(stock.quantity, stock.unit_bucket)));
+    card.appendChild(fdEl('strong', '', counted ? fdPlural(total, noun) : fdQty(stock.quantity, stock.unit_bucket)));
     card.appendChild(fdEl('span', 'fd-dim', `${stock.location || 'No location'} \u00b7 Stock #${stock.pk}`));
     form.appendChild(card);
-    if (stock.unit_bucket === 'kg' && Number(stock.quantity) > 1) {
-      form.appendChild(fdEl('div', 'fd-alert fd-alert-yellow',
-        `This stock entry holds ${fdQty(stock.quantity, 'kg')}. A reel ID stands for one physical spool or refill. If it holds several, split the stock in InvenTree first so each package gets its own ID.`));
-    }
     if (slot) form.appendChild(fdEl('div', 'fd-alert', `The new reel ID is assigned to ${slot.label}.`));
+    const warning = fdEl('div', 'fd-alert fd-alert-yellow');
+    warning.setAttribute('role', 'status');
+    form.appendChild(warning);
+
+    const grid = fdEl('div', 'fd-field-grid');
+    const amount = fdInput('number', { min: 0, step: 'any', required: !counted, value: counted ? 1 : (Math.min(total, 1) || '') });
+    const amountField = fdField(`Amount per package (${fdUnitLabel(stock.unit_bucket) || 'qty'})`, amount, 'Bambu Lab spools and refills are normally 1 kg.');
+    amountField.hidden = counted;
+    grid.appendChild(amountField);
+    const count = fdInput('number', { min: 1, step: 1, value: 1, required: true });
+    const countField = fdField('Reel IDs to assign now', count, 'One per physical spool or refill.');
+    countField.hidden = Boolean(slot);
+    grid.appendChild(countField);
+    const locationOptions = locations.map(loc => [String(loc.pk), loc.name]);
+    if (stock.location_pk && !locations.some(loc => loc.pk === stock.location_pk)) locationOptions.unshift([String(stock.location_pk), stock.location || 'Current location']);
+    const location = fdSelect(locationOptions, stock.location_pk ?? locationOptions[0]?.[0]);
+    grid.appendChild(fdField('Location', location, 'Defaults to where this opened stock is now.'));
+    form.appendChild(grid);
+
     form.appendChild(fdEl('div', 'fd-step', 'Reel ID'));
     const picker = fdCodePicker();
     form.appendChild(picker.element);
+    const autoNote = fdEl('div', 'fd-field-help', 'A new ID is generated for each reel.');
+    form.appendChild(autoNote);
+
+    form.appendChild(fdEl('div', 'fd-step', 'How much is left?'));
+    const leftBox = fdEl('div', 'fd-left-list');
+    form.appendChild(leftBox);
+    let lefts = [];
+
+    const per = () => (counted ? 1 : Number(amount.value) || 0);
+    const maxCount = () => (per() > 0 ? Math.max(1, Math.floor((total + 1e-9) / per())) : 1);
+    const sync = () => {
+      count.max = maxCount();
+      if (slot) count.value = 1;
+      const n = Math.max(1, Math.min(Number(count.value) || 1, maxCount()));
+      const taken = n * per();
+      const rest = Math.round((total - taken) * 100000) / 100000;
+      picker.element.hidden = n !== 1;
+      autoNote.hidden = n === 1;
+      const amountText = counted ? fdPlural(n, noun) : `${fdPlural(n, 'package')} of ${fdQty(per(), stock.unit_bucket)}`;
+      if (rest > 0) {
+        warning.hidden = false;
+        warning.textContent = `Assigning splits stock #${stock.pk} (${fdQty(stock.quantity, stock.unit_bucket)}): ${amountText} ${n === 1 ? 'gets' : 'get'} ${n === 1 ? 'a new stock entry and reel ID' : 'new stock entries and reel IDs'}. The other ${counted ? fdPlural(rest, noun) : fdQty(rest, stock.unit_bucket)} ${rest === 1 && counted ? 'stays' : 'stay'} in ${stock.location || 'its location'} without an ID.`;
+      } else if (n > 1) {
+        warning.hidden = false;
+        warning.textContent = `Assigning splits stock #${stock.pk} into ${n} stock entries, one per reel ID.`;
+      } else {
+        warning.hidden = true;
+      }
+      const readings = lefts.map(entry => entry.input.value);
+      lefts = [];
+      leftBox.replaceChildren();
+      for (let i = 0; i < n; i += 1) {
+        const max = kg ? per() : 100;
+        const value = readings[i] !== undefined && readings[i] !== '' ? Math.min(Number(readings[i]), max) : max;
+        const entry = fdRemainingInput({ kg, max, value, label: n === 1 ? (kg ? `Left on this ${noun} (of ${fdQty(max, 'kg')})` : `Left on this ${noun}`) : `Reel ${i + 1}` });
+        lefts.push(entry);
+        leftBox.appendChild(entry.element);
+      }
+    };
+    amount.addEventListener('input', sync);
+    count.addEventListener('input', sync);
+    sync();
+
     const error = fdErrorBox();
     form.appendChild(error);
-    modal.body.appendChild(form);
+    modal.body.replaceChildren(form);
     const submit = fdSubmit('Assign ID', modal, error, async () => {
-      if (!picker.validate()) return;
+      if (!form.reportValidity()) return;
+      const n = Number(count.value);
+      if (n === 1 && !picker.validate()) return;
+      if (!counted && per() * n > total) throw new Error(`Only ${fdQty(stock.quantity, stock.unit_bucket)} is in stock.`);
+      if (per() * n < total && per() * n > free) throw new Error('Part of this stock is allocated. Only unallocated stock can be split off.');
       const payload = {
         stock_item: stock.pk,
         expected_quantity: stock.quantity,
         confirm_single: true,
-        code: picker.value(),
+        location: Number(location.value),
+        packages: lefts.map((entry, i) => ({ remaining: entry.input.value, ...(n === 1 && i === 0 ? { code: picker.value() } : {}) })),
       };
+      if (!counted) payload.quantity = amount.value;
       if (slot) payload.slot = slot.pk;
-      const reel = await fdSend(`${FD_API}reels/register/`, 'POST', payload);
-      modal.setTitle('Reel ID assigned', `${reel.part.name} \u00b7 ${fdKindLabel(reel.kind)}`);
-      fdShowCode(modal, reel.code, slot
-        ? `Write ${reel.code} on the spool or its label. It is assigned to ${slot.label}.`
-        : `Write ${reel.code} on the spool or its label.`);
-      options.onDone?.(reel);
+      const result = await fdSend(`${FD_API}reels/register/`, 'POST', payload);
+      const created = result.reels || [result];
+      const rest = Math.round((total - per() * n) * 100000) / 100000;
+      const again = rest > 0 && !slot
+        ? [fdButton('Assign another', () => {
+          modal.close();
+          this.registerReel({ ...stock, quantity: String(rest), unallocated: String(Math.max(0, free - per() * n)) }, detail, options);
+        }, { variant: 'fd-btn-subtle' })]
+        : [];
+      if (created.length === 1) {
+        const reel = created[0];
+        modal.setTitle('Reel ID assigned', `${reel.part.name} \u00b7 ${fdKindLabel(reel.kind)}`);
+        fdShowCode(modal, reel.code, slot
+          ? `Write ${reel.code} on the spool or its label. It is assigned to ${slot.label}.`
+          : `Write ${reel.code} on the spool or its label.${reel.stock && reel.stock.pk !== stock.pk ? ` It is now stock #${reel.stock.pk}.` : ''}`, again);
+      } else {
+        modal.setTitle(`${created.length} reel IDs assigned`, stock.part_name);
+        const success = fdEl('div', 'fd-success');
+        success.appendChild(fdEl('div', 'fd-success-icon')).appendChild(fdIcon('check', 28));
+        success.appendChild(fdEl('p', 'fd-success-text', 'Write each ID on its spool or label.'));
+        const list = fdEl('div', 'fd-code-list');
+        for (const reel of created) {
+          const line = fdEl('div', 'fd-code-line');
+          line.appendChild(fdCode(reel.code, { size: 'fd-code-lg' }));
+          line.appendChild(fdEl('span', 'fd-dim', `Stock #${reel.stock?.pk} \u00b7 ${reel.stock?.location || ''}`));
+          line.appendChild(fdButton('Copy', event => fdCopy(reel.code, event.currentTarget), { variant: 'fd-btn-subtle fd-btn-sm' }));
+          list.appendChild(line);
+        }
+        success.appendChild(list);
+        modal.body.replaceChildren(success);
+        const done = fdButton('Done', () => modal.close(), { variant: 'fd-btn-primary' });
+        modal.setFooter(...again, done);
+        done.focus();
+      }
+      options.onDone?.(created[0]);
       this.afterChange();
+    });
+    form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
+  }
+
+  // A reel whose stock entry holds several packages keeps one; the rest becomes opened stock without an ID.
+  splitReel(reel, onDone) {
+    const counted = fdCounted(reel.unit_bucket);
+    const kg = reel.unit_bucket === 'kg';
+    const total = Number(reel.stock?.quantity ?? reel.registered_quantity);
+    const noun = fdKindLabel(reel.kind).toLowerCase();
+    const modal = this.reelModal(reel, 'Split reel', 560);
+    const form = fdEl('form', 'fd-form');
+    form.appendChild(fdEl('p', 'fd-intro', `Reel ${reel.code} keeps one ${noun}. The rest is split off into a new stock entry in the same location, without an ID, ready for Assign ID. Nothing is counted as used.`));
+    const amount = fdInput('number', { min: 0, step: 'any', required: !counted, value: counted ? 1 : Math.min(total, 1) });
+    const amountField = fdField(`Amount that stays on ${reel.code} (${fdUnitLabel(reel.unit_bucket) || 'qty'})`, amount);
+    amountField.hidden = counted;
+    form.appendChild(amountField);
+    const summary = fdEl('div', 'fd-alert fd-alert-yellow');
+    form.appendChild(summary);
+    const left = fdRemainingInput({ kg, max: kg ? Number(amount.value) : 100, label: `How much is left on ${reel.code}?` });
+    form.appendChild(left.element);
+    const sync = () => {
+      const keep = counted ? 1 : Number(amount.value) || 0;
+      const rest = Math.round((total - keep) * 100000) / 100000;
+      summary.textContent = `Stock #${reel.stock?.pk} (${counted ? fdPlural(total, noun) : fdQty(total, reel.unit_bucket)}) is split: ${counted ? `1 ${noun}` : fdQty(keep, reel.unit_bucket)} stays on ${reel.code}, ${counted ? fdPlural(rest, noun) : fdQty(rest, reel.unit_bucket)} ${rest === 1 && counted ? 'moves' : 'move'} to a new stock entry without an ID.`;
+      if (kg) { left.setMax(keep); if (Number(left.input.value) > keep) left.set(keep); }
+    };
+    amount.addEventListener('input', sync);
+    sync();
+    const error = fdErrorBox();
+    form.appendChild(error);
+    modal.body.appendChild(form);
+    const submit = fdSubmit('Split reel', modal, error, async () => {
+      if (!form.reportValidity()) return;
+      const payload = { expected_quantity: reel.stock?.quantity, remaining: left.input.value };
+      if (!counted) payload.quantity = amount.value;
+      const result = await fdSend(`${FD_API}reels/${reel.code}/split/`, 'POST', payload);
+      await this.done(modal, `Split ${reel.code}: stock #${result.split_stock.pk} now holds the rest without an ID`, onDone);
     });
     form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
     modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
@@ -1952,32 +2149,14 @@ class FilamentDashboard {
     const form = fdEl('form', 'fd-form');
     form.appendChild(fdEl('p', 'fd-intro', `An estimate for planning and the almost-empty alert. InvenTree stock changes only when you retire the reel.`));
     const current = reel.latest_reading ? Number(reel.latest_reading.value) : max;
-    const slider = fdInput('range', { min: 0, max, step: kg ? 0.01 : 1, value: current });
-    slider.classList.add('fd-slider');
-    slider.setAttribute('aria-label', 'Remaining');
-    const number = fdInput('number', { min: 0, max, step: kg ? 'any' : 1, value: current, required: true });
-    number.classList.add('fd-number');
-    const row = fdEl('div', 'fd-slider-row');
-    row.appendChild(slider);
-    const numberWrap = fdEl('div', 'fd-number-wrap');
-    numberWrap.appendChild(number);
-    numberWrap.appendChild(fdEl('span', 'fd-dim', kg ? 'kg' : '%'));
-    row.appendChild(numberWrap);
-    const field = fdField(kg ? `Remaining (of ${fdQty(max, 'kg')})` : 'Remaining', row);
-    number.id = `${row.id}-value`;
-    field.querySelector('label').htmlFor = number.id;
-    form.appendChild(field);
+    const left = fdRemainingInput({ kg, max, value: current, label: kg ? `Remaining (of ${fdQty(max, 'kg')})` : 'Remaining' });
+    const number = left.input;
+    form.appendChild(left.element);
     const chips = fdEl('div', 'fd-chips');
     for (const pct of [75, 50, 25, 10]) {
-      chips.appendChild(fdButton(`${pct}%`, () => {
-        const value = kg ? Math.round(max * pct) / 100 : pct;
-        slider.value = value;
-        number.value = value;
-      }, { variant: 'fd-chip' }));
+      chips.appendChild(fdButton(`${pct}%`, () => left.set(kg ? Math.round(max * pct) / 100 : pct), { variant: 'fd-chip' }));
     }
     form.appendChild(chips);
-    slider.addEventListener('input', () => { number.value = slider.value; });
-    number.addEventListener('input', () => { slider.value = number.value; });
     if (this.attention) {
       form.appendChild(fdEl('div', 'fd-field-help', `At ${this.attention.low_percent}% or less the reel is flagged as almost empty.`));
     }
@@ -2257,6 +2436,7 @@ class FilamentDashboard {
         actions.appendChild(fdButton('Retire', () => { modal.close(); this.retireReel(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-danger-subtle', disabled: !reel.stock }));
       }
       if (reel.alert === 'open') actions.appendChild(fdButton('Dismiss alert', () => this.dismissAlert(reel, refresh), { variant: 'fd-btn-subtle' }));
+      if (fdCanSplit(reel)) actions.appendChild(fdButton('Split reel\u2026', () => { modal.close(); this.splitReel(reel, () => this.showReel(reel.code)); }, { variant: reel.exceptions.length ? 'fd-btn-warn' : 'fd-btn-subtle' }));
       if (this.isStaff) {
         actions.appendChild(fdButton('Relink\u2026', () => { modal.close(); this.relinkReel(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-subtle' }));
         actions.appendChild(fdButton('Void ID\u2026', () => { modal.close(); this.voidReel(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-subtle fd-text-red' }));
@@ -2755,7 +2935,7 @@ class FilamentDashboard {
     button.setAttribute('role', 'radio');
     button.setAttribute('aria-checked', String(selected));
     button.appendChild(fdBadge(stock.state === 'sealed' ? 'Sealed' : 'Opened, no ID', stock.state === 'sealed' ? 'fd-badge-green' : 'fd-badge-yellow',
-      stock.state === 'sealed' ? 'Opens one package and gives it a new reel ID' : 'Gives this opened package a new reel ID without moving it'));
+      stock.state === 'sealed' ? 'Opens one package and gives it a new reel ID' : 'Gives one opened package a new reel ID, splitting it off when the entry holds more'));
     button.appendChild(fdEl('span', 'fd-pick-meta', `${stock.location || 'No location'} \u00b7 Stock #${stock.pk}`));
     button.appendChild(fdEl('span', 'fd-pick-qty', fdQty(stock.quantity, stock.unit_bucket)));
     return button;
@@ -3442,6 +3622,10 @@ function fdInjectStyles() {
       background: var(--mantine-color-dark-7, #1a1b1e); color: #fff; border: none; min-width: 64px; box-sizing: border-box; }
     .fd-code-btn { cursor: pointer; }
     .fd-code-btn:hover { box-shadow: 0 0 0 3px var(--mantine-color-blue-light); }
+    .fd-left-list { display: flex; flex-direction: column; gap: 8px; }
+    .fd-code-list { display: flex; flex-direction: column; gap: 8px; align-self: stretch; }
+    .fd-code-line { display: flex; align-items: center; gap: 12px; }
+    .fd-code-line .fd-dim { flex: 1; text-align: left; }
     .fd-code-lg { font-size: 1.5rem; padding: 8px 14px 8px 18px; border-radius: 8px; }
     .fd-code-xl { font-size: 2.6rem; padding: 12px 22px 12px 30px; border-radius: 10px; letter-spacing: 0.22em; }
 

@@ -157,6 +157,8 @@ def reel_exceptions(reel, item, opened_ids, available):
         problems.append({"code": "part_changed", "label": "Stock part changed", "recorded": reel.part_name, "live": item.part.full_name})
     elif (item.part.units or "") != reel.unit:
         problems.append({"code": "unit_changed", "label": "Stock unit changed", "recorded": reel.unit or "unspecified", "live": item.part.units or "unspecified"})
+    if item.quantity > 1 and counted(item.part.units):
+        problems.append({"code": "multiple", "label": f"Covers {num(item.quantity)} packages; split it so each has its own ID", "recorded": None, "live": num(item.quantity)})
     if item.quantity > 0 and item.quantity != reel.registered_quantity:
         problems.append({"code": "quantity_changed", "label": "Stock quantity changed", "recorded": num(reel.registered_quantity), "live": num(item.quantity)})
     if item.location_id not in opened_ids:
@@ -191,6 +193,55 @@ def _check_no_active_reel(item, exclude=None):
     existing = reels.first()
     if existing is not None:
         raise ReelConflict(f"That stock item already has reel ID {existing.code}.")
+
+
+def _opened_destination(scope, location):
+    destination = StockLocation.objects.filter(pk=location).first()
+    if destination is None or not scope.is_opened(destination.pk):
+        raise ValidationError({"location": "Choose a location inside the opened filament location."})
+    if destination.structural:
+        raise ValidationError({"location": "Structural locations cannot hold stock. Choose another location."})
+    return destination
+
+
+def counted(units):
+    """Stock counted in packages: explicit each-units or no unit (InvenTree's default of pieces)."""
+    return unit_key(units) in ("count", "unspecified")
+
+
+def _package_amount(item, quantity):
+    """Stock quantity that makes up one physical package, or None when kg/g stock gave none."""
+    if counted(item.part.units):
+        if quantity not in (None, "") and parse_decimal(quantity, "quantity") != 1:
+            raise ValidationError({"quantity": "Each-tracked stock holds one package per unit."})
+        return Decimal(1)
+    if quantity in (None, ""):
+        return None
+    amount = parse_decimal(quantity, "quantity")
+    if amount <= 0:
+        raise ValidationError({"quantity": "Enter a quantity greater than zero."})
+    return amount
+
+
+def _add_reading(reel, user, value, field="remaining"):
+    value = parse_decimal(value, field)
+    mode = reading_mode(reel)
+    if mode == RemainingReading.Mode.KG:
+        if reel.registered_quantity <= 0:
+            raise ValidationError({field: "This reel has no recorded quantity to compare with."})
+        if not 0 <= value <= reel.registered_quantity:
+            raise ValidationError({field: f"Enter remaining kg from 0 to {num(reel.registered_quantity)}."})
+        fraction = value / reel.registered_quantity
+    else:
+        if not 0 <= value <= 100:
+            raise ValidationError({field: "Enter a remaining percentage from 0 to 100."})
+        fraction = value / 100
+    reading = RemainingReading.objects.create(
+        reel=reel, recorded_by=user, recorded_by_name=user_name(user), mode=mode,
+        entered_value=value, fraction=fraction.quantize(FRACTION_PLACES),
+    )
+    record_event(reel, ReelEvent.Action.REMAINING, user, after={"mode": mode, "value": num(value), "fraction": num(reading.fraction)})
+    return reading
 
 
 def _create_reel(item, user, origin, code, source):
@@ -236,7 +287,7 @@ def _create_reel(item, user, origin, code, source):
 
 @transaction.atomic
 def open_reel(scope, user, *, stock_item, location, expected_quantity, confirm_single, quantity=None,
-              code=None, source="dashboard"):
+              code=None, remaining=None, source="dashboard"):
     """Move one sealed package into the opened tree and give it a reel ID."""
     if confirm_single is not True:
         raise ValidationError({"confirm_single": "Confirm that you are opening one physical spool or refill."})
@@ -246,23 +297,11 @@ def open_reel(scope, user, *, stock_item, location, expected_quantity, confirm_s
         raise ValidationError({"stock_item": "Only sealed stock with a location outside the opened location can be opened."})
     _check_no_active_reel(item)
     _check_expected(item, expected_quantity)
+    destination = _opened_destination(scope, location)
 
-    destination = StockLocation.objects.filter(pk=location).first()
-    if destination is None or not scope.is_opened(destination.pk):
-        raise ValidationError({"location": "Choose a location inside the opened filament location."})
-    if destination.structural:
-        raise ValidationError({"location": "Structural locations cannot hold stock. Choose another location."})
-
-    if unit_key(item.part.units) == "count":
-        if quantity not in (None, "") and parse_decimal(quantity, "quantity") != 1:
-            raise ValidationError({"quantity": "Each-tracked stock opens one unit at a time."})
-        amount = Decimal(1)
-    else:
-        if quantity in (None, ""):
-            raise ValidationError({"quantity": "Enter the stock quantity that belongs to this one package."})
-        amount = parse_decimal(quantity, "quantity")
-    if amount <= 0:
-        raise ValidationError({"quantity": "Enter a quantity greater than zero."})
+    amount = _package_amount(item, quantity)
+    if amount is None:
+        raise ValidationError({"quantity": "Enter the stock quantity that belongs to this one package."})
     if amount > item.quantity:
         raise ValidationError({"quantity": f"Only {num(item.quantity)} is in stock."})
     if amount > item.unallocated_quantity():
@@ -285,23 +324,125 @@ def open_reel(scope, user, *, stock_item, location, expected_quantity, confirm_s
     reel = _create_reel(opened, user, FilamentReel.Origin.OPENED, code, source)
     record_event(reel, ReelEvent.Action.OPENED, user, source=source,
                  before=before, after=reel_snapshot(reel))
+    if remaining not in (None, ""):
+        _add_reading(reel, user, remaining)
     return reel
 
 
 @transaction.atomic
-def register_reel(scope, user, *, stock_item, expected_quantity, confirm_single, code=None, source="dashboard"):
-    """Identify an already-opened package without moving or consuming it."""
+def register_reels(scope, user, *, stock_item, expected_quantity, confirm_single, packages, quantity=None,
+                   location=None, source="dashboard"):
+    """Give already-opened packages reel IDs without consuming stock.
+
+    Each package is split off the stock entry (InvenTree splitStock) so every reel has its own
+    stock item and can be moved and retired independently. When the packages take the whole
+    entry, the last one keeps the original stock item. ``packages`` is a list of
+    ``{"code": optional, "remaining": optional}``; ``quantity`` is the per-package amount for
+    kg/g stock (omitted means one package that is the whole entry).
+    """
     if confirm_single is not True:
-        raise ValidationError({"confirm_single": "Confirm that this stock entry is one physical spool or refill."})
+        raise ValidationError({"confirm_single": "Confirm that each reel ID is for one physical spool or refill."})
+    if not isinstance(packages, list) or not packages or not all(isinstance(p, dict) for p in packages):
+        raise ValidationError({"packages": "List at least one package."})
     item = lock_item(stock_item)
     _check_filament_item(scope, item)
     if not scope.is_opened(item.location_id):
         raise ValidationError({"stock_item": "Only stock inside the opened filament location can be registered."})
     _check_no_active_reel(item)
     _check_expected(item, expected_quantity)
-    reel = _create_reel(item, user, FilamentReel.Origin.REGISTERED, code, source)
-    record_event(reel, ReelEvent.Action.REGISTERED, user, source=source, after=reel_snapshot(reel))
-    return reel
+    destination = item.location if location in (None, "") else _opened_destination(scope, location)
+
+    amount = _package_amount(item, quantity)
+    if amount is None:
+        if len(packages) != 1:
+            raise ValidationError({"quantity": "Enter the stock quantity that belongs to each package."})
+        amount = item.quantity
+    total = amount * len(packages)
+    if total > item.quantity:
+        raise ValidationError({"quantity": f"Only {num(item.quantity)} is in stock, not enough for {len(packages)} packages of {num(amount)}."})
+    if total < item.quantity and total > item.unallocated_quantity():
+        raise ValidationError({"quantity": "Part of this stock is allocated. Only unallocated stock can be split off."})
+    codes = [normalize_code(p["code"]) if p.get("code") not in (None, "") else None for p in packages]
+    if len({c for c in codes if c}) != len([c for c in codes if c]):
+        raise ValidationError({"code": "Use a different reel ID for each package."})
+
+    before = item_snapshot(item)
+    takes_all = total == item.quantity
+    created = []
+    for index, package in enumerate(packages):
+        whole = takes_all and index == len(packages) - 1
+        if whole:
+            if destination.pk != item.location_id and not item.move(destination, "Filament reel ID assigned", user):
+                raise ReelConflict("InvenTree could not move this stock item.")
+            target = item
+        else:
+            target = item.splitStock(amount, destination, user, notes="Split one package off for a filament reel ID")
+            if target is None:
+                raise ReelConflict("InvenTree could not split this stock item.")
+        target = lock_item(target.pk)
+        if target is None or target.location_id != destination.pk or target.quantity != amount:
+            raise ReelConflict("The split stock did not match the request. Nothing was changed.")
+        reel = _create_reel(target, user, FilamentReel.Origin.REGISTERED, package.get("code"), source)
+        after = reel_snapshot(reel)
+        if not whole:
+            after["split_from"] = item.pk
+        record_event(reel, ReelEvent.Action.REGISTERED, user, source=source, before=before, after=after)
+        if package.get("remaining") not in (None, ""):
+            _add_reading(reel, user, package["remaining"], field=f"packages.{index}.remaining")
+        created.append(reel)
+    return created
+
+
+def register_reel(scope, user, *, stock_item, expected_quantity, confirm_single, code=None, quantity=None,
+                  remaining=None, location=None, source="dashboard"):
+    """Identify one already-opened package, splitting it off the stock entry when it holds more."""
+    return register_reels(
+        scope, user, stock_item=stock_item, expected_quantity=expected_quantity, confirm_single=confirm_single,
+        packages=[{"code": code, "remaining": remaining}], quantity=quantity, location=location, source=source,
+    )[0]
+
+
+@transaction.atomic
+def split_reel(scope, user, *, code, expected_quantity, remaining=None, quantity=None, source="dashboard"):
+    """Keep one package on a reel whose stock covers several; the rest becomes opened stock without an ID.
+
+    Nothing is consumed: the extra packages are split off with InvenTree's splitStock into the same
+    location, and the reel's registered quantity is corrected and audited.
+    """
+    reel = lock_reel(code)
+    if reel.status != FilamentReel.Status.ACTIVE:
+        raise ReelConflict("Only active reels can be split.")
+    item = lock_item(reel.stock_item_id)
+    problems = [p for p in reel_exceptions(reel, item, scope.opened_ids, in_stock(item)) if p["code"] != "multiple"]
+    if problems:
+        raise ReelConflict("Resolve this reel's stock exceptions first: " + "; ".join(p["label"] for p in problems) + ".")
+    _check_filament_item(scope, item)
+    _check_expected(item, expected_quantity)
+    keep = _package_amount(item, quantity)
+    if keep is None:
+        raise ValidationError({"quantity": "Enter the stock quantity that stays on this reel."})
+    rest = item.quantity - keep
+    if rest <= 0:
+        raise ValidationError({"quantity": f"The reel only holds {num(item.quantity)}. Keep less than that."})
+    if rest > item.unallocated_quantity():
+        raise ValidationError({"quantity": "Part of this stock is allocated. Only unallocated stock can be split off."})
+    if remaining in (None, ""):
+        raise ValidationError({"remaining": "Confirm how much is left on this reel."})
+
+    before = reel_snapshot(reel)
+    split = item.splitStock(rest, item.location, user, notes=f"Split off filament reel {reel.code}: extra packages without a reel ID")
+    if split is None:
+        raise ReelConflict("InvenTree could not split this stock item.")
+    item = lock_item(item.pk)
+    if item is None or item.quantity != keep:
+        raise ReelConflict("The split stock did not match the request. Nothing was changed.")
+    reel.registered_quantity = keep
+    reel.save()
+    record_event(reel, ReelEvent.Action.SPLIT, user, source=source,
+                 reason=f"Split {num(rest)} off into stock #{split.pk}",
+                 before=before, after=reel_snapshot(reel) | {"split_to": split.pk, "split_quantity": num(rest)})
+    _add_reading(reel, user, remaining)
+    return reel, split
 
 
 @transaction.atomic
@@ -467,24 +608,7 @@ def record_remaining(scope, user, *, code, value):
     reel = lock_reel(code)
     if reel.status != FilamentReel.Status.ACTIVE:
         raise ReelConflict("Remaining estimates can only be recorded for active reels.")
-    value = parse_decimal(value, "value")
-    mode = reading_mode(reel)
-    if mode == RemainingReading.Mode.KG:
-        if reel.registered_quantity <= 0:
-            raise ValidationError({"value": "This reel has no recorded quantity to compare with."})
-        if not 0 <= value <= reel.registered_quantity:
-            raise ValidationError({"value": f"Enter remaining kg from 0 to {num(reel.registered_quantity)}."})
-        fraction = value / reel.registered_quantity
-    else:
-        if not 0 <= value <= 100:
-            raise ValidationError({"value": "Enter a remaining percentage from 0 to 100."})
-        fraction = value / 100
-    reading = RemainingReading.objects.create(
-        reel=reel, recorded_by=user, recorded_by_name=user_name(user), mode=mode,
-        entered_value=value, fraction=fraction.quantize(FRACTION_PLACES),
-    )
-    record_event(reel, ReelEvent.Action.REMAINING, user, after={"mode": mode, "value": num(value), "fraction": num(reading.fraction)})
-    return reading
+    return _add_reading(reel, user, value, field="value")
 
 
 def alert_state(readings, dismissals, low_percent):

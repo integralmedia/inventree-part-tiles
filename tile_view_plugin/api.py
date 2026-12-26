@@ -138,6 +138,7 @@ class OpenView(FilamentChangeView):
                 expected_quantity=data.get("expected_quantity"),
                 confirm_single=data.get("confirm_single"),
                 code=data.get("code"),
+                remaining=data.get("remaining"),
             )
             self.place(request, reel, tag, slot)
         return self.reel_response(reel, 201)
@@ -148,15 +149,25 @@ class RegisterView(FilamentChangeView):
         data = request.data
         tag, slot = placement_target(data)
         with transaction.atomic():
-            reel = reels.register_reel(
+            packages = data.get("packages")
+            if packages is None:
+                packages = [{"code": data.get("code"), "remaining": data.get("remaining")}]
+            elif (tag is not None or slot is not None) and isinstance(packages, list) and len(packages) != 1:
+                raise ValidationError({"packages": "A printer tag or slot can only go to one reel."})
+            created = reels.register_reels(
                 self.scope(), request.user,
                 stock_item=int_value(data, "stock_item"),
                 expected_quantity=data.get("expected_quantity"),
                 confirm_single=data.get("confirm_single"),
-                code=data.get("code"),
+                packages=packages,
+                quantity=data.get("quantity"),
+                location=int_value(data, "location", required=False),
             )
-            self.place(request, reel, tag, slot)
-        return self.reel_response(reel, 201)
+            self.place(request, created[0], tag, slot)
+        if len(created) == 1:
+            return self.reel_response(created[0], 201)
+        scope = self.scope()
+        return Response({"reels": [dashboard.reel_payload(reel, scope) for reel in created]}, status=201)
 
 
 class RetireView(FilamentChangeView):
@@ -176,6 +187,20 @@ class RemainingView(FilamentChangeView):
     def post(self, request, code):
         reading = reels.record_remaining(self.scope(), request.user, code=code, value=request.data.get("value"))
         return self.reel_response(reading.reel, 201)
+
+
+class SplitView(FilamentChangeView):
+    def post(self, request, code):
+        data = request.data
+        reel, split = reels.split_reel(
+            self.scope(), request.user, code=code,
+            expected_quantity=data.get("expected_quantity"),
+            quantity=data.get("quantity"),
+            remaining=data.get("remaining"),
+        )
+        payload = dashboard.reel_payload(reel, self.scope(), history=True)
+        payload["split_stock"] = {"pk": split.pk, "quantity": reels.num(split.quantity)}
+        return Response(payload)
 
 
 class DismissView(FilamentChangeView):
@@ -393,6 +418,7 @@ VIEWS = {
     "locations": LocationsView,
     "open": OpenView,
     "register": RegisterView,
+    "split": SplitView,
     "reel": LookupView,
     "reel-choices": ReelChoicesView,
     "retire": RetireView,

@@ -17,7 +17,7 @@ from part.models import Part, PartCategory
 from stock.models import StockItem, StockLocation
 
 from tile_view_plugin import dashboard, reels
-from tile_view_plugin.api import LookupView, RelinkView, RetireView, SummaryView, VariantRetirementsView
+from tile_view_plugin.api import LookupView, RegisterView, RelinkView, RetireView, SplitView, SummaryView, VariantRetirementsView
 from tile_view_plugin.models import CODE_ALPHABET, FilamentReel, ReelEvent, ReelRetirement
 from tile_view_plugin.scope import FilamentScope
 from tile_view_plugin.tile_view import PartTilePlugin
@@ -141,6 +141,97 @@ class ReelIdentityTests(FilamentBase):
     def test_sealed_stock_cannot_be_registered(self):
         with self.assertRaises(ValidationError):
             self.register(self.stock(self.spool, self.sealed, 1))
+
+    def counted(self):
+        return Part.objects.create(name="PLA Marble refill", category=self.pla)
+
+    def test_register_splits_one_package_off_counted_stock_with_remaining(self):
+        pool = self.stock(self.counted(), self.drawer, 2)
+        reel = reels.register_reel(self.scope, self.user, stock_item=pool.pk, expected_quantity="2",
+                                   confirm_single=True, remaining="40")
+        pool.refresh_from_db()
+        self.assertEqual((pool.quantity, pool.location_id), (1, self.drawer.pk))
+        self.assertEqual((reel.stock_item.quantity, reel.stock_item.parent_id, reel.registered_quantity), (1, pool.pk, 1))
+        self.assertEqual(reel.readings.get().fraction, Decimal("0.4"))
+        self.assertEqual(ReelEvent.objects.get(reel=reel, action="registered").after["split_from"], pool.pk)
+        last = self.register(pool)
+        self.assertEqual(last.stock_item_id, pool.pk)
+        self.assertFalse(last.readings.exists())
+        self.assertEqual(StockItem.objects.filter(part=pool.part).count(), 2)
+
+    def test_bulk_register_kg_packages_to_chosen_location(self):
+        pool = self.stock(self.spool, self.drawer, 3)
+        other = self.opened
+        created = reels.register_reels(
+            self.scope, self.user, stock_item=pool.pk, expected_quantity="3", confirm_single=True, quantity="1",
+            location=other.pk, packages=[{"code": "M2SX", "remaining": "0.5"}, {}, {"remaining": "1"}],
+        )
+        self.assertEqual(created[0].code, "M2SX")
+        self.assertEqual(created[2].stock_item_id, pool.pk)
+        self.assertEqual(
+            [(r.stock_item.quantity, r.stock_item.location_id) for r in created], [(1, other.pk)] * 3)
+        self.assertEqual(created[0].readings.get().fraction, Decimal("0.5"))
+
+    def test_register_rejects_too_many_packages_and_rolls_back_bad_remaining(self):
+        pool = self.stock(self.counted(), self.drawer, 2)
+        with self.assertRaises(ValidationError):
+            reels.register_reels(self.scope, self.user, stock_item=pool.pk, expected_quantity="2",
+                                 confirm_single=True, packages=[{}, {}, {}])
+        with self.assertRaises(ValidationError):
+            reels.register_reels(self.scope, self.user, stock_item=pool.pk, expected_quantity="2",
+                                 confirm_single=True, packages=[{}, {"remaining": "150"}])
+        with self.assertRaises(ValidationError):
+            reels.register_reels(self.scope, self.user, stock_item=self.stock(self.spool, self.drawer, 2).pk,
+                                 expected_quantity="2", confirm_single=True, packages=[{}, {}])
+        pool.refresh_from_db()
+        self.assertEqual(pool.quantity, 2)
+        self.assertEqual(StockItem.objects.filter(part=pool.part).count(), 1)
+        self.assertFalse(FilamentReel.objects.exists())
+
+    def test_split_reel_keeps_one_package_and_records_no_usage(self):
+        pool = self.stock(self.counted(), self.drawer, 2)
+        reel = reels._create_reel(pool, self.user, FilamentReel.Origin.REGISTERED, None, "dashboard")
+        self.assertEqual([p["code"] for p in reels.reel_exceptions(reel, pool, self.scope.opened_ids, True)], ["multiple"])
+        with self.assertRaises(reels.ReelConflict):
+            self.retire(reel)
+        reel, split = reels.split_reel(self.scope, self.user, code=reel.code, expected_quantity="2", remaining="70")
+        pool.refresh_from_db()
+        self.assertEqual((pool.quantity, reel.registered_quantity, reel.stock_item_id), (1, 1, pool.pk))
+        self.assertEqual((split.quantity, split.location_id), (1, self.drawer.pk))
+        self.assertEqual(reels.reel_exceptions(reel, pool, self.scope.opened_ids, True), [])
+        self.assertTrue(ReelEvent.objects.filter(reel=reel, action="split").exists())
+        self.assertEqual(reel.readings.get().fraction, Decimal("0.7"))
+        self.assertFalse(ReelRetirement.objects.exists())
+        self.assertEqual(self.register(split).stock_item_id, split.pk)
+
+    def test_split_kg_reel_needs_amount_kept_and_remaining(self):
+        reel = self.register(self.stock(self.spool, self.drawer, 3))
+        for kwargs in ({"remaining": "1"}, {"quantity": "3", "remaining": "1"}, {"quantity": "1"}):
+            with self.assertRaises(ValidationError):
+                reels.split_reel(self.scope, self.user, code=reel.code, expected_quantity="3", **kwargs)
+        reel, split = reels.split_reel(self.scope, self.user, code=reel.code, expected_quantity="3",
+                                       quantity="1", remaining="0.25")
+        self.assertEqual((reel.registered_quantity, split.quantity), (1, 2))
+        self.assertEqual(reel.readings.get().fraction, Decimal("0.25"))
+
+    def test_register_and_split_api(self):
+        pool = self.stock(self.counted(), self.drawer, 4)
+        response = self.api(RegisterView, "post", {
+            "stock_item": pool.pk, "expected_quantity": "4", "confirm_single": True, "packages": [{"remaining": "100"}] * 2,
+        })
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(len(response.data["reels"]), 2)
+        pool.refresh_from_db()
+        legacy = reels._create_reel(pool, self.user, FilamentReel.Origin.REGISTERED, None, "dashboard")
+        response = self.api(SplitView, "post", {"expected_quantity": "2", "remaining": "50"}, code=legacy.code)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual((response.data["exceptions"], response.data["split_stock"]["quantity"]), ([], "1"))
+
+    def test_open_records_optional_remaining(self):
+        reel = reels.open_reel(self.scope, self.user, stock_item=self.stock(self.spool, self.sealed, 2).pk,
+                               location=self.drawer.pk, quantity="1", expected_quantity="2", confirm_single=True,
+                               remaining="0.9")
+        self.assertEqual(reel.readings.get().fraction, Decimal("0.9"))
 
 
 class RetirementTests(FilamentBase):
