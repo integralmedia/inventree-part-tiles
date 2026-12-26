@@ -320,6 +320,33 @@ How it behaves:
 - The dashboard shows a banner when the collector is offline or not approved, a printer cannot connect, or a printer stops reporting.
 - Unknown tags and conflicts notify the **Printer notification group** (default: all staff).
 
+##### Stock locations for printer slots
+
+With **Move reels with printer slots** on (default), InvenTree stock follows the reels:
+
+```
+Opened filament location (e.g. "Opened & In-Use Filaments")
+├── Printers                      (structural)
+│   └── X1C bay 1                 (structural)
+│       ├── AMS A                 (structural, moves with the AMS serial)
+│       │   ├── Slot 1 … Slot 4   (one stock location per slot)
+│       └── External          (external spool holder)
+├── Unloaded – needs shelving     (queue)
+└── Rack A / Shelf 2 …            (your shelves)
+```
+
+- Printer, AMS and slot locations are created and renamed automatically and keyed to serial numbers, so an AMS moved to another printer takes its location with it. Staff can point a printer, AMS or slot at any existing location in the opened tree (**Printers › Settings**, slot **Edit…**) or reset it to automatic.
+- When a printer reports a reel in a slot (RFID link or **Assign…**), its stock moves into the slot location. When the slot empties, or the reel is cleared or seen elsewhere, it moves to **Unloaded – needs shelving** and its reel ID glows red until shelved. A missing AMS, an offline printer or one blank tag read does not move anything.
+- **Reels to shelve** (overview tile, reel details) lists the queue with how long each reel has waited. Shelve one reel to its **home shelf** with one click, or select several and pick a shelf. **New shelf…** creates a shelf location. A reel's home shelf is remembered whenever it leaves a shelf.
+- A shelf is any non-structural location in the opened tree outside Printers and Unloaded. Location types (*Filament shelf*, *Printer slot*, …) are assigned so InvenTree shows icons.
+- Moving stock by hand in InvenTree is respected: moving a hand-assigned reel out of its slot clears the assignment; moving an RFID-linked reel out shows **Stock elsewhere** on the slot with **Move stock here**. Slots also warn about other stock left in their location.
+- **Printers › Settings › Stock locations** (staff): **Preview sync** lists what would change, **Sync now** creates missing locations, moves loaded reels into their slots and queues loose opened stock in the root location. Run it once after enabling the feature. It is safe to run again.
+- Stock with several packages under one stock item is never moved into a slot.
+- Moves apply to every accepted printer report, including delayed ones replayed by the collector after an outage.
+- Barcode scanning of shelf and reel labels is planned; the shelving service is ready for it.
+
+Settings: **Move reels with printer slots** (on), **Printers location** and **Unloaded location** (empty = created under the opened location), **Shelving reminder (hours)** (24; notifies the printer notification group about reels waiting longer, 0 = off).
+
 ##### Setup
 
 1. **Service user.** Create an InvenTree user such as `bambu-collector` (no roles or groups needed). Create an API token for it (Admin › Users › API tokens, or log in as that user). Choose it in the plugin setting **Printer collector user**. Only that user can call the collector endpoints.

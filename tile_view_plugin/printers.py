@@ -2,7 +2,8 @@
 
 The external collector holds the printer MQTT connections and posts normalized snapshots here.
 Part Tiles stays authoritative for which reel is where, which tag belongs to which reel, and
-when a printer-reported remaining estimate may be stored. Nothing here changes InvenTree stock.
+when a printer-reported remaining estimate may be stored. When slot locations are enabled, a
+placement change also moves the reel's stock item (see locations.py); nothing else changes stock.
 """
 
 import base64
@@ -47,8 +48,11 @@ from .scope import (
     RETENTION_DAYS,
     RETIRE_PERCENT,
 )
-from .reels import FRACTION_PLACES, ReelConflict, lock_reel, normalize_code, num, record_event, require_text, user_name
+from .reels import (
+    FRACTION_PLACES, ReelConflict, location_name, lock_reel, normalize_code, num, record_event, require_text, user_name,
+)
 from .matching import Matcher
+from . import locations
 
 logger = logging.getLogger("inventree")
 
@@ -465,8 +469,9 @@ def lock_printer(serial):
 
 
 @transaction.atomic
-def update_printer(user, serial, data):
+def update_printer(plugin, user, serial, data):
     printer = lock_printer(serial)
+    layout = locations.Layout(plugin, create=True)
     changes = []
     if "name" in data:
         name = (data.get("name") or "").strip()
@@ -484,6 +489,11 @@ def update_printer(user, serial, data):
         set_access_code(printer, data["access_code"])
         changes.append("access_code")
     printer.save()
+    change = locations.override(layout, printer, data)
+    if change:
+        changes.append(change)
+    if layout.enabled and ("name" in changes or change):
+        locations.reconcile_printer(layout, printer)
     if changes:
         event("printer_updated", audit=True, user=user, printer=printer, changes=changes,
               message=f"Updated {printer.name}: {', '.join(changes).replace('_', ' ')}")
@@ -491,12 +501,19 @@ def update_printer(user, serial, data):
 
 
 @transaction.atomic
-def delete_printer(user, serial):
+def delete_printer(plugin, user, serial):
     printer = lock_printer(serial)
     event("printer_removed", audit=True, user=user, serial=printer.serial, message=f"Removed printer {printer.name}")
-    for unit in AmsUnit.objects.filter(printer=printer):
+    layout = locations.Layout(plugin, create=True)
+    reels = list(Slot.objects.filter(printer=printer, reel__isnull=False).values_list("reel_id", flat=True))
+    units = list(AmsUnit.objects.select_for_update().filter(printer=printer))
+    for unit in units:
         detach_unit(unit, timezone.now())
     Slot.objects.filter(printer=printer, reel__isnull=False).update(reel=None, reel_source="", reel_since=None)
+    locations.apply_moves(layout, {}, reels, user=user)
+    if layout.enabled:
+        for unit in units:
+            locations.ams_location(layout, unit)
     printer.delete()
 
 
@@ -535,28 +552,44 @@ def dismiss_discovered(user, serial):
 
 
 @transaction.atomic
-def update_ams(user, pk, data):
+def update_ams(plugin, user, pk, data):
     unit = AmsUnit.objects.select_for_update().filter(pk=pk).first()
     if unit is None:
         raise NotFound("That AMS unit does not exist.")
+    layout = locations.Layout(plugin, create=True)
     changes = []
+    reels = []
     if "name" in data:
         unit.name = (data.get("name") or "").strip()[:100]
         changes.append("name")
     if "retired" in data:
-        unit.retired = bool(data.get("retired"))
+        retire = bool(data.get("retired"))
+        if retire and not unit.retired:
+            # A retired AMS is off the printer: its reels wait to be shelved and its location is parked.
+            reels = list(Slot.objects.filter(ams=unit, reel__isnull=False).values_list("reel_id", flat=True))
+            detach_unit(unit, timezone.now())
+        unit.retired = retire
         changes.append("retired" if unit.retired else "restored")
     unit.save()
+    change = locations.override(layout, unit, data)
+    if change:
+        changes.append(change)
+    locations.apply_moves(layout, {}, reels, user=user)
+    if layout.enabled and changes:
+        locations.ams_location(layout, unit)
+        for slot in Slot.objects.filter(ams=unit).select_related("printer", "ams__printer"):
+            locations.slot_location(layout, slot)
     event("ams_updated", audit=True, user=user, printer=unit.printer, changes=changes, unit=unit.key,
           message=f"Updated {ams_label(unit)}: {', '.join(changes)}")
     return unit
 
 
 @transaction.atomic
-def update_slot(user, pk, data):
+def update_slot(plugin, user, pk, data):
     slot = Slot.objects.select_for_update(of=("self",)).select_related("ams", "printer").filter(pk=pk).first()
     if slot is None:
         raise NotFound("That slot does not exist.")
+    layout = locations.Layout(plugin, create=True)
     changes = []
     if "name" in data:
         slot.name = (data.get("name") or "").strip()[:100]
@@ -571,6 +604,14 @@ def update_slot(user, pk, data):
             clear_placement(slot)
             clear_identity(slot)
     slot.save()
+    change = locations.override(layout, slot, data, slot=True)
+    if change:
+        changes.append(change)
+    if layout.enabled and ("name" in changes or change):
+        location = locations.slot_location(layout, slot)
+        if change and slot.reel_id and location is not None:
+            reel = FilamentReel.objects.select_for_update().get(pk=slot.reel_id)
+            locations.move_reel(layout, reel, location, user=user, reason=f"Slot location changed for {slot_label(slot)}")
     event("slot_updated", audit=True, user=user, printer=slot.printer, slot=slot, changes=changes,
           message=f"Updated {slot_label(slot)}: {', '.join(changes)}")
     return slot
@@ -666,11 +707,14 @@ def detach_unit(unit, now):
     )
     unit.printer = None
     unit.ams_index = None
-    unit.save(update_fields=["printer", "ams_index"])
+    unit.missing_since = None
+    unit.save(update_fields=["printer", "ams_index", "missing_since"])
 
 
 def sync_units(printer, entries, now):
+    """Attach reported AMS units. Returns them by index, plus units that changed printer or position."""
     units = {}
+    moved = []
     for entry in entries:
         serial = entry["serial"]
         key = f"sn:{serial}" if serial else f"pos:{printer.serial}:{entry['index']}"
@@ -689,6 +733,10 @@ def sync_units(printer, entries, now):
                       message=f"{ams_label(unit)} attached to {printer.name}")
             unit.printer = printer
             unit.ams_index = entry["index"]
+            moved.append(unit)
+        if unit.missing_since is not None:
+            unit.missing_since = None
+            event("ams_returned", printer=printer, unit=unit.key, message=f"{ams_label(unit)} is reporting again on {printer.name}")
         if unit.retired:
             unit.retired = False
             event("ams_reappeared", audit=True, printer=printer, unit=unit.key,
@@ -700,10 +748,13 @@ def sync_units(printer, entries, now):
         unit.save()
         units[entry["index"]] = unit
     current = {unit.pk for unit in units.values()}
-    for unit in AmsUnit.objects.select_for_update().filter(printer=printer).exclude(pk__in=current):
-        event("ams_detached", printer=printer, unit=unit.key, message=f"{ams_label(unit)} is no longer attached to {printer.name}")
-        detach_unit(unit, now)
-    return units
+    # An AMS missing from a snapshot may be unplugged or just not reporting: keep its slots and
+    # placements as they were and show them as unknown until it reappears here or on another printer.
+    for unit in AmsUnit.objects.select_for_update().filter(printer=printer, missing_since__isnull=True).exclude(pk__in=current):
+        event("ams_missing", printer=printer, unit=unit.key, message=f"{ams_label(unit)} is not reporting on {printer.name}")
+        unit.missing_since = now
+        unit.save(update_fields=["missing_since"])
+    return units, moved
 
 
 def clear_placement(slot):
@@ -806,6 +857,7 @@ def process_slot(plugin, printer, units, obs, observed_at, now, fresh, window):
     was_present = slot.present
     previous = (slot.identity_ns, slot.identity)
     if not obs["present"]:
+        slot.identity_pending_since = None
         if was_present:
             event("removed", printer=printer, slot=slot, reel=slot.reel, message=f"{slot_label(slot)} is empty")
         clear_identity(slot)
@@ -818,6 +870,16 @@ def process_slot(plugin, printer, units, obs, observed_at, now, fresh, window):
         return
 
     identity = obs["identity"] or ("", "")
+    if not identity[1] and previous[1] and was_present is True:
+        # A tagged spool that is suddenly read without its tag is usually a missed read: keep it
+        # for one freshness window before treating it as a different spool.
+        pending = slot.identity_pending_since or observed_at
+        if observed_at - pending <= window:
+            slot.identity_pending_since = pending
+            slot.remain = obs["remain"] if obs["remain"] is not None else slot.remain
+            slot.save()
+            return
+    slot.identity_pending_since = None
     new_insertion = was_present is not True or identity != previous
     slot.present = True
     slot.material, slot.sub_brand, slot.color = obs["material"], obs["sub_brand"], obs["color"]
@@ -909,9 +971,17 @@ def ingest(plugin, data):
     if obs["model"] and not printer.model:
         printer.model = obs["model"]
     printer.save()
-    units = sync_units(printer, obs["ams"], now)
+    before = locations.placements()
+    units, moved = sync_units(printer, obs["ams"], now)
     for slot in obs["slots"]:
         process_slot(plugin, printer, units, slot, obs["observed_at"], now, fresh, window)
+    layout = locations.Layout(plugin, create=locations.auto_enabled(plugin))
+    if layout.enabled:
+        for unit in moved:
+            locations.ams_location(layout, unit)
+        placed, departed = locations.diff_placements(before)
+        locations.apply_moves(layout, placed, departed, actor=f"Printer {printer.name}")
+        locations.remind(plugin, layout)
     return {"status": "stored", "fresh": fresh}
 
 
@@ -977,6 +1047,7 @@ def link_tag(plugin, user, data):
         place(slot, reel, Slot.Source.RFID, now)
         maybe_write(plugin, slot, reel, {"remain": slot.remain}, slot.observed_at, True)
         slot.save()
+        locations.to_slot(locations.Layout(plugin, create=True), reel, slot, user=user)
     return link
 
 
@@ -1009,7 +1080,7 @@ def unlink_tag(user, data):
 
 
 @transaction.atomic
-def assign_slot(user, pk, code):
+def assign_slot(plugin, user, pk, code):
     slot = Slot.objects.select_for_update(of=("self",)).select_related("printer", "ams").filter(pk=pk).first()
     if slot is None:
         raise NotFound("That slot does not exist.")
@@ -1025,13 +1096,14 @@ def assign_slot(user, pk, code):
         raise ReelConflict(f"{reel.code} is reported by its tag in {slot_label(elsewhere)}.")
     place(slot, reel, Slot.Source.MANUAL, timezone.now())
     slot.save()
+    locations.to_slot(locations.Layout(plugin, create=True), reel, slot, user=user)
     event("slot_assigned", audit=True, user=user, printer=slot.printer, slot=slot, reel=reel,
           message=f"Assigned {reel.code} to {slot_label(slot)}")
     return slot
 
 
 @transaction.atomic
-def clear_slot(user, pk):
+def clear_slot(plugin, user, pk):
     slot = Slot.objects.select_for_update(of=("self",)).select_related("printer", "ams").filter(pk=pk).first()
     if slot is None or slot.reel_id is None:
         raise NotFound("That slot has no assigned reel.")
@@ -1040,6 +1112,7 @@ def clear_slot(user, pk):
     reel = slot.reel
     clear_placement(slot)
     slot.save()
+    locations.apply_moves(locations.Layout(plugin, create=True), {}, [reel.pk], user=user)
     event("slot_cleared", audit=True, user=user, printer=slot.printer, slot=slot, reel=reel,
           message=f"Cleared {reel.code} from {slot_label(slot)}")
     return slot
@@ -1101,6 +1174,7 @@ def reel_placements(reel_ids, plugin):
             "slot": slot.pk, "label": slot_label(slot), "source": slot.reel_source, "since": stamp(slot.reel_since),
             "observed_at": stamp(slot.observed_at), "printer": slot.printer.name if slot.printer else None,
             "seen": slot.present is True and is_live(slot, now, window) and slot.printer.enabled,
+            "location": slot.location_id,
         }
         for slot in Slot.objects.filter(reel_id__in=reel_ids).select_related("printer", "ams")
     }
@@ -1130,7 +1204,7 @@ def reel_info(reels, plugin):
 def slot_state(slot, reel_by_identity, live_counts, now, window):
     if slot.excluded:
         return "excluded"
-    if slot.present is None or slot.observed_at is None:
+    if slot.present is None or slot.observed_at is None or (slot.ams_id and slot.ams.missing_since):
         return "unknown"
     if slot.printer is None or slot.printer.observed_at != slot.observed_at or now - slot.observed_at > window:
         return "stale"
@@ -1154,8 +1228,19 @@ def reel_brief(reel):
     return {"code": reel.code, "part": reel.part_pk, "part_name": reel.part_name, "status": reel.status}
 
 
-def slot_payload(slot, reel_by_identity, live_counts, now, window):
+def location_brief(owner):
+    if not owner.location_id:
+        return None
+    return {"pk": owner.location_id, "name": owner.location.name, "path": location_name(owner.location),
+            "managed": owner.location_managed}
+
+
+def slot_payload(slot, reel_by_identity, live_counts, now, window, stock=None):
+    """``stock`` holds {"items": {item pk: location pk}, "at": {location pk: [stock rows]}} for location facts."""
     link = reel_by_identity.get((slot.identity_ns, slot.identity)) if slot.identity else None
+    stock = stock or {"items": {}, "at": {}}
+    reel_item = slot.reel.stock_item_id if slot.reel_id else None
+    reel_location = stock["items"].get(reel_item)
     return {
         "pk": slot.pk,
         "key": slot.key,
@@ -1177,6 +1262,11 @@ def slot_payload(slot, reel_by_identity, live_counts, now, window):
         "reel": reel_brief(slot.reel) if slot.reel_id else None,
         "reel_source": slot.reel_source,
         "tag_reel": reel_brief(link),
+        "identity_pending": bool(slot.identity_pending_since),
+        "location": location_brief(slot),
+        "location_mismatch": bool(slot.location_id and reel_item and reel_location is not None
+                                  and reel_location != slot.location_id),
+        "foreign_stock": [row for row in stock["at"].get(slot.location_id, []) if row["pk"] != reel_item],
     }
 
 
@@ -1193,6 +1283,7 @@ def printer_payload(printer, key, staff):
         "last_message_at": stamp(printer.last_message_at),
         "observed_at": stamp(printer.observed_at),
         "firmware": printer.firmware,
+        "location": location_brief(printer),
     }
     if staff:
         payload.update({
@@ -1209,6 +1300,25 @@ def printer_payload(printer, key, staff):
             "test_requested_at": stamp(printer.test_requested_at),
         })
     return payload
+
+
+def slot_stock(slots):
+    """Where placed reels' stock is, and what in-stock items sit in each slot location."""
+    from stock.models import StockItem
+
+    item_pks = [slot.reel.stock_item_id for slot in slots if slot.reel_id and slot.reel.stock_item_id]
+    location_pks = [slot.location_id for slot in slots if slot.location_id]
+    items = dict(StockItem.objects.filter(pk__in=item_pks).values_list("pk", "location_id"))
+    at = {}
+    rows = StockItem.objects.filter(StockItem.IN_STOCK_FILTER, location_id__in=location_pks).select_related("part")
+    reels = dict(FilamentReel.objects.filter(stock_item__location_id__in=location_pks, status=FilamentReel.Status.ACTIVE)
+                 .values_list("stock_item_id", "code"))
+    for item in rows:
+        at.setdefault(item.location_id, []).append({
+            "pk": item.pk, "part": item.part_id, "part_name": item.part.full_name, "quantity": num(item.quantity),
+            "reel": reels.get(item.pk),
+        })
+    return {"items": items, "at": at}
 
 
 def health(plugin, now=None):
@@ -1259,9 +1369,11 @@ def overview(plugin, user):
     now = timezone.now()
     window = fresh_window(plugin)
     key = approved_key()
-    printers = list(Printer.objects.all())
-    units = list(AmsUnit.objects.select_related("printer").order_by("printer__name", "ams_index", "pk"))
-    slots = list(Slot.objects.select_related("printer", "ams", "reel").order_by("printer__name", "ams__ams_index", "kind", "tray"))
+    units = list(AmsUnit.objects.select_related("printer", "location").order_by("printer__name", "ams_index", "pk"))
+    printers = list(Printer.objects.select_related("location"))
+    slots = list(Slot.objects.select_related("printer", "ams", "reel", "location", "printer__location", "ams__location")
+                 .order_by("printer__name", "ams__ams_index", "kind", "tray"))
+    stock = slot_stock(slots)
     identities = {(slot.identity_ns, slot.identity) for slot in slots if slot.identity}
     links = ReelTag.objects.filter(active=True).select_related("reel")
     reel_by_identity = {(link.namespace, link.identifier): link.reel for link in links if (link.namespace, link.identifier) in identities}
@@ -1286,15 +1398,16 @@ def overview(plugin, user):
             "printer_name": unit.printer.name if unit.printer else None,
             "position_identified": unit.position_identified, "retired": unit.retired,
             "humidity": unit.humidity, "temperature": num(unit.temperature) if unit.temperature is not None else None,
-            "last_seen_at": stamp(unit.last_seen_at),
-            "slots": [slot_payload(slot, reel_by_identity, live_counts, now, window) for slot in by_unit.get(unit.pk, [])],
+            "last_seen_at": stamp(unit.last_seen_at), "missing_since": stamp(unit.missing_since),
+            "location": location_brief(unit),
+            "slots": [slot_payload(slot, reel_by_identity, live_counts, now, window, stock) for slot in by_unit.get(unit.pk, [])],
         }
 
     printer_rows = []
     for printer in printers:
         row = printer_payload(printer, key, staff)
         row["ams"] = [unit_payload(unit) for unit in units if unit.printer_id == printer.pk and not unit.retired]
-        row["external"] = [slot_payload(slot, reel_by_identity, live_counts, now, window) for slot in external.get(printer.pk, [])]
+        row["external"] = [slot_payload(slot, reel_by_identity, live_counts, now, window, stock) for slot in external.get(printer.pk, [])]
         printer_rows.append(row)
     unlinked = []
     linked_pairs = set(ReelTag.objects.filter(active=True).values_list("namespace", "identifier"))
@@ -1316,6 +1429,7 @@ def overview(plugin, user):
         "auto_remaining": auto_enabled(plugin),
         "fresh_minutes": int(window.total_seconds() // 60),
         "is_staff": staff,
+        "slot_locations": locations.auto_enabled(plugin),
     }
     if staff:
         pending = CollectorKey.objects.filter(status=CollectorKey.Status.PENDING).first()

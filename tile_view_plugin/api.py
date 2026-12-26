@@ -11,7 +11,7 @@ from part.models import Part
 from stock.models import StockItem
 from users.permissions import check_user_permission
 
-from . import dashboard, printers, reels
+from . import dashboard, locations, printers, reels
 from .scope import FilamentScope
 
 
@@ -60,7 +60,7 @@ class FilamentChangeView(FilamentView):
         if tag is not None:
             printers.link_tag(self.plugin, request.user, {**tag, "code": reel.code})
         elif slot is not None:
-            printers.assign_slot(request.user, slot, reel.code)
+            printers.assign_slot(self.plugin, request.user, slot, reel.code)
         reel.refresh_from_db()
 
     def reel_response(self, reel, status=200):
@@ -342,13 +342,13 @@ class PrinterCreateView(PrinterAdminView):
 
 class PrinterUpdateView(PrinterAdminView):
     def post(self, request, serial):
-        printers.update_printer(request.user, serial, request.data)
+        printers.update_printer(self.plugin, request.user, serial, request.data)
         return self.overview(request)
 
 
 class PrinterDeleteView(PrinterAdminView):
     def post(self, request, serial):
-        printers.delete_printer(request.user, serial)
+        printers.delete_printer(self.plugin, request.user, serial)
         return self.overview(request)
 
 
@@ -384,25 +384,25 @@ class CollectorRevokeView(PrinterAdminView):
 
 class AmsUpdateView(PrinterAdminView):
     def post(self, request, pk):
-        printers.update_ams(request.user, pk, request.data)
+        printers.update_ams(self.plugin, request.user, pk, request.data)
         return self.overview(request)
 
 
 class SlotUpdateView(PrinterAdminView):
     def post(self, request, pk):
-        printers.update_slot(request.user, pk, request.data)
+        printers.update_slot(self.plugin, request.user, pk, request.data)
         return self.overview(request)
 
 
 class SlotAssignView(PrinterChangeView):
     def post(self, request, pk):
-        printers.assign_slot(request.user, pk, request.data.get("code"))
+        printers.assign_slot(self.plugin, request.user, pk, request.data.get("code"))
         return self.overview(request)
 
 
 class SlotClearView(PrinterChangeView):
     def post(self, request, pk):
-        printers.clear_slot(request.user, pk)
+        printers.clear_slot(self.plugin, request.user, pk)
         return self.overview(request)
 
 
@@ -428,6 +428,46 @@ class PartAutoRemainingView(FilamentChangeView):
     def post(self, request, part):
         printers.set_part_auto(request.user, self.scope(), part, request.data)
         return Response({"part": part, "excluded": bool(printers.excluded_part_ids([part]))})
+
+
+class ShelvingView(FilamentView):
+    def get(self, request):
+        self.check_view(request)
+        return Response(locations.queue(self.plugin, self.scope()))
+
+
+def id_list(data, key):
+    values = data.get(key) or []
+    if not isinstance(values, list):
+        raise ValidationError({key: "Send a list."})
+    return values
+
+
+class ShelveView(FilamentChangeView):
+    def post(self, request):
+        data = request.data
+        items = [int_value({"pk": value}, "pk") for value in id_list(data, "stock_items")]
+        result = locations.shelve(
+            self.plugin, self.scope(), request.user, reels=[str(code) for code in id_list(data, "reels")],
+            stock_items=items, location=int_value(data, "location"),
+        )
+        return Response(result)
+
+
+class ShelfCreateView(FilamentChangeView):
+    def post(self, request):
+        return Response(locations.create_shelf(self.plugin, request.user, request.data), status=201)
+
+
+class ReelToSlotView(FilamentChangeView):
+    def post(self, request, code):
+        reel = locations.return_to_slot(self.plugin, request.user, code)
+        return self.reel_response(reel)
+
+
+class LocationSyncView(PrinterAdminView):
+    def post(self, request):
+        return Response(locations.sync(self.plugin, request.user, dry_run=bool(request.data.get("dry_run"))))
 
 
 VIEWS = {
@@ -466,6 +506,11 @@ VIEWS = {
     "slot-clear": SlotClearView,
     "tag-link": TagLinkView,
     "tag-unlink": TagUnlinkView,
+    "shelving": ShelvingView,
+    "shelve": ShelveView,
+    "shelf-create": ShelfCreateView,
+    "reel-to-slot": ReelToSlotView,
+    "location-sync": LocationSyncView,
     "collector-enroll": CollectorEnrollView,
     "collector-config": CollectorConfigView,
     "collector-heartbeat": CollectorHeartbeatView,

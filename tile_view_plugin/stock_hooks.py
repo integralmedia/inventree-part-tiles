@@ -8,6 +8,8 @@ merge_stock_items and splitStock make native operations reel-aware:
   stock entry). InvenTree's merge form shows the reason; merge-on-transfer moves the stock instead.
 - When one merged item carries a reel, the reel follows the surviving item.
 - When a reel's stock is split, the reel stays on the original item.
+- When a reel's whole stock is moved, the reel records its new location (and home shelf), and a
+  manual printer-slot assignment it was moved away from is cleared.
 
 In both cases the reel's recorded quantity and location follow the stock and the change is
 written to the reel history. Nothing counts as usage.
@@ -197,11 +199,27 @@ def _wrap_split(original):
     return splitStock
 
 
+def _wrap_move(original):
+    @functools.wraps(original)
+    def move(self, location, notes, user, **kwargs):
+        if _operation_flag().get() or not _ready():
+            return original(self, location, notes, user, **kwargs)
+        with transaction.atomic():
+            moved = original(self, location, notes, user, **kwargs)
+            if moved and location is not None and self.location_id == location.pk:
+                from .locations import after_native_move
+
+                after_native_move(self, location, user)
+            return moved
+
+    return move
+
+
 def install():
     """Wrap the StockItem methods with this module's hooks. Safe to call repeatedly."""
     from stock.models import StockItem
 
-    for name, wrap in (("can_merge", _wrap_can_merge), ("merge_stock_items", _wrap_merge), ("splitStock", _wrap_split)):
+    for name, wrap in (("can_merge", _wrap_can_merge), ("merge_stock_items", _wrap_merge), ("splitStock", _wrap_split), ("move", _wrap_move)):
         current = getattr(StockItem, name, None)
         if current is None:
             logger.warning("tileview: StockItem.%s not found; reel IDs are not protected for this operation", name)

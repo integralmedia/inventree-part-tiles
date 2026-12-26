@@ -22,6 +22,7 @@ from stock.models import StockItem, StockLocation
 
 from .models import FilamentReel, LowAlertDismissal, ReelRetirement, RemainingReading
 from . import printers
+from .locations import shelving
 from .opened_filament import with_opened_stock
 from .preferences import DASHBOARD_FILTERS, FILTER_KEYS, NEEDS_REVIEW_FILTER, OPENED_FILAMENT_FILTER
 from .reels import alert_state, holds_several, location_name, normalize_code, num, reading_mode, reel_exceptions
@@ -743,6 +744,7 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
         "reading_mode": reading_mode(reel),
         "latest_reading": reading_payload(readings[-1] if readings else None),
         "alert": alert_state(readings, dismissals, scope.low_percent) if active else "closed",
+        "shelving": shelving(scope.layout, reel, item, printer["placement"], available) if active else None,
     }
     if history:
         payload["retirements"] = [
@@ -832,6 +834,8 @@ def live_remaining(scope, codes):
     ))
     readings = RemainingReading.objects.in_bulk({r.latest_reading_id for r in reels if r.latest_reading_id})
     placements = printers.reel_placements([r.pk for r in reels], scope.plugin)
+    items = {item.pk: item for item in StockItem.objects.filter(pk__in=[r.stock_item_id for r in reels if r.stock_item_id])}
+    available = set(StockItem.objects.filter(StockItem.IN_STOCK_FILTER, pk__in=items).values_list("pk", flat=True))
     result = {}
     threshold = Decimal(scope.low_percent) / 100
     for reel in reels:
@@ -845,6 +849,8 @@ def live_remaining(scope, codes):
             )),
             "consumed": reel.status == FilamentReel.Status.RETIRED and reel.retirement_reason == ReelRetirement.Reason.CONSUMED,
             "placement": placements.get(reel.pk),
+            "shelving": shelving(scope.layout, reel, items.get(reel.stock_item_id), placements.get(reel.pk),
+                                 reel.stock_item_id in available) if active else None,
         }
     return result
 
@@ -943,7 +949,11 @@ def attention(scope):
             )
         return payloads[reel.pk]
 
+    to_shelve = 0
     for reel in snapshot.reels:
+        if shelving(scope.layout, reel, reel.stock_item, snapshot.printer[reel.pk]["placement"],
+                    reel.stock_item_id in snapshot.in_stock_ids)["needed"]:
+            to_shelve += 1
         if snapshot.exceptions[reel.pk]:
             exceptions.append(payload(reel))
         if snapshot.alert(reel) == "open":
@@ -968,6 +978,7 @@ def attention(scope):
         "retire_suggestions": retire,
         "low_percent": scope.low_percent,
         "printer_health": printers.health(scope.plugin),
+        "to_shelve": to_shelve,
     }
 
 

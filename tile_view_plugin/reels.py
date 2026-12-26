@@ -667,6 +667,11 @@ def reverse_retirement(scope, user, *, retirement, reason, location=None):
     reel.save()
     record_event(reel, ReelEvent.Action.REVERSED, user, reason=reason, before=before,
                  after=reel_snapshot(reel) | {"retirement": record.pk, "replacement": replacement})
+    from .locations import to_unloaded
+
+    # Stock restored into a printer slot location the reel is no longer in waits to be shelved.
+    to_unloaded(scope.layout, reel, user=user, reason="Retirement reversed; not in a printer slot")
+    reel.refresh_from_db()
     return reel
 
 

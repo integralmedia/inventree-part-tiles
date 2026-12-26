@@ -18,6 +18,10 @@ NOTIFY_GROUP = "BAMBU_NOTIFY_GROUP"
 REMINDER_HOURS = "BAMBU_REMINDER_HOURS"
 DISCOVERY = "BAMBU_DISCOVERY"
 PUSHALL_MINUTES = "BAMBU_PUSHALL_MINUTES"
+AUTO_SLOT_LOCATIONS = "AUTO_SLOT_LOCATIONS"
+PRINTERS_LOCATION = "PRINTERS_LOCATION"
+UNLOADED_LOCATION = "UNLOADED_LOCATION"
+UNLOADED_REMINDER_HOURS = "UNLOADED_REMINDER_HOURS"
 SPOOL_PARAMETER = "With Spool"
 INFO_PARAMETERS = {
     "code": ("Filament Code",),
@@ -76,6 +80,15 @@ class FilamentScope:
         low = setting_int(plugin, LOW_REMAINING_PERCENT)
         self.cover_days = cover if cover and cover > 0 else 30
         self.low_percent = low if low is not None and 0 < low < 100 else 20
+
+    @property
+    def layout(self):
+        """Printer, Unloaded and shelf roles of opened locations, resolved once per request."""
+        if getattr(self, "_layout", None) is None:
+            from .locations import Layout
+
+            self._layout = Layout(self.plugin, root=self.location, opened_ids=self.opened_ids)
+        return self._layout
 
     def part_in_scope(self, part):
         return part is not None and part.category_id in self.category_ids

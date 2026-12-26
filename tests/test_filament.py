@@ -46,7 +46,11 @@ class FilamentBase(TestCase):
             FORECAST_COVER_DAYS=30, LOW_REMAINING_PERCENT=20,
         ))
         self.plugin = PartTilePlugin()
-        self.scope = FilamentScope(self.plugin)
+
+    @property
+    def scope(self):
+        """A fresh scope per call, like each request: ingest can create opened locations in between."""
+        return FilamentScope(self.plugin)
 
     def stock(self, part, location, quantity, **kwargs):
         return StockItem.objects.create(part=part, location=location, quantity=Decimal(str(quantity)), **kwargs)

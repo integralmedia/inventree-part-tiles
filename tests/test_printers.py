@@ -9,9 +9,9 @@ from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from stock.models import StockItem
+from stock.models import StockItem, StockLocation
 
-from tile_view_plugin import dashboard, printers, reels
+from tile_view_plugin import dashboard, locations, printers, reels
 from tile_view_plugin.scope import FilamentScope
 from tile_view_plugin.api import (
     CollectorConfigView, CollectorObservationView, LiveRemainingView, OpenView, PrintersView, ReelChoicesView, RegisterView,
@@ -112,9 +112,9 @@ class CollectorTrustTests(PrinterBase):
     def test_access_codes_only_reach_the_approved_key_and_never_read_back(self):
         first = self.enroll(self.keys[0])
         with self.assertRaises(ValidationError):
-            printers.update_printer(self.user, self.printer.serial, {"access_code": "12345678"})
+            printers.update_printer(self.plugin, self.user, self.printer.serial, {"access_code": "12345678"})
         printers.approve_key(self.user, first)
-        printers.update_printer(self.user, self.printer.serial, {"access_code": "12345678"})
+        printers.update_printer(self.plugin, self.user, self.printer.serial, {"access_code": "12345678"})
         key = CollectorKey.objects.get(fingerprint=first)
         config, _ = printers.collector_config(self.plugin, key)
         entry = next(item for item in config["printers"] if item["serial"] == self.printer.serial)
@@ -400,8 +400,9 @@ class IngestTests(PrinterBase):
         reel = self.reel()
         self.link(reel)
         self.ingest(slots=[self.tray()])
-        self.ingest(slots=[], ams=[])  # AMS unplugged
-        self.assertIsNone(self.slot().reel_id)
+        self.ingest(slots=[], ams=[])  # AMS unplugged or not reporting: its slots are unknown, not emptied
+        self.assertEqual(self.slot().reel_id, reel.pk)
+        self.assertIsNotNone(AmsUnit.objects.get(key="sn:AMS0001").missing_since)
         self.ingest(self.other, slots=[self.tray(ams_index=1)], ams=[{"index": 1, "serial": "AMS0001", "kind": "ams"}])
         unit = AmsUnit.objects.get(key="sn:AMS0001")
         self.assertEqual((unit.printer_id, unit.ams_index), (self.other.pk, 1))
@@ -412,17 +413,17 @@ class IngestTests(PrinterBase):
         reel = self.reel()
         self.link(reel)
         self.ingest(slots=[self.tray()])
-        printers.update_slot(self.user, self.slot().pk, {"excluded": True})
+        printers.update_slot(self.plugin, self.user, self.slot().pk, {"excluded": True})
         self.ingest(slots=[self.tray(remain=50)])
         self.assertIsNone(self.slot().reel_id)
         self.assertEqual(self.printer_readings(reel), [80])
-        printers.update_slot(self.user, self.slot().pk, {"excluded": False})
+        printers.update_slot(self.plugin, self.user, self.slot().pk, {"excluded": False})
 
         plain = self.reel()
         self.ingest(slots=[self.tray(tray=1, uuid="", tag_uid="0000000000000000")])
         with self.assertRaises(reels.ReelConflict):
-            printers.assign_slot(self.user, self.slot().pk, plain.code)
-        printers.assign_slot(self.user, self.slot(1).pk, plain.code)
+            printers.assign_slot(self.plugin, self.user, self.slot().pk, plain.code)
+        printers.assign_slot(self.plugin, self.user, self.slot(1).pk, plain.code)
         self.ingest(slots=[self.tray(tray=1, uuid="", remain=30)])
         slot = self.slot(1)
         self.assertEqual((slot.reel_id, slot.reel_source), (plain.pk, "manual"))
@@ -452,7 +453,6 @@ class MatchingTests(PrinterBase):
         self.white_spool = Part.objects.create(name="Jade White spool", category=basic, variant_of=white, units="kg")
         describe(white, "10100", "#FCFCFC")
         describe(Part.objects.create(name="Matte Ivory White", category=matte, is_template=True, units="kg"), "11100", "#FFFFFF")
-        self.scope = FilamentScope(self.plugin)
 
     def test_unidentified_spools_suggest_the_product_line_colour_and_untagged_reels(self):
         open_white = self.open(self.stock(self.white_spool, self.sealed, 1), quantity="1")
@@ -479,3 +479,135 @@ class MatchingTests(PrinterBase):
         self.ingest(slots=[self.tray(color="FFFFFFFF", remain=79)])
         slot = printers.overview(self.plugin, self.user)["printers"][1]["ams"][0]["slots"][0]
         self.assertEqual(slot["mismatch"]["code"], "10101")
+
+
+class SlotLocationTests(PrinterBase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(locations, "active_plugin", return_value=self.plugin))
+
+    def item_location(self, reel):
+        return StockItem.objects.get(pk=reel.stock_item_id).location
+
+    def unloaded(self):
+        return locations.tagged("unloaded").get()
+
+    def test_loading_moves_stock_into_the_slot_and_unloading_queues_it(self):
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray()])
+        slot_location = self.item_location(reel)
+        self.assertEqual(slot_location.pk, self.slot().location_id)
+        self.assertEqual(slot_location.pathstring, "Opened/Printers/X1C/AMS 1/Slot 1")
+        self.assertTrue(slot_location.parent.structural)
+        self.assertFalse(slot_location.structural)
+
+        self.ingest(slots=[self.tray(present=False, uuid="", remain=None)])
+        reel.refresh_from_db()
+        self.assertEqual(self.item_location(reel), self.unloaded())
+        self.assertIsNotNone(reel.unloaded_at)
+        self.assertEqual(reel.home_location_id, self.drawer.pk)
+        payload = dashboard.reel_payload(reel, self.scope)
+        self.assertTrue(payload["shelving"]["needed"])
+        self.assertEqual(payload["shelving"]["home"], {"pk": self.drawer.pk, "name": "Opened/Drawer"})
+
+    def test_turned_off_moves_nothing(self):
+        self.use_settings(AUTO_SLOT_LOCATIONS=False)
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray()])
+        self.assertEqual(self.item_location(reel), self.drawer)
+        self.assertFalse(locations.tagged("printers").exists())
+
+    def test_missing_ams_keeps_its_reels_and_its_location_follows_it(self):
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray()])
+        slot_location = self.item_location(reel)
+        self.ingest(slots=[], ams=[])
+        self.assertEqual(self.item_location(reel), slot_location)
+        self.assertEqual(printers.slot_state(self.slot(), {}, {}, timezone.now(), timedelta(minutes=15)), "unknown")
+        self.ingest(self.other, slots=[self.tray(ams_index=1)], ams=[{"index": 1, "serial": "AMS0001", "kind": "ams"}])
+        slot_location.refresh_from_db()
+        self.assertEqual(self.item_location(reel), slot_location)
+        self.assertEqual(slot_location.pathstring, "Opened/Printers/H2C/AMS 2/Slot 1")
+        self.assertEqual(self.slot().reel_id, reel.pk)
+
+    def test_blank_tag_read_is_pending_for_one_freshness_window(self):
+        self.use_settings(BAMBU_FRESH_MINUTES=1)
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray()])
+        slot_location = self.item_location(reel)
+        self.ingest(slots=[self.tray(uuid="")], seconds=10)
+        slot = self.slot()
+        self.assertEqual((slot.reel_id, slot.identity), (reel.pk, UUID_A))
+        self.assertIsNotNone(slot.identity_pending_since)
+        self.ingest(slots=[self.tray()], seconds=10)
+        self.assertIsNone(self.slot().identity_pending_since)
+        self.assertEqual(self.item_location(reel), slot_location)
+
+        self.ingest(slots=[self.tray(uuid="")], seconds=10)
+        self.ingest(slots=[self.tray(uuid="")], seconds=90)
+        self.assertIsNone(self.slot().reel_id)
+        self.assertEqual(self.item_location(reel), self.unloaded())
+
+    def test_native_move_clears_manual_assignment_but_only_flags_rfid(self):
+        manual = self.reel()
+        self.ingest(slots=[self.tray(tray=1, uuid="")])
+        printers.assign_slot(self.plugin, self.user, self.slot(1).pk, manual.code)
+        self.assertEqual(self.item_location(manual).pk, self.slot(1).location_id)
+        StockItem.objects.get(pk=manual.stock_item_id).move(self.drawer, "Back to the drawer", self.user)
+        self.assertIsNone(self.slot(1).reel_id)
+        manual.refresh_from_db()
+        self.assertEqual((manual.location_pk, manual.home_location_id), (self.drawer.pk, self.drawer.pk))
+        self.assertTrue(manual.events.filter(action="moved", source="inventree").exists())
+
+        tagged = self.reel()
+        self.link(tagged)
+        self.ingest(slots=[self.tray()])
+        StockItem.objects.get(pk=tagged.stock_item_id).move(self.drawer, "Wrong place", self.user)
+        self.assertEqual(self.slot().reel_id, tagged.pk)
+        tagged.refresh_from_db()
+        self.assertTrue(dashboard.reel_payload(tagged, self.scope)["shelving"]["slot_mismatch"])
+        locations.return_to_slot(self.plugin, self.user, tagged.code)
+        self.assertEqual(self.item_location(tagged).pk, self.slot().location_id)
+
+    def test_shelving_refuses_loaded_reels_and_non_shelves(self):
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray()])
+        with self.assertRaises(reels.ReelConflict):
+            locations.shelve(self.plugin, self.scope, self.user, reels=[reel.code], location=self.drawer.pk)
+        self.ingest(slots=[self.tray(present=False, uuid="", remain=None)])
+        for bad in (self.shelf.pk, self.unloaded().pk, self.opened.pk, self.sealed.pk):
+            with self.assertRaises(ValidationError):
+                locations.shelve(self.plugin, self.scope, self.user, reels=[reel.code], location=bad)
+
+        bin_ = locations.create_shelf(self.plugin, self.user, {"name": "Bin A", "parent": self.opened.pk})
+        result = locations.shelve(self.plugin, self.scope, self.user, reels=[reel.code], location=bin_["pk"])
+        self.assertEqual(result["moved"], [reel.code])
+        reel.refresh_from_db()
+        self.assertEqual((reel.home_location_id, reel.unloaded_at), (bin_["pk"], None))
+        self.assertTrue(reel.events.filter(action="shelved").exists())
+        self.assertFalse(dashboard.reel_payload(reel, self.scope)["shelving"]["needed"])
+        self.assertEqual(StockLocation.objects.get(pk=bin_["pk"]).location_type.name, "Filament shelf")
+
+    def test_sync_backfills_slots_and_queues_loose_stock(self):
+        self.use_settings(AUTO_SLOT_LOCATIONS=False)
+        placed = self.reel()
+        self.link(placed)
+        self.ingest(slots=[self.tray()])
+        loose = self.stock(self.spool, self.opened, 1)
+        self.use_settings(AUTO_SLOT_LOCATIONS=True)
+
+        preview = locations.sync(self.plugin, self.user, dry_run=True)
+        self.assertTrue(any(placed.code in action["text"] for action in preview["actions"]))
+        self.assertFalse(locations.tagged("printers").exists())
+        self.assertEqual(self.item_location(placed), self.drawer)
+
+        locations.sync(self.plugin, self.user)
+        self.assertEqual(self.item_location(placed).pk, self.slot().location_id)
+        loose.refresh_from_db()
+        self.assertEqual(loose.location, self.unloaded())
+        self.assertEqual(locations.sync(self.plugin, self.user)["actions"], [])

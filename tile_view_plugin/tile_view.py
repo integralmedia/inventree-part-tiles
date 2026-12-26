@@ -9,6 +9,10 @@ from plugin import InvenTreePlugin
 from plugin.mixins import AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin
 
 from .scope import (
+    AUTO_SLOT_LOCATIONS,
+    PRINTERS_LOCATION,
+    UNLOADED_LOCATION,
+    UNLOADED_REMINDER_HOURS,
     AUTO_REMAINING,
     COLLECTOR_USER,
     DISCOVERY,
@@ -92,7 +96,7 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
     TITLE = "Part Tile View"
     AUTHOR = "Integral Media Inc."
     DESCRIPTION = "A dedicated gallery view with scalable part images, plus a filament inventory dashboard."
-    VERSION = "2.6.6"
+    VERSION = "2.7.0"
 
     SETTINGS = {
         OPENED_LOCATION: {
@@ -168,6 +172,32 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             "default": 90,
             "validator": [int, validate_retention_days],
         },
+        AUTO_SLOT_LOCATIONS: {
+            "name": "Move reels with printer slots",
+            "description": "Keep a stock location for every printer, AMS and slot under the opened filament location, "
+                           "move reels there when they are loaded and to the Unloaded location when they leave.",
+            "default": True,
+            "validator": bool,
+        },
+        PRINTERS_LOCATION: {
+            "name": "Printers location",
+            "description": "Structural location holding the printer, AMS and slot locations. Empty = create \"Printers\" "
+                           "inside the opened filament location.",
+            "model": "stock.stocklocation",
+        },
+        UNLOADED_LOCATION: {
+            "name": "Unloaded location",
+            "description": "Where reels go when they leave a printer, until they are shelved. Empty = create "
+                           "\"Unloaded \u2013 needs shelving\" inside the opened filament location.",
+            "model": "stock.stocklocation",
+        },
+        UNLOADED_REMINDER_HOURS: {
+            "name": "Shelving reminder (hours)",
+            "description": "Notify when reels have waited this long in the Unloaded location, and repeat every this many hours. "
+                           "0 = never.",
+            "default": 24,
+            "validator": [int, validate_reminder_hours],
+        },
         DISCOVERY: {
             "name": "Printer discovery",
             "description": "Let the collector report Bambu printers it discovers on the local network.",
@@ -199,6 +229,9 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/reels/open/", self.filament_view("open"), name="filament-open"),
             path("filament/reels/register/", self.filament_view("register"), name="filament-register"),
             path("filament/reels/choices/", self.filament_view("reel-choices"), name="filament-reel-choices"),
+            path("filament/shelving/", self.filament_view("shelving"), name="filament-shelving"),
+            path("filament/shelving/shelve/", self.filament_view("shelve"), name="filament-shelve"),
+            path("filament/shelving/shelves/", self.filament_view("shelf-create"), name="filament-shelf-create"),
             path("filament/reels/live-remaining/", self.filament_view("live-remaining"), name="filament-live-remaining"),
             path("filament/reels/<str:code>/", self.filament_view("reel"), name="filament-reel"),
             path("filament/reels/<str:code>/retire/", self.filament_view("retire"), name="filament-retire"),
@@ -208,6 +241,7 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/reels/<str:code>/dismiss/", self.filament_view("dismiss"), name="filament-dismiss"),
             path("filament/reels/<str:code>/relink/", self.filament_view("relink"), name="filament-relink"),
             path("filament/reels/<str:code>/void/", self.filament_view("void"), name="filament-void"),
+            path("filament/reels/<str:code>/to-slot/", self.filament_view("reel-to-slot"), name="filament-reel-to-slot"),
             path("filament/retirements/<int:pk>/reverse/", self.filament_view("reverse"), name="filament-reverse"),
             path("filament/reels/<str:code>/auto-remaining/", self.filament_view("reel-auto"), name="filament-reel-auto"),
             path("filament/parts/<int:part>/auto-remaining/", self.filament_view("part-auto"), name="filament-part-auto"),
@@ -222,6 +256,7 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/printers/slots/<int:pk>/clear/", self.filament_view("slot-clear"), name="filament-slot-clear"),
             path("filament/printers/tags/link/", self.filament_view("tag-link"), name="filament-tag-link"),
             path("filament/printers/tags/unlink/", self.filament_view("tag-unlink"), name="filament-tag-unlink"),
+            path("filament/printers/locations/sync/", self.filament_view("location-sync"), name="filament-location-sync"),
             path("filament/printers/<str:serial>/", self.filament_view("printer-update"), name="filament-printer-update"),
             path("filament/printers/<str:serial>/delete/", self.filament_view("printer-delete"), name="filament-printer-delete"),
             path("filament/printers/<str:serial>/test/", self.filament_view("printer-test"), name="filament-printer-test"),

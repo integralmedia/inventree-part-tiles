@@ -68,6 +68,14 @@ class FilamentReel(models.Model):
     registered_by_name = models.CharField(max_length=150, blank=True)
     # A kg reel above 1 kg is flagged as possibly several packages until someone states it is one.
     single_package = models.BooleanField(default=False)
+    # The shelf the reel was last put on, suggested when it next needs shelving.
+    home_location = models.ForeignKey(
+        "stock.StockLocation", on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+    home_location_name = models.CharField(max_length=250, blank=True)
+    # When the reel was last moved to the Unloaded queue; cleared once it is shelved or loaded.
+    unloaded_at = models.DateTimeField(null=True, blank=True)
+    unloaded_notified_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["code"]
@@ -101,6 +109,8 @@ class ReelEvent(AppendOnly):
         CONFIRMED = "confirmed", "Confirmed as one package"
         STOCK_SPLIT = "stock_split", "Stock split in InvenTree"
         STOCK_MERGED = "stock_merged", "Stock merged in InvenTree"
+        MOVED = "moved", "Moved"
+        SHELVED = "shelved", "Shelved"
 
     reel = models.ForeignKey(FilamentReel, on_delete=models.PROTECT, related_name="events")
     action = models.CharField(max_length=12, choices=Action.choices)
@@ -257,6 +267,11 @@ class Printer(models.Model):
     firmware = models.CharField(max_length=40, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     created_by_name = models.CharField(max_length=150, blank=True)
+    location = models.ForeignKey(
+        "stock.StockLocation", on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+    # False once staff choose the location by hand; the plugin then never renames or moves it.
+    location_managed = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["name", "serial"]
@@ -295,6 +310,13 @@ class AmsUnit(models.Model):
     last_seen_at = models.DateTimeField(default=timezone.now)
     humidity = models.IntegerField(null=True, blank=True)
     temperature = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+    # Set while the AMS is missing from its printer's reports; its slots then read as unknown.
+    missing_since = models.DateTimeField(null=True, blank=True)
+    location = models.ForeignKey(
+        "stock.StockLocation", on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+    # False once staff choose the location by hand; the plugin then never renames or moves it.
+    location_managed = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["printer_id", "ams_index", "pk"]
@@ -349,6 +371,13 @@ class Slot(models.Model):
     session_remain = models.IntegerField(null=True, blank=True)
     notified_identity = models.CharField(max_length=64, blank=True)
     notified_at = models.DateTimeField(null=True, blank=True)
+    # Tray still present but its tag read blank: the previous identity is kept until this times out.
+    identity_pending_since = models.DateTimeField(null=True, blank=True)
+    location = models.ForeignKey(
+        "stock.StockLocation", on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+    # False once staff choose the location by hand; the plugin then never renames or moves it.
+    location_managed = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["printer_id", "ams_id", "tray"]
