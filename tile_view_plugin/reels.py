@@ -419,6 +419,9 @@ def register_reel(scope, user, *, stock_item, expected_quantity, confirm_single,
     )[0]
 
 
+SPLITTABLE_PROBLEMS = {"multiple", "quantity_changed"}
+
+
 @transaction.atomic
 def split_reel(scope, user, *, code, expected_quantity, remaining=None, quantity=None, source="dashboard"):
     """Keep one package on a reel whose stock covers several; the rest becomes opened stock without an ID.
@@ -430,7 +433,8 @@ def split_reel(scope, user, *, code, expected_quantity, remaining=None, quantity
     if reel.status != FilamentReel.Status.ACTIVE:
         raise ReelConflict("Only active reels can be split.")
     item = lock_item(reel.stock_item_id)
-    problems = [p for p in reel_exceptions(reel, item, scope.opened_ids, in_stock(item)) if p["code"] != "multiple"]
+    # A recount is fine: splitting works from the live quantity, which the reel then records
+    problems = [p for p in reel_exceptions(reel, item, scope.opened_ids, in_stock(item)) if p["code"] not in SPLITTABLE_PROBLEMS]
     if problems:
         raise ReelConflict("Resolve this reel's stock exceptions first: " + "; ".join(p["label"] for p in problems) + ".")
     _check_filament_item(scope, item)
@@ -479,6 +483,7 @@ def confirm_single_package(scope, user, *, code, expected_quantity, source="dash
         raise ValidationError({"code": "This reel is not flagged as several packages."})
     before = reel_snapshot(reel)
     reel.single_package = True
+    reel.registered_quantity = item.quantity
     reel.save()
     record_event(reel, ReelEvent.Action.CONFIRMED, user, source=source,
                  reason=f"{num(item.quantity)} kg is one reel", before=before, after=reel_snapshot(reel))

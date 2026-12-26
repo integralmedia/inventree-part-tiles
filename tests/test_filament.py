@@ -327,6 +327,18 @@ class NativeStockOperationTests(FilamentBase):
         opened_ids = FilamentScope(self.plugin).opened_ids
         return [p["code"] for p in reels.reel_exceptions(reel, reel.stock_item, opened_ids, True)]
 
+    def test_recounted_kg_reel_can_be_split_or_confirmed_as_one_reel(self):
+        for action in ("split", "confirm"):
+            item = self.stock(self.spool, self.drawer, 1)
+            reel = self.register(item)
+            StockItem.objects.filter(pk=item.pk).update(quantity=Decimal(2))
+            self.assertEqual(self.problems(reel), ["multiple", "quantity_changed"])
+            if action == "split":
+                reels.split_reel(self.scope, self.user, code=reel.code, expected_quantity="2", quantity="1", remaining="0.6")
+            else:
+                reels.confirm_single_package(self.scope, self.user, code=reel.code, expected_quantity="2")
+            self.assertEqual(self.problems(reel), [])
+
     def test_native_split_keeps_reel_on_original_stock_and_syncs_quantity(self):
         item, reel = self.counted_reel(3)
         child = item.splitStock(Decimal(2), self.drawer, self.user)

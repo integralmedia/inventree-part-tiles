@@ -305,10 +305,12 @@ function fdRemainingInput({ kg, max, value, label, required = true }) {
   };
 }
 
-/** Split is offered while a reel's stock could hold more than one package and nothing else needs review. */
+/** Split is offered while a reel's stock could hold more than one package and nothing else needs review.
+ * A recounted quantity does not block it: the split works from the live stock quantity. */
+const FD_SPLITTABLE = new Set(['multiple', 'quantity_changed']);
 function fdCanSplit(reel) {
   return reel.status === 'active' && reel.stock && Number(reel.stock.quantity) > 1
-    && reel.exceptions.every(problem => problem.code === 'multiple');
+    && reel.exceptions.every(problem => FD_SPLITTABLE.has(problem.code));
 }
 
 /** Stock deleted, used up or recounted outside the dashboard: the reel can still be retired so it never stays orphaned. */
@@ -1759,7 +1761,7 @@ class FilamentDashboard {
     if (reel.status === 'active' && !reel.exceptions.length) {
       actions.appendChild(fdButton('Remaining', () => this.updateRemaining(reel), { variant: 'fd-btn-sm', title: 'Record how much is left' }));
       actions.appendChild(fdButton('Retire', () => this.retireReel(reel), { variant: 'fd-btn-sm fd-btn-danger-subtle', disabled: !reel.stock, title: 'The reel is finished or no longer usable' }));
-    } else if (reel.status === 'active' && reel.exceptions.every(problem => problem.code === 'multiple')) {
+    } else if (fdCanSplit(reel)) {
       actions.appendChild(fdButton('Split', () => this.splitReel(reel), { variant: 'fd-btn-sm fd-btn-warn', title: 'Keep one package on this reel; split the rest off without an ID' }));
       if (fdCanConfirmSingle(reel)) {
         actions.appendChild(fdButton('One reel', () => this.confirmSingle(reel), { variant: 'fd-btn-sm', title: 'This stock really is one large reel' }));
@@ -1778,7 +1780,7 @@ class FilamentDashboard {
   reelMenu(reel) {
     const menu = fdEl('div', 'fd-menu fd-menu-right');
     const item = (label, action, danger = false) => {
-      const button = fdButton(label, () => { menu.hidden = true; action(); }, { variant: `fd-menu-item${danger ? ' fd-text-red' : ''}` });
+      const button = fdButton(label, () => { close(); action(); }, { variant: `fd-menu-item${danger ? ' fd-text-red' : ''}` });
       menu.appendChild(button);
     };
     item('Details & history', () => this.showReel(reel.code));
@@ -1791,11 +1793,32 @@ class FilamentDashboard {
       item('Void reel ID\u2026', () => this.voidReel(reel), true);
     }
     const wrap = fdEl('div', 'fd-menu-wrap');
+    // Fixed to the viewport so sections with overflow hidden (and the modal edge) cannot clip it
+    menu.classList.add('fd-menu-fixed');
+    const close = () => {
+      menu.hidden = true;
+      button.setAttribute('aria-expanded', 'false');
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+    const place = () => {
+      const anchor = button.getBoundingClientRect();
+      const gap = 6;
+      menu.style.right = `${Math.max(8, window.innerWidth - anchor.right)}px`;
+      const height = menu.offsetHeight;
+      const below = window.innerHeight - anchor.bottom - gap;
+      const top = below >= height || below >= anchor.top - gap ? anchor.bottom + gap : anchor.top - gap - height;
+      menu.style.top = `${Math.max(8, top)}px`;
+    };
     const button = fdButton('', () => {
       const open = menu.hidden;
       document.querySelectorAll('.fd-menu').forEach(other => { other.hidden = true; });
-      menu.hidden = !open;
-      button.setAttribute('aria-expanded', String(open));
+      if (!open) { close(); return; }
+      menu.hidden = false;
+      place();
+      button.setAttribute('aria-expanded', 'true');
+      window.addEventListener('scroll', close, true);
+      window.addEventListener('resize', close);
     }, { variant: 'fd-btn-icon fd-btn-sm', icon: 'more', aria: `More actions for reel ${reel.code}` });
     button.setAttribute('aria-haspopup', 'true');
     menu.hidden = true;
@@ -2439,9 +2462,16 @@ class FilamentDashboard {
         list.appendChild(fdEl('li', '', `${problem.label}${extra}`));
       }
       alert.appendChild(list);
-      alert.appendChild(fdEl('div', '', this.isStaff
-        ? 'Fix the stock in InvenTree, or relink the reel to the correct stock entry.'
-        : 'Fix the stock in InvenTree, or ask staff to relink the reel.'));
+      const fixes = [];
+      if (fdCanSplit(reel)) {
+        fixes.push(`Split the reel so each package gets its own ID${fdCanConfirmSingle(reel) ? ', or confirm it is one reel' : ''}; this accepts the current stock quantity.`);
+      } else if (fdCanRetire(reel)) {
+        fixes.push('Retire the reel if it is finished.');
+      }
+      fixes.push(this.isStaff
+        ? 'Otherwise fix the stock in InvenTree, or relink the reel to the correct stock entry.'
+        : 'Otherwise fix the stock in InvenTree, or ask staff to relink the reel.');
+      alert.appendChild(fdEl('div', '', fixes.join(' ')));
       body.appendChild(alert);
     }
 
@@ -3527,6 +3557,7 @@ function fdInjectStyles() {
     }
     .fd-menu[hidden] { display: none; }
     .fd-menu-right { left: auto; right: 0; min-width: 210px; }
+    .fd-menu-fixed { position: fixed; top: 0; left: auto; z-index: 1000; max-height: min(420px, calc(100vh - 16px)); }
     .fd-menu-section {
       padding: 7px 14px 5px; font-size: 0.70rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
       color: var(--mantine-color-dimmed); background: var(--mantine-color-default-hover);
