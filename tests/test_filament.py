@@ -251,6 +251,25 @@ class ReelIdentityTests(FilamentBase):
 
 
 class RetirementTests(FilamentBase):
+    def test_reel_lookup_prefers_variant_colour_and_inherits_template_descriptors(self):
+        part_type = ContentType.objects.get_for_model(Part)
+        for name, part, value in (
+            ("Filament Colour", self.template, "Black"),
+            ("Filament Colour", self.refill, "Graphite"),
+            ("Filament Brand", self.template, "Example Brand"),
+            ("Filament HEX Code", self.refill, "#333333"),
+        ):
+            parameter, _ = ParameterTemplate.objects.get_or_create(name=name, model_type=part_type)
+            Parameter.objects.create(model_type=part_type, model_id=part.pk, template=parameter, data=value)
+        reel = self.open(self.stock(self.refill, self.sealed, 1), quantity="1")
+
+        response = self.api(LookupView, code=reel.code)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["filament"], {
+            "type": "PLA", "colour": "Graphite", "brand": "Example Brand", "hex": "#333333",
+        })
+
     def test_retirement_removes_stock_and_lookup_survives_deletion(self):
         reel = self.open(self.stock(self.spool, self.sealed, 1, delete_on_deplete=True), quantity="1")
         stock_pk = reel.stock_item_id

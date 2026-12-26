@@ -1094,7 +1094,19 @@ def excluded_part_ids(part_ids):
     return set(AutoRemainingExclusion.objects.filter(part_id__in=list(part_ids)).values_list("part_id", flat=True))
 
 
-def reel_info(reels, now=None, window=None):
+def reel_placements(reel_ids, plugin):
+    now, window = timezone.now(), fresh_window(plugin)
+    return {
+        slot.reel_id: {
+            "slot": slot.pk, "label": slot_label(slot), "source": slot.reel_source, "since": stamp(slot.reel_since),
+            "observed_at": stamp(slot.observed_at), "printer": slot.printer.name if slot.printer else None,
+            "seen": slot.present is True and is_live(slot, now, window) and slot.printer.enabled,
+        }
+        for slot in Slot.objects.filter(reel_id__in=reel_ids).select_related("printer", "ams")
+    }
+
+
+def reel_info(reels, plugin):
     """Batch printer facts for reel payloads: tags, current slot and estimate exclusions."""
     reel_ids = [reel.pk for reel in reels]
     info = {pk: {"tags": [], "placement": None, "auto_remaining": {"reel_excluded": False, "part_excluded": False}}
@@ -1104,12 +1116,8 @@ def reel_info(reels, now=None, window=None):
     for tag in ReelTag.objects.filter(reel_id__in=reel_ids, active=True).order_by("pk"):
         info[tag.reel_id]["tags"].append({"namespace": tag.namespace, "identifier": tag.identifier,
                                           "linked_at": stamp(tag.linked_at), "linked_by": tag.linked_by_name})
-    slots = Slot.objects.filter(reel_id__in=reel_ids).select_related("printer", "ams")
-    for slot in slots:
-        info[slot.reel_id]["placement"] = {
-            "slot": slot.pk, "label": slot_label(slot), "source": slot.reel_source, "since": stamp(slot.reel_since),
-            "observed_at": stamp(slot.observed_at), "printer": slot.printer.name if slot.printer else None,
-        }
+    for pk, placement in reel_placements(reel_ids, plugin).items():
+        info[pk]["placement"] = placement
     for pk in AutoRemainingExclusion.objects.filter(reel_id__in=reel_ids).values_list("reel_id", flat=True):
         info[pk]["auto_remaining"]["reel_excluded"] = True
     parts = excluded_part_ids({reel.part_id for reel in reels if reel.part_id})

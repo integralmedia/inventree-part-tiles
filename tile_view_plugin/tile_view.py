@@ -92,7 +92,7 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
     TITLE = "Part Tile View"
     AUTHOR = "Integral Media Inc."
     DESCRIPTION = "A dedicated gallery view with scalable part images, plus a filament inventory dashboard."
-    VERSION = "2.6.1"
+    VERSION = "2.6.6"
 
     SETTINGS = {
         OPENED_LOCATION: {
@@ -199,6 +199,7 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/reels/open/", self.filament_view("open"), name="filament-open"),
             path("filament/reels/register/", self.filament_view("register"), name="filament-register"),
             path("filament/reels/choices/", self.filament_view("reel-choices"), name="filament-reel-choices"),
+            path("filament/reels/live-remaining/", self.filament_view("live-remaining"), name="filament-live-remaining"),
             path("filament/reels/<str:code>/", self.filament_view("reel"), name="filament-reel"),
             path("filament/reels/<str:code>/retire/", self.filament_view("retire"), name="filament-retire"),
             path("filament/reels/<str:code>/split/", self.filament_view("split"), name="filament-split"),

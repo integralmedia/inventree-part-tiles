@@ -6,6 +6,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from django.conf import settings
+from django.db.models import Exists, OuterRef, Q, Subquery
 from django.db.models.functions import Coalesce
 from django.http import QueryDict
 from django.utils import timezone
@@ -23,7 +24,7 @@ from .models import FilamentReel, LowAlertDismissal, ReelRetirement, RemainingRe
 from . import printers
 from .opened_filament import with_opened_stock
 from .preferences import DASHBOARD_FILTERS, FILTER_KEYS, NEEDS_REVIEW_FILTER, OPENED_FILAMENT_FILTER
-from .reels import alert_state, holds_several, location_name, num, reading_mode, reel_exceptions
+from .reels import alert_state, holds_several, location_name, normalize_code, num, reading_mode, reel_exceptions
 from .scope import comparable, info_parameters, spool_part_ids, unit_key
 
 DEFAULT_DAYS = 90
@@ -216,7 +217,7 @@ class Snapshot:
         self.dismissals = defaultdict(list)
         for dismissal in LowAlertDismissal.objects.filter(reel_id__in=reel_ids).order_by("pk"):
             self.dismissals[dismissal.reel_id].append(dismissal)
-        self.printer = printers.reel_info(self.reels)
+        self.printer = printers.reel_info(self.reels, scope.plugin)
         self.exceptions = {
             reel.pk: reel_exceptions(reel, reel.stock_item, scope.opened_ids, reel.stock_item_id in self.in_stock_ids)
             for reel in self.reels
@@ -326,6 +327,7 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
     member_set = set(members)
     rows = {pk: variant_row(pk, index, snapshot) for pk in members}
     in_stock_total = zero()
+    open_reels = []
     for item in snapshot.items:
         if item.part_id not in member_set:
             continue
@@ -334,6 +336,11 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
         state = snapshot.item_state(item)
         reel = snapshot.reel_by_item.get(item.pk)
         in_stock_total += item.quantity
+        if reel and state in ("opened", "exception"):
+            open_reels.append(reel_payload(
+                reel, scope, available=True, readings=snapshot.readings[reel.pk],
+                dismissals=snapshot.dismissals[reel.pk], printer=snapshot.printer[reel.pk],
+            ))
         row = rows[item.part_id]
         row["in_stock"] += item.quantity
         row[state if state != "exception" else "review"] += item.quantity
@@ -436,6 +443,12 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
         "reorder_cover": any(f["reorder"] for f in forecasts),
         "reorder_minimum": bool(minimum),
         "on_order_changed": any(f["on_order_changed"] for f in forecasts),
+        # Least filament remaining first; reels without a reading count as full.
+        "open_reels": sorted(
+            open_reels,
+            key=lambda r: (float(r["latest_reading"]["percent"]) if r["latest_reading"] else 100.0, r["code"]),
+        ),
+        "unidentified_entries": sum(rows[pk]["unidentified_entries"] for pk in members),
     }
     group["reorder"] = group["reorder_cover"] or group["reorder_minimum"]
     group["needs_review"] = bool(group["exception_reels"] or group["unsplit_entries"])
@@ -692,7 +705,7 @@ def retirement_payload(record):
 def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None, printer=None, history=False):
     item = reel.stock_item
     if printer is None:
-        printer = printers.reel_info([reel])[reel.pk]
+        printer = printers.reel_info([reel], scope.plugin)[reel.pk]
     if available is None:
         available = item is not None and StockItem.objects.filter(StockItem.IN_STOCK_FILTER, pk=item.pk).exists()
     if readings is None:
@@ -750,32 +763,90 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
     return payload
 
 
-def reel_in_scope(reel, scope):
-    if reel.stock_item is not None:
-        return scope.part_in_scope(reel.stock_item.part)
-    return Part.objects.filter(pk=reel.part_pk, category__in=scope.category_ids).exists() or reel.part_id is None
+def scoped_reels(scope):
+    part_ids = Part.objects.filter(category_id__in=scope.category_ids).values("pk")
+    return FilamentReel.objects.filter(
+        Q(stock_item__part_id__in=part_ids)
+        | (Q(stock_item__isnull=True) & (Q(part_pk__in=part_ids) | Q(part__isnull=True)))
+    )
 
 
-def lineage_thumbnail(pk):
-    """Image of the part, or of the nearest template above it (variants often have no image of their own)."""
+def part_lineage(pk):
     chain = []
+    category = ""
     while pk and pk not in chain:
+        row = Part.objects.filter(pk=pk).values_list("variant_of_id", "category__name").first()
+        if row is None:
+            break
         chain.append(pk)
-        pk = Part.objects.filter(pk=pk).values_list("variant_of_id", flat=True).first()
+        pk, name = row
+        category = category or name
+    return chain, category or ""
+
+
+def lineage_thumbnail(pk, *, chain=None):
+    """Image of the part, or of the nearest template above it (variants often have no image of their own)."""
+    if chain is None:
+        chain, _ = part_lineage(pk)
     images = thumbnails(chain) if chain else {}
     return next((images[pk] for pk in chain if pk in images), None)
 
 
-def lookup(scope, code):
-    from .reels import normalize_code
+def reel_filament(chain, category):
+    """Prefer the reel's variant parameters, inheriting missing values from its templates."""
+    parameters = info_parameters(chain)
+    info = {"type": category}
+    for pk in chain:
+        for key, value in parameters.get(pk, {}).items():
+            info.setdefault(key, value)
+    return info
 
+
+def lookup(scope, code):
     canonical = normalize_code(code)
-    reel = FilamentReel.objects.select_related("stock_item__part", "stock_item__location").filter(code=canonical).first() if canonical else None
-    if reel is None or not reel_in_scope(reel, scope):
+    reel = scoped_reels(scope).select_related("stock_item__part", "stock_item__location").filter(code=canonical).first()
+    if reel is None:
         raise NotFound("No filament reel has that ID.")
     payload = reel_payload(reel, scope, history=True)
-    payload["thumbnail"] = lineage_thumbnail(reel.part_pk)
+    chain, category = part_lineage(reel.part_pk)
+    payload["thumbnail"] = lineage_thumbnail(reel.part_pk, chain=chain)
+    payload["filament"] = reel_filament(chain, category)
     return payload
+
+
+def live_remaining(scope, codes):
+    """Current estimates and slot observations, without looking up reel history or part descriptors."""
+    latest = RemainingReading.objects.filter(reel_id=OuterRef("pk")).order_by("-pk")
+    dismissal = LowAlertDismissal.objects.filter(reel_id=OuterRef("pk")).order_by("-pk")
+    retirement = ReelRetirement.objects.filter(reel_id=OuterRef("pk"), reversal__isnull=True).order_by("-retired_at", "-pk")
+    # The first reading below the dismissed fraction is also lower than the preceding reading.
+    fell_after_dismissal = RemainingReading.objects.filter(
+        reel_id=OuterRef("pk"), pk__gt=OuterRef("dismissed_reading"), fraction__lt=OuterRef("dismissed_fraction"),
+    )
+    reels = list(scoped_reels(scope).filter(code__in=codes).annotate(
+        latest_reading_id=Subquery(latest.values("pk")[:1]),
+        dismissed_reading=Subquery(dismissal.values("reading_id")[:1]),
+        dismissed_fraction=Subquery(dismissal.values("fraction")[:1]),
+        reopened=Exists(fell_after_dismissal),
+        retirement_reason=Subquery(retirement.values("reason")[:1]),
+    ))
+    readings = RemainingReading.objects.in_bulk({r.latest_reading_id for r in reels if r.latest_reading_id})
+    placements = printers.reel_placements([r.pk for r in reels], scope.plugin)
+    result = {}
+    threshold = Decimal(scope.low_percent) / 100
+    for reel in reels:
+        reading = readings.get(reel.latest_reading_id)
+        active = reel.status == FilamentReel.Status.ACTIVE
+        result[reel.code] = {
+            "status": reel.status,
+            "latest_reading": reading_payload(reading),
+            "low": bool(active and reading and reading.fraction <= threshold and (
+                reel.dismissed_reading is None or reel.reopened
+            )),
+            "consumed": reel.status == FilamentReel.Status.RETIRED and reel.retirement_reason == ReelRetirement.Reason.CONSUMED,
+            "placement": placements.get(reel.pk),
+        }
+    return result
 
 
 def group_detail(scope, head):
@@ -830,6 +901,7 @@ def group_detail(scope, head):
         for reel in snapshot.reels if reel.stock_item_id not in snapshot.in_stock_ids
     ]
     history = ReelRetirement.objects.filter(part_pk__in=members).select_related("reel", "reversal").order_by("-retired_at", "-pk")
+
     return {
         "head": head,
         "name": index.parts[head]["name"],
@@ -914,7 +986,7 @@ def reel_choices(scope):
     by_item = {item.pk: item for item in items}
     reels = list(FilamentReel.objects.filter(status=FilamentReel.Status.ACTIVE, stock_item_id__in=by_item).order_by("code"))
     reeled = {reel.stock_item_id for reel in reels}
-    info = printers.reel_info(reels)
+    info = printers.reel_info(reels, scope.plugin)
     latest = {}
     for reading in RemainingReading.objects.filter(reel_id__in=[reel.pk for reel in reels]).order_by("pk"):
         latest[reading.reel_id] = reading

@@ -258,6 +258,8 @@ Stock is classified by location: anything under **Opened filament location** is 
 
 Every opened spool or refill gets a 4-character reel ID such as `M2SX` or `8AG3`. The ID identifies one load of filament, not the physical spool. Once the load is depleted, retire its ID. When you mount a new refill on the empty spool, label it with the new load's ID. IDs use `A–Z` and `2–9`, leaving out `I`, `O`, `0` and `1`, and are never reused.
 
+Hover over a reel ID pill or focus it with the keyboard to see the filament type, colour, brand, InvenTree location, and a bar showing the percentage remaining. Visible reel bars refresh about every five seconds from the latest saved estimate. The bar animates when a fresh printer observation confirms the reel is loaded (not necessarily printing). An assigned slot without a fresh observation is labelled separately. Fully consumed reels show 0% left; reels without an estimate say so. Clicking a reel ID in a stock list or printer slot still opens its details and history.
+
 Select a variant and press **Open spool** or **Open refill** next to a sealed stock entry. The dialog asks for:
 
 1. Which package to open (already selected when the variant has only one sealed package).

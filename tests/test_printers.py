@@ -14,7 +14,8 @@ from stock.models import StockItem
 from tile_view_plugin import dashboard, printers, reels
 from tile_view_plugin.scope import FilamentScope
 from tile_view_plugin.api import (
-    CollectorConfigView, CollectorObservationView, OpenView, PrintersView, ReelChoicesView, RegisterView, SlotUpdateView,
+    CollectorConfigView, CollectorObservationView, LiveRemainingView, OpenView, PrintersView, ReelChoicesView, RegisterView,
+    SlotUpdateView,
 )
 from tile_view_plugin.models import (
     AmsAttachment,
@@ -169,6 +170,56 @@ class CollectorTrustTests(PrinterBase):
 
 
 class IngestTests(PrinterBase):
+    def test_live_remaining_tracks_saved_estimates_and_fresh_slot_placement(self):
+        reel = self.reel()
+        other = self.reel()
+        self.link(reel)
+
+        def view():
+            response = self.api(LiveRemainingView, data={"codes": f"{reel.code.lower()},{other.code}"})
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertNotIn("history", response.data[reel.code])
+            self.assertIsNone(response.data[other.code]["placement"])
+            return response.data[reel.code]
+
+        self.assertIsNone(view()["placement"])
+        self.ingest(slots=[self.tray(remain=80)])
+        loaded = view()
+        self.assertEqual(loaded["latest_reading"]["percent"], "80")
+        self.assertTrue(loaded["placement"]["seen"])
+        self.assertEqual(loaded["placement"]["label"], "X1C \u203a AMS 1 slot 1")
+        self.ingest(slots=[self.tray(remain=75)])
+        self.assertEqual(view()["latest_reading"]["percent"], "75")
+
+        with mock.patch.object(printers.timezone, "now", return_value=self.clock + timedelta(hours=1)):
+            stale = view()
+        self.assertFalse(stale["placement"]["seen"])
+        self.assertEqual(stale["latest_reading"]["percent"], "75")
+
+        self.ingest(slots=[self.tray(present=False)])
+        removed = view()
+        self.assertIsNone(removed["placement"])
+        self.assertEqual(removed["latest_reading"]["percent"], "75")
+
+    def test_live_remaining_preserves_low_alert_dismissals_and_consumed_retirements(self):
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray(remain=15)])
+
+        def view():
+            return self.api(LiveRemainingView, data={"codes": reel.code}).data[reel.code]
+
+        self.assertTrue(view()["low"])
+        reels.dismiss_alert(self.scope, self.user, code=reel.code)
+        self.ingest(slots=[self.tray(remain=18)])
+        self.assertFalse(view()["low"])
+        self.ingest(slots=[self.tray(remain=14)])
+        self.assertTrue(view()["low"])
+
+        self.retire(reel)
+        self.assertTrue(view()["consumed"])
+        self.assertFalse(view()["low"])
+
     def test_linked_tag_places_reel_and_saves_estimates_only_on_change(self):
         reel = self.reel()
         quantity = reel.stock_item.quantity

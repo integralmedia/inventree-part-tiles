@@ -113,6 +113,18 @@ class LookupView(FilamentView):
         return Response(dashboard.lookup(self.scope(), code))
 
 
+class LiveRemainingView(FilamentView):
+    def get(self, request):
+        self.check_view(request)
+        raw = request.query_params.get("codes", "").split(",")
+        if len(raw) > 100 or not all(raw):
+            raise ValidationError({"codes": "Supply 1 to 100 comma-separated reel IDs."})
+        codes = {reels.normalize_code(code) for code in raw}
+        if None in codes:
+            raise ValidationError({"codes": "Use valid four-character reel IDs."})
+        return Response(dashboard.live_remaining(self.scope(), codes), headers={"Cache-Control": "no-store"})
+
+
 def placement_target(data):
     """The optional printer tag or slot a new reel is placed in, in the same request that creates it."""
     tag = data.get("tag")
@@ -430,6 +442,7 @@ VIEWS = {
     "one-package": OnePackageView,
     "reel": LookupView,
     "reel-choices": ReelChoicesView,
+    "live-remaining": LiveRemainingView,
     "retire": RetireView,
     "remaining": RemainingView,
     "dismiss": DismissView,

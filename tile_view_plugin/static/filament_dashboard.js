@@ -263,10 +263,28 @@ function fdThumb(src, alt, size = '') {
   return wrap;
 }
 
-function fdCode(code, { size = '' } = {}) {
-  const chip = fdEl('span', `fd-code ${size}`.trim(), code);
-  chip.setAttribute('aria-label', `Reel ID ${code.split('').join(' ')}`);
-  return chip;
+function fdReelPill(reel, { size = '', onClick, action = 'Show', within } = {}) {
+  const { code } = reel;
+  const pill = within
+    ? fdEl('span', `fd-code ${size}`.trim(), code)
+    : fdButton(code, null, { variant: `fd-code ${size}`.trim(), aria: `${onClick ? action : 'Summarize'} reel ${code}` });
+  const trigger = within || pill;
+  const show = () => fdReelPopover.schedule(pill, trigger, reel);
+  pill.addEventListener('mouseenter', show);
+  pill.addEventListener('mouseleave', () => fdReelPopover.scheduleHide(pill));
+  trigger.addEventListener('focus', show);
+  trigger.addEventListener('blur', () => fdReelPopover.scheduleHide(pill));
+  trigger.addEventListener('click', event => {
+    if (within || onClick) {
+      fdReelPopover.hide();
+      onClick?.(event);
+    } else if (fdReelPopover.anchor === pill) {
+      fdReelPopover.hide();
+    } else {
+      fdReelPopover.show(pill, trigger, reel);
+    }
+  });
+  return pill;
 }
 
 function fdKindLabel(kind) {
@@ -344,17 +362,253 @@ function fdRemainingPercent(reel) {
   return reel.latest_reading ? Number(reel.latest_reading.percent) : 100;
 }
 
-function fdMeter(percent, tone = '') {
-  const meter = fdEl('div', `fd-meter ${tone}`.trim());
-  meter.setAttribute('role', 'meter');
+const FD_REMAINING_REFRESH_MS = 5000;
+const fdRemainingWidgets = new Map();
+let fdRemainingTimer = null;
+
+function fdScheduleRemainingRefresh() {
+  if (fdRemainingTimer === null) fdRemainingTimer = setTimeout(fdRefreshRemaining, FD_REMAINING_REFRESH_MS);
+}
+
+async function fdRefreshRemaining() {
+  const visible = new Map();
+  for (const [element, widget] of fdRemainingWidgets) {
+    if (!element.isConnected) {
+      fdRemainingWidgets.delete(element);
+    } else if (!document.hidden) {
+      const rect = element.getBoundingClientRect();
+      if (rect.height && rect.width && rect.bottom > 0 && rect.top < window.innerHeight) {
+        if (!visible.has(widget.code)) visible.set(widget.code, []);
+        visible.get(widget.code).push(widget);
+      }
+    }
+  }
+  const codes = [...visible.keys()];
+  try {
+    for (let offset = 0; offset < codes.length; offset += 100) {
+      const batch = codes.slice(offset, offset + 100);
+      const params = new URLSearchParams({ codes: batch.join(',') });
+      try {
+        const data = await fdFetch(`${FD_API}reels/live-remaining/?${params}`);
+        for (const code of batch) for (const widget of visible.get(code)) widget.update(data[code]);
+      } catch (error) {
+        console.error('[FilamentDashboard] Could not refresh remaining filament:', error);
+        for (const code of batch) for (const widget of visible.get(code)) widget.update(null);
+      }
+    }
+  } finally {
+    fdRemainingTimer = null;
+    if (fdRemainingWidgets.size) fdScheduleRemainingRefresh();
+  }
+}
+
+function fdRemainingFilament(initial, { code, compact = false, nominal } = {}) {
+  const widget = fdEl('div', 'fd-remaining-filament');
+  const meter = fdEl('div', 'fd-meter');
   meter.setAttribute('aria-valuemin', '0');
   meter.setAttribute('aria-valuemax', '100');
-  meter.setAttribute('aria-valuenow', String(Math.round(percent)));
-  const fill = fdEl('div', 'fd-meter-fill');
-  fill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
-  meter.appendChild(fill);
-  return meter;
+  meter.setAttribute('aria-label', 'Filament remaining');
+  const fill = meter.appendChild(fdEl('div', 'fd-meter-fill'));
+  const amount = fdEl('div', 'fd-remaining-amount');
+  const slot = fdEl('div', 'fd-remaining-slot fd-dim');
+  widget.append(meter, amount, slot);
+
+  let state = initial;
+  function update(next) {
+    if (next) state = next;
+    const { status, consumed, latest_reading: reading, placement, low } = state;
+    const loaded = Boolean(next && status === 'active' && placement?.seen);
+    const percent = consumed ? 0 : reading?.percent;
+    const known = percent != null && Number.isFinite(Number(percent));
+    const left = known ? Math.max(0, Math.min(100, Number(percent))) : null;
+    meter.classList.toggle('fd-meter-loaded', loaded);
+    meter.classList.toggle('fd-meter-low', Boolean(low));
+    meter.classList.toggle('fd-meter-no-fill', !left);
+    meter.hidden = !known && !loaded;
+    fill.style.width = `${left ?? 0}%`;
+    if (known) {
+      meter.setAttribute('role', 'meter');
+      meter.setAttribute('aria-valuenow', String(left));
+    } else {
+      meter.removeAttribute('role');
+      meter.removeAttribute('aria-valuenow');
+    }
+    amount.classList.toggle('fd-text-yellow', Boolean(low));
+    const kg = known && !consumed && reading.mode === 'kg' ? ` \u00b7 ${fdQty(reading.value, 'kg')}` : '';
+    const estimate = !consumed && reading?.source === 'printer' ? ' \u00b7 printer estimate' : '';
+    amount.textContent = known
+      ? `${status !== 'active' && !consumed ? 'Last estimate: ' : ''}${fdNumber(left, 1)}% left${kg}${estimate}`
+      : `${nominal ? `${nominal} \u00b7 ` : ''}No remaining estimate`;
+    amount.title = !consumed && reading?.recorded_at
+      ? `${reading.slot || (reading.source === 'printer' ? 'Printer estimate' : 'Recorded estimate')} \u00b7 ${fdDate(reading.observed_at || reading.recorded_at, true)}`
+      : '';
+    slot.hidden = Boolean(next && status !== 'active' && !placement);
+    slot.textContent = !next ? 'Live update unavailable' : loaded
+      ? (compact ? 'Seen in printer slot' : `Printer slot: ${placement.label} (seen)`)
+      : placement ? (compact ? 'Assigned, not currently seen' : `Printer slot: ${placement.label} (not currently seen)`)
+      : 'Not seen in a printer slot';
+    slot.title = placement?.label || '';
+  }
+  update(initial);
+  if (code) {
+    fdRemainingWidgets.set(widget, { code, update });
+    fdScheduleRemainingRefresh();
+  }
+  return widget;
 }
+
+function fdReelRemaining(reel, options) {
+  return fdRemainingFilament({
+    status: reel.status,
+    consumed: reel.status === 'retired' && reel.retirements?.find(record => !record.reversal)?.counts_as_usage,
+    latest_reading: reel.latest_reading,
+    placement: reel.printer?.placement,
+    low: reel.alert === 'open',
+  }, { code: reel.code, ...options });
+}
+
+const fdReelRequests = new Map();
+
+function fdFetchReel(code) {
+  if (!fdReelRequests.has(code)) {
+    const request = fdFetch(`${FD_API}reels/${encodeURIComponent(code)}/`).finally(() => fdReelRequests.delete(code));
+    fdReelRequests.set(code, request);
+  }
+  return fdReelRequests.get(code);
+}
+
+function fdReelSummary(reel) {
+  const box = fdEl('div', 'fd-reel-pop-body');
+  const { type, colour, hex, brand } = reel.filament;
+  box.appendChild(fdEl('strong', '', reel.part.name));
+  const details = fdEl('dl', 'fd-reel-pop-details');
+  const detail = (label, text, swatch) => {
+    const value = fdEl('dd', '', text);
+    if (swatch) value.prepend(swatch);
+    details.append(fdEl('dt', 'fd-dim', label), value);
+  };
+  detail('Type', type || 'Not recorded');
+  detail('Colour', colour || hex || 'Not recorded', fdColourSwatch(hex));
+  if (brand) detail('Brand', brand);
+  detail('Reel', `${fdKindLabel(reel.kind)} \u00b7 ${reel.status_label}`);
+  const location = reel.stock?.location || reel.location;
+  if (location) detail('Location', location);
+  box.appendChild(details);
+  box.appendChild(fdReelRemaining(reel));
+  return box;
+}
+
+function fdPlacePopover(el, anchor, beside = false) {
+  const rect = anchor.getBoundingClientRect();
+  const gap = 6;
+  const width = el.offsetWidth;
+  const height = el.offsetHeight;
+  if (beside) {
+    const right = rect.right + gap;
+    const left = rect.left - gap - width;
+    if (right + width <= window.innerWidth - 8 || left >= 8) {
+      el.style.left = `${right + width <= window.innerWidth - 8 ? right : left}px`;
+      el.style.top = `${Math.max(8, Math.min(rect.top, window.innerHeight - height - 8))}px`;
+      return;
+    }
+  }
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+  const below = rect.bottom + gap + height <= window.innerHeight - 8 || rect.top - gap - height < 8;
+  el.style.left = `${left}px`;
+  el.style.top = `${below ? Math.max(8, Math.min(rect.bottom + gap, window.innerHeight - height - 8)) : rect.top - gap - height}px`;
+}
+
+const fdReelPopover = {
+  anchor: null,
+  pending: null,
+  controller: null,
+  showTimer: null,
+  hideTimer: null,
+
+  schedule(anchor, trigger, reel) {
+    clearTimeout(this.hideTimer);
+    if (this.anchor === anchor || this.pending === anchor) return;
+    this.hide();
+    this.pending = anchor;
+    this.showTimer = setTimeout(() => this.show(anchor, trigger, reel), 250);
+  },
+
+  scheduleHide(anchor) {
+    if (this.pending === anchor && !anchor.matches(':hover, :focus-visible')) {
+      clearTimeout(this.showTimer);
+      this.pending = null;
+    }
+    if (this.anchor !== anchor) return;
+    clearTimeout(this.hideTimer);
+    this.hideTimer = setTimeout(() => {
+      if (!anchor.matches(':hover') && !this.trigger.matches(':focus-visible')) this.hide();
+    }, 150);
+  },
+
+  async show(anchor, trigger, reel) {
+    if (this.anchor === anchor || !anchor.isConnected) return;
+    this.hide();
+    this.anchor = anchor;
+    this.trigger = trigger;
+    const el = fdEl('div', 'fd-reel-pop');
+    el.id = 'fd-reel-pop';
+    el.setAttribute('role', 'tooltip');
+    this.controller = new AbortController();
+    const { signal } = this.controller;
+    trigger.setAttribute('aria-describedby', el.id);
+    (anchor.closest('.fd-slot-pop, dialog') || document.body).appendChild(el);
+    if (typeof el.showPopover === 'function') {
+      el.popover = 'manual';
+      el.showPopover();
+    }
+    el.addEventListener('mouseenter', () => clearTimeout(this.hideTimer), { signal });
+    el.addEventListener('mouseleave', () => this.scheduleHide(anchor), { signal });
+    document.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.hide();
+    }, { capture: true, signal });
+    document.addEventListener('pointerdown', event => {
+      if (!trigger.contains(event.target) && !el.contains(event.target)) this.hide();
+    }, { signal });
+    window.addEventListener('scroll', event => {
+      if (!el.contains(event.target)) this.hide();
+    }, { capture: true, signal });
+    window.addEventListener('resize', () => this.hide(), { signal });
+    signal.addEventListener('abort', () => {
+      trigger.removeAttribute('aria-describedby');
+      el.remove();
+    }, { once: true });
+
+    try {
+      if (!reel.filament) {
+        el.appendChild(fdEl('div', 'fd-dim', 'Loading reel summary\u2026'));
+        fdPlacePopover(el, anchor, true);
+        reel = await fdFetchReel(reel.code);
+      }
+      if (signal.aborted) return;
+      if (!anchor.isConnected) { this.hide(); return; }
+      el.replaceChildren(fdReelSummary(reel));
+    } catch (error) {
+      if (signal.aborted) return;
+      if (!anchor.isConnected) { this.hide(); return; }
+      el.replaceChildren(fdEl('div', 'fd-text-red', `Could not load reel summary: ${error.message}`));
+    }
+    fdPlacePopover(el, anchor, true);
+  },
+
+  hide() {
+    clearTimeout(this.showTimer);
+    clearTimeout(this.hideTimer);
+    this.controller?.abort();
+    this.anchor = this.trigger = this.pending = this.controller = null;
+  },
+
+  hideWithin(container) {
+    if (container.contains(this.anchor) || container.contains(this.pending)) this.hide();
+  },
+};
 
 // ── Modal ────────────────────────────────────────────────────────────────────
 
@@ -386,6 +640,7 @@ function fdModal({ title, subtitle, thumbnail, width = 560, onClose } = {}) {
     if (event.target === dialog) dialog.close();
   });
   dialog.addEventListener('close', () => {
+    fdReelPopover.hideWithin(dialog);
     dialog.remove();
     onClose?.();
   });
@@ -539,13 +794,13 @@ function fdErrorBox() {
 }
 
 /** Success screen: the new reel ID, big and copyable, with what to do next. */
-function fdShowCode(modal, code, message, extraButtons = []) {
+function fdShowCode(modal, reel, message, extraButtons = []) {
   const success = fdEl('div', 'fd-success');
   success.appendChild(fdEl('div', 'fd-success-icon')).appendChild(fdIcon('check', 28));
   success.appendChild(fdEl('div', 'fd-success-label', 'Reel ID'));
-  success.appendChild(fdCode(code, { size: 'fd-code-xl' }));
+  success.appendChild(fdReelPill(reel, { size: 'fd-code-xl' }));
   success.appendChild(fdEl('p', 'fd-success-text', message));
-  const copy = fdButton('Copy ID', event => fdCopy(code, event.currentTarget), { variant: 'fd-btn-subtle' });
+  const copy = fdButton('Copy ID', event => fdCopy(reel.code, event.currentTarget), { variant: 'fd-btn-subtle' });
   success.appendChild(copy);
   modal.body.replaceChildren(success);
   const done = fdButton('Done', () => modal.close(), { variant: 'fd-btn-primary' });
@@ -610,6 +865,176 @@ function fdLikely(suggestions) {
   return line;
 }
 
+const FD_SLOT_STATES = {
+  linked: ['Linked', 'fd-badge-green', 'The tag is linked to a reel ID.'],
+  manual: ['Manual', 'fd-badge-blue', 'Assigned by hand because the spool has no readable tag.'],
+  unlinked: ['Unlinked tag', 'fd-badge-yellow', 'Link this tag to the reel ID written on the spool.'],
+  no_identity: ['No tag', 'fd-badge-variant', 'No Bambu RFID was read. Assign the reel by hand.'],
+  conflict: ['Tag in two slots', 'fd-badge-red', 'The same tag is reported in more than one slot.'],
+  retired_conflict: ['Retired reel', 'fd-badge-orange', 'This tag is linked to a reel that is no longer active.'],
+  empty: ['Empty', 'fd-badge-variant'],
+  stale: ['Not current', 'fd-badge-variant', 'The printer has not reported this slot recently.'],
+  unknown: ['Unknown', 'fd-badge-variant', 'Waiting for the printer to report this slot.'],
+  excluded: ['Not tracked', 'fd-badge-variant', 'Staff excluded this slot from tracking.'],
+};
+
+function fdSlotStateBadge(slot) {
+  const [label, tone, help] = FD_SLOT_STATES[slot.state] || [slot.state, 'fd-badge-variant'];
+  return fdBadge(label, tone, help);
+}
+
+// One printer overview request serves every slot-link hover for a short while.
+const FD_PRINTERS_TTL = 15000;
+let fdPrintersCache = null;
+
+function fdPrinterOverview() {
+  if (fdPrintersCache && Date.now() - fdPrintersCache.at < FD_PRINTERS_TTL) return fdPrintersCache.promise;
+  const promise = fdFetch(`${FD_API}printers/`).catch(error => {
+    if (fdPrintersCache?.promise === promise) fdPrintersCache = null;
+    throw error;
+  });
+  fdPrintersCache = { at: Date.now(), promise };
+  return promise;
+}
+
+function fdRememberPrinters(data) {
+  fdPrintersCache = { at: Date.now(), promise: Promise.resolve(data) };
+}
+
+function fdFindSlot(data, pk) {
+  for (const printer of data?.printers || []) {
+    for (const unit of printer.ams) {
+      const slot = unit.slots.find(candidate => candidate.pk === pk);
+      if (slot) return { printer, unit, slot };
+    }
+    const slot = printer.external.find(candidate => candidate.pk === pk);
+    if (slot) return { printer, unit: null, slot };
+  }
+  return null;
+}
+
+/** Hover card listing every slot of the printer that holds a placement; one is open at a time. */
+const fdSlotPopover = {
+  el: null,
+  anchor: null,
+  showTimer: null,
+  hideTimer: null,
+
+  /** actions: { statusBadge(printer), showReel(code) } supplied by the dashboard. */
+  schedule(anchor, placement, actions) {
+    clearTimeout(this.hideTimer);
+    if (this.anchor === anchor) return;
+    clearTimeout(this.showTimer);
+    this.showTimer = setTimeout(() => this.show(anchor, placement, actions), 250);
+  },
+
+  scheduleHide() {
+    clearTimeout(this.showTimer);
+    clearTimeout(this.hideTimer);
+    this.hideTimer = setTimeout(() => this.hide(), 150);
+  },
+
+  ensure() {
+    if (this.el) return this.el;
+    const el = fdEl('div', 'fd-slot-pop');
+    el.setAttribute('role', 'tooltip');
+    el.id = 'fd-slot-pop';
+    if ('popover' in el) el.popover = 'manual';
+    el.addEventListener('mouseenter', () => clearTimeout(this.hideTimer));
+    el.addEventListener('mouseleave', () => this.scheduleHide());
+    this.onKey = event => { if (event.key === 'Escape') this.hide(); };
+    this.onScroll = event => { if (!el.contains(event.target)) this.hide(); };
+    this.el = el;
+    return el;
+  },
+
+  async show(anchor, placement, actions) {
+    if (!anchor.isConnected) return;
+    const el = this.ensure();
+    this.hide();
+    this.anchor = anchor;
+    anchor.setAttribute('aria-describedby', el.id);
+    el.replaceChildren(fdEl('div', 'fd-dim', 'Loading slots\u2026'));
+    // Stay inside an open modal dialog: everything outside it is inert. The popover top layer keeps it above the dialog.
+    (anchor.closest('dialog') || document.body).appendChild(el);
+    if (el.popover) el.showPopover();
+    this.place();
+    document.addEventListener('keydown', this.onKey);
+    window.addEventListener('scroll', this.onScroll, true);
+    try {
+      const data = await fdPrinterOverview();
+      if (this.anchor !== anchor) return;
+      el.replaceChildren(this.render(data, placement, actions));
+    } catch (error) {
+      if (this.anchor !== anchor) return;
+      el.replaceChildren(fdEl('div', 'fd-text-red', `Could not load printer slots: ${error.message}`));
+    }
+    this.place();
+  },
+
+  hide() {
+    clearTimeout(this.showTimer);
+    clearTimeout(this.hideTimer);
+    this.anchor?.removeAttribute('aria-describedby');
+    this.anchor = null;
+    if (!this.el) return;
+    fdReelPopover.hideWithin(this.el);
+    document.removeEventListener('keydown', this.onKey);
+    window.removeEventListener('scroll', this.onScroll, true);
+    if (this.el.popover && this.el.matches(':popover-open')) this.el.hidePopover();
+    this.el.remove();
+  },
+
+  place() {
+    const { el, anchor } = this;
+    if (!el || !anchor?.isConnected) return;
+    fdPlacePopover(el, anchor);
+  },
+
+  render(data, placement, actions) {
+    const box = fdEl('div', 'fd-slot-pop-body');
+    const found = fdFindSlot(data, placement.slot);
+    if (!found) {
+      box.appendChild(fdEl('div', 'fd-dim', `${placement.label} is no longer reported by a printer.`));
+      return box;
+    }
+    const { printer } = found;
+    const head = fdEl('div', 'fd-slot-pop-head');
+    head.appendChild(fdEl('strong', '', printer.name));
+    head.appendChild(actions.statusBadge(printer));
+    box.appendChild(head);
+    const unitBlock = (title, slots) => {
+      const unit = fdEl('div', 'fd-slot-pop-unit');
+      unit.appendChild(fdEl('div', 'fd-slot-pop-unit-title', title));
+      for (const slot of slots) {
+        const row = fdEl('div', `fd-slot-pop-row${slot.pk === placement.slot ? ' fd-slot-pop-current' : ''}`);
+        const live = slot.present && !['stale', 'unknown', 'excluded'].includes(slot.state);
+        row.appendChild((live && fdColourSwatch(slot.color)) || fdEl('span', 'fd-colour fd-colour-empty'));
+        const name = fdEl('span', 'fd-slot-pop-name', fdSlotName(slot));
+        name.title = slot.label;
+        row.appendChild(name);
+        const reel = slot.reel || (slot.state === 'retired_conflict' ? slot.tag_reel : null);
+        const content = fdEl('div', 'fd-slot-pop-what');
+        if (reel) {
+          content.appendChild(fdReelPill(reel, { onClick: () => { this.hide(); actions.showReel(reel.code); } }));
+        } else if (live) {
+          const material = fdTagMaterial(slot) || 'Unknown filament';
+          content.appendChild(fdEl('span', 'fd-dim fd-slot-pop-material', material)).title = material;
+        }
+        row.appendChild(content);
+        if (live && slot.remain != null && slot.remain >= 0) row.appendChild(fdEl('span', 'fd-dim fd-slot-pop-remain', `${slot.remain}%`));
+        row.appendChild(fdSlotStateBadge(slot));
+        unit.appendChild(row);
+      }
+      box.appendChild(unit);
+    };
+    for (const unit of printer.ams) unitBlock(unit.label, unit.slots);
+    if (printer.external.length) unitBlock('External spool', printer.external);
+    box.appendChild(fdEl('div', 'fd-dim fd-slot-pop-hint', 'Click the link to open this slot in Printers, or a reel ID for its details'));
+    return box;
+  },
+};
+
 function fdFingerprint(hex) {
   return String(hex || '').toUpperCase().match(/.{1,4}/g)?.join(' ') || '';
 }
@@ -646,6 +1071,8 @@ class FilamentDashboard {
   dispose() {
     this.disposed = true;
     this.variantModal?.close();
+    fdReelPopover.hideWithin(this.target);
+    if (this.target.contains(fdSlotPopover.anchor)) fdSlotPopover.hide();
     document.removeEventListener('click', this.closeMenus);
   }
 
@@ -1057,6 +1484,7 @@ class FilamentDashboard {
   }
 
   async afterChange() {
+    fdPrintersCache = null;
     await this.refresh();
   }
 
@@ -1272,85 +1700,27 @@ class FilamentDashboard {
   }
 
   renderVariants(group) {
-    const wrap = fdEl('div', 'fd-variants');
-    const table = fdEl('table', 'fd-vtable');
-    const head = fdEl('tr');
-    for (const label of ['Variant', 'Sealed', 'In use', 'On order', 'Used', 'Last price']) head.appendChild(fdEl('th', '', label));
-    table.appendChild(fdEl('thead')).appendChild(head);
-    const body = fdEl('tbody');
-    const cell = (value, unit, tone = '', label = '') => {
-      const td = fdEl('td', 'fd-vnum');
-      td.dataset.label = label;
-      const zero = !Number(value);
-      td.textContent = zero ? '\u2013' : fdQty(value, unit);
-      if (zero) td.classList.add('fd-dim');
-      else if (tone) td.classList.add(tone);
-      return td;
-    };
-    for (const part of group.parts) {
-      const row = fdEl('tr');
-      const name = fdEl('td', 'fd-vname');
-      const label = fdEl('div', 'fd-vlabel');
-      label.appendChild(fdBadge(fdKindLabel(part.kind), part.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
-      const manage = fdButton(part.name, () => this.showVariant(group, part), {
-        variant: 'fd-vlink', title: `Manage ${part.name}`,
-      });
-      manage.setAttribute('aria-haspopup', 'dialog');
-      manage.dataset.variant = part.pk;
-      label.appendChild(manage);
-      if (Number(part.minimum_stock) > 0 && Number(part.in_stock) < Number(part.minimum_stock)) {
-        label.appendChild(fdBadge('Below min', 'fd-badge-red', `Minimum stock ${fdNumber(part.minimum_stock)}, in stock ${fdNumber(part.in_stock)}`));
+    const wrap = fdEl('section', 'fd-open-reels-section');
+    wrap.appendChild(fdEl('h3', 'fd-section-title', `Open reels${group.open_reels?.length ? ` (${group.open_reels.length})` : ''}`));
+
+    if (group.unidentified_entries) {
+      const warn = fdEl('div', 'fd-reel-warning');
+      warn.appendChild(fdEl('span', '', `\u26a0 ${fdPlural(group.unidentified_entries, 'opened stock entry has', 'opened stock entries have')} no reel ID.`));
+      for (const part of group.parts.filter(p => p.unidentified_entries)) {
+        warn.appendChild(fdButton(`Assign ID \u00b7 ${part.name}`, () => this.showVariant(group, part), {
+          variant: 'fd-btn-sm', title: 'Open this variant to assign reel IDs',
+        }));
       }
-      if (!part.active) label.appendChild(fdBadge('Inactive', 'fd-badge-red'));
-      name.appendChild(label);
-      row.appendChild(name);
-      const sealed = cell(part.sealed, part.unit_bucket, 'fd-vsealed', 'Sealed');
-      if (part.sealed_stock_entries) {
-        const noun = fdKindLabel(part.kind).toLowerCase();
-        if (part.unit_bucket === 'count') {
-          sealed.textContent = `${fdNumber(part.sealed)} ${Number(part.sealed) === 1 ? noun : `${noun}s`}`;
-        } else {
-          sealed.appendChild(fdEl('div', 'fd-dim fd-vnote', fdPlural(part.sealed_stock_entries, 'stock entry', 'stock entries')));
-        }
-      }
-      row.appendChild(sealed);
-      const inUse = fdEl('td', 'fd-vnum');
-      inUse.dataset.label = 'In use';
-      if (part.in_use_loads) {
-        inUse.textContent = `${fdPlural(part.in_use_loads, 'load')} \u00b7 ${fdQty(part.in_use_remaining, part.unit_bucket)} left`;
-        if (part.in_use_nominal) {
-          inUse.appendChild(fdEl('div', 'fd-dim fd-vnote',
-            part.in_use_nominal === part.in_use_loads ? 'Not estimated' : `${part.in_use_nominal} not estimated`));
-        }
-      } else {
-        inUse.appendChild(fdEl('span', 'fd-dim', '0 loads'));
-      }
-      const notes = [
-        part.unidentified_entries && `${part.unidentified_entries} without ID`,
-        part.review_loads && `${part.review_loads} to review`,
-        part.unsplit_entries && `${part.unsplit_entries} unsplit`,
-        Number(part.unlocated) && `${fdQty(part.unlocated, part.unit_bucket)} unlocated`,
-      ].filter(Boolean);
-      if (notes.length) inUse.appendChild(fdEl('div', 'fd-dim fd-vnote', notes.join(' \u00b7 ')));
-      row.appendChild(inUse);
-      row.appendChild(cell(part.on_order, part.unit_bucket, 'fd-vorder', 'On order'));
-      const used = cell(part.used, part.unit_bucket, '', 'Used');
-      if (part.used_reels) used.title = `${fdPlural(part.used_reels, 'reel')} used up in the selected period`;
-      row.appendChild(used);
-      const price = fdEl('td', 'fd-vnum');
-      price.dataset.label = 'Last price';
-      if (part.last_order?.price != null) {
-        price.textContent = fdMoney(part.last_order.price, part.last_order.currency);
-        price.title = `${part.last_order.reference} \u00b7 ${fdDate(part.last_order.date)}`;
-      } else {
-        price.textContent = '\u2013';
-        price.classList.add('fd-dim');
-      }
-      row.appendChild(price);
-      body.appendChild(row);
+      wrap.appendChild(warn);
     }
-    table.appendChild(body);
-    wrap.appendChild(table);
+
+    if (group.open_reels?.length) {
+      const list = fdEl('div', 'fd-open-reels-list');
+      for (const reel of group.open_reels) list.appendChild(this.reelRow(reel));
+      wrap.appendChild(list);
+    } else {
+      wrap.appendChild(fdEl('div', 'fd-dim fd-open-reels-empty', 'No open reels'));
+    }
     return wrap;
   }
 
@@ -1385,17 +1755,13 @@ class FilamentDashboard {
         : `Less than ${cover} days of cover. Reorder.` });
     }
     if (group.exception_reels) {
-      hints.push({ tone: 'fd-hint-orange', text: `${fdPlural(group.exception_reels, 'reel needs', 'reels need')} review (stock changed outside the dashboard, or several packages on one ID). Select its variant.` });
+      hints.push({ tone: 'fd-hint-orange', text: `${fdPlural(group.exception_reels, 'reel needs', 'reels need')} review (stock changed outside the dashboard, or several packages on one ID). Select the reel ID to review it.` });
     }
     if (group.unsplit_entries) {
-      hints.push({ tone: 'fd-hint-orange', text: `${fdPlural(group.unsplit_entries, 'opened stock entry holds', 'opened stock entries hold')} several packages. Select its variant and press Assign ID to split it.` });
+      hints.push({ tone: 'fd-hint-orange', text: `${fdPlural(group.unsplit_entries, 'opened stock entry holds', 'opened stock entries hold')} several packages. Press Assign ID above to split it.` });
     }
     if (group.low_alerts) {
       hints.push({ tone: 'fd-hint-yellow', text: `${fdPlural(group.low_alerts, 'reel is', 'reels are')} almost empty. Retire when finished.` });
-    }
-    const unidentified = group.buckets.reduce((sum, bucket) => sum + bucket.opened.unidentified, 0);
-    if (unidentified) {
-      hints.push({ tone: 'fd-hint-blue', text: `${fdPlural(unidentified, 'opened package has', 'opened packages have')} no reel ID. Select its variant to assign one.` });
     }
     const unlocated = group.buckets.reduce((sum, bucket) => sum + bucket.unlocated.entries, 0);
     if (unlocated) {
@@ -1725,8 +2091,7 @@ class FilamentDashboard {
 
   reelRow(reel) {
     const row = fdEl('div', `fd-item fd-item-reel${reel.exceptions.length ? ' fd-item-warn' : ''}`);
-    const code = fdButton(reel.code, () => this.showReel(reel.code), { variant: 'fd-code fd-code-btn', aria: `Show reel ${reel.code}`, title: 'Reel details and history' });
-    row.appendChild(code);
+    row.appendChild(fdReelPill(reel, { onClick: () => this.showReel(reel.code) }));
     const info = fdEl('div', 'fd-item-info');
     const partPk = reel.part.pk;
     info.appendChild(reel.part.exists ? fdLink(reel.part.name, fdPartUrl(partPk), 'fd-item-title') : fdEl('span', 'fd-item-title', `${reel.part.name} (deleted)`));
@@ -1735,7 +2100,9 @@ class FilamentDashboard {
     meta.appendChild(fdEl('span', '', reel.stock?.location || reel.location || 'No location'));
     meta.appendChild(fdEl('span', 'fd-dim', `opened ${fdDate(reel.registered_at)}`));
     const placement = reel.printer?.placement;
-    meta.appendChild(fdEl('span', 'fd-rfid', placement ? `In ${placement.label}` : (reel.rfid_uuid ? `RFID ${fdTagShort(reel.rfid_uuid)}` : 'RFID not linked')));
+    meta.appendChild(placement
+      ? this.slotLink(placement, { className: 'fd-rfid' })
+      : fdEl('span', 'fd-rfid', reel.rfid_uuid ? `RFID ${fdTagShort(reel.rfid_uuid)}` : 'RFID not linked'));
     info.appendChild(meta);
     if (reel.exceptions.length) {
       info.appendChild(fdEl('div', 'fd-item-warning', reel.exceptions.map(problem => problem.label).join(' \u00b7 ')));
@@ -1743,18 +2110,9 @@ class FilamentDashboard {
     row.appendChild(info);
 
     const remaining = fdEl('div', 'fd-item-remaining');
-    const percent = fdRemainingPercent(reel);
-    const low = reel.alert === 'open';
-    remaining.appendChild(fdMeter(percent, low ? 'fd-meter-low' : ''));
-    const label = reel.latest_reading
-      ? (reel.latest_reading.mode === 'kg' ? `${fdQty(reel.latest_reading.value, 'kg')} left` : `${fdNumber(percent, 0)}% left`)
-      : `${fdQty(reel.stock?.quantity ?? reel.registered_quantity, reel.unit_bucket)} \u00b7 not estimated`;
-    const remainingLabel = fdEl('div', `fd-item-meta${low ? ' fd-text-yellow' : ''}`, label);
-    if (reel.latest_reading?.source === 'printer') {
-      remainingLabel.appendChild(fdIcon('printer', 12));
-      remainingLabel.title = `Printer estimate${reel.latest_reading.slot ? ` from ${reel.latest_reading.slot}` : ''}, ${fdDate(reel.latest_reading.observed_at || reel.latest_reading.recorded_at, true)}`;
-    }
-    remaining.appendChild(remainingLabel);
+    remaining.appendChild(fdReelRemaining(reel, {
+      compact: true, nominal: fdQty(reel.stock?.quantity ?? reel.registered_quantity, reel.unit_bucket),
+    }));
     row.appendChild(remaining);
 
     const actions = fdEl('div', 'fd-item-actions');
@@ -1834,7 +2192,7 @@ class FilamentDashboard {
     for (const record of retirements) {
       const row = fdEl('tr');
       const codeCell = fdEl('td');
-      codeCell.appendChild(fdButton(record.code, () => this.showReel(record.code), { variant: 'fd-code fd-code-btn', aria: `Show reel ${record.code}` }));
+      codeCell.appendChild(fdReelPill(record, { onClick: () => this.showReel(record.code) }));
       codeCell.appendChild(fdEl('div', 'fd-rfid', record.rfid_uuid ? `RFID ${record.rfid_uuid}` : 'RFID not linked'));
       row.appendChild(codeCell);
       const when = fdEl('td');
@@ -1992,7 +2350,7 @@ class FilamentDashboard {
       let message = `Write ${reel.code} on the spool or its label. Use it later to record what\u2019s left and to retire the reel.`;
       if (tag) message = `Write ${reel.code} on the spool or its label. Tag ${fdTagShort(tag.identifier)} is linked to it, so the printer keeps its slot and remaining estimate up to date.`;
       else if (slot) message = `Write ${reel.code} on the spool or its label. It is assigned to ${slot.label} until you clear it or the printer reports the slot empty.`;
-      fdShowCode(modal, reel.code, message,
+      fdShowCode(modal, reel, message,
         more ? [fdButton('Open another', () => { modal.close(); this.openReel(head, null, partPk); }, { variant: 'fd-btn-subtle' })] : []);
       options.onDone?.(reel);
       this.afterChange();
@@ -2126,7 +2484,7 @@ class FilamentDashboard {
       if (created.length === 1) {
         const reel = created[0];
         modal.setTitle('Reel ID assigned', `${reel.part.name} \u00b7 ${fdKindLabel(reel.kind)}`);
-        fdShowCode(modal, reel.code, slot
+        fdShowCode(modal, reel, slot
           ? `Write ${reel.code} on the spool or its label. It is assigned to ${slot.label}.`
           : `Write ${reel.code} on the spool or its label.${reel.stock && reel.stock.pk !== stock.pk ? ` It is now stock #${reel.stock.pk}.` : ''}`, again);
       } else {
@@ -2137,7 +2495,7 @@ class FilamentDashboard {
         const list = fdEl('div', 'fd-code-list');
         for (const reel of created) {
           const line = fdEl('div', 'fd-code-line');
-          line.appendChild(fdCode(reel.code, { size: 'fd-code-lg' }));
+          line.appendChild(fdReelPill(reel, { size: 'fd-code-lg' }));
           line.appendChild(fdEl('span', 'fd-dim', `Stock #${reel.stock?.pk} \u00b7 ${reel.stock?.location || ''}`));
           line.appendChild(fdButton('Copy', event => fdCopy(reel.code, event.currentTarget), { variant: 'fd-btn-subtle fd-btn-sm' }));
           list.appendChild(line);
@@ -2224,7 +2582,7 @@ class FilamentDashboard {
   reelModal(reel, title, width) {
     const modal = fdModal({ title, subtitle: `${reel.part.name} \u00b7 ${fdKindLabel(reel.kind)}`, width });
     const ident = fdEl('div', 'fd-recap');
-    ident.appendChild(fdCode(reel.code));
+    ident.appendChild(fdReelPill(reel));
     ident.appendChild(fdEl('span', '', reel.stock ? fdQty(reel.stock.quantity, reel.unit_bucket) : 'No stock'));
     ident.appendChild(fdEl('span', 'fd-dim', reel.stock?.location || reel.location || 'No location'));
     modal.body.appendChild(ident);
@@ -2369,8 +2727,9 @@ class FilamentDashboard {
   }
 
   async reverseRetirement(record, onDone) {
-    const modal = fdModal({ title: 'Reverse retirement', subtitle: `${record.part.name} \u00b7 ${record.code}` });
+    const modal = fdModal({ title: 'Reverse retirement', subtitle: record.part.name });
     const form = fdEl('form', 'fd-form');
+    form.appendChild(fdEl('div')).appendChild(fdReelPill(record));
     form.appendChild(fdEl('p', 'fd-intro', record.stock_exists
       ? `Adds ${fdQty(record.quantity, record.unit)} back to stock #${record.stock_item} and reactivates reel ${record.code}.`
       : `The original stock entry was deleted, so a new entry with ${fdQty(record.quantity, record.unit)} is created for reel ${record.code}.`));
@@ -2410,7 +2769,7 @@ class FilamentDashboard {
     modal.setFooter(fdButton('Close', () => modal.close(), { variant: 'fd-btn-subtle' }));
     let reel;
     try {
-      reel = await fdFetch(`${FD_API}reels/${encodeURIComponent(code)}/`);
+      reel = await fdFetchReel(code);
     } catch (error) {
       modal.setTitle(`Reel ${code}`, '');
       const hint = /[IO01]/i.test(code) ? ' Reel IDs never contain I, O, 0 or 1.' : ' Check the label and try again.';
@@ -2424,14 +2783,14 @@ class FilamentDashboard {
       return;
     }
     modal.dialog.querySelector('.fd-modal-header .fd-thumb')?.replaceWith(fdThumb(reel.thumbnail, reel.part.name, 'fd-thumb-sm'));
-    modal.setTitle(`Reel ${reel.code}`, reel.part.name);
+    modal.setTitle('Reel details', reel.part.name);
     this.renderReelDetails(reel, modal);
   }
 
   renderReelDetails(reel, modal) {
     const body = fdEl('div', 'fd-reel-details');
     const hero = fdEl('div', 'fd-hero');
-    hero.appendChild(fdCode(reel.code, { size: 'fd-code-lg' }));
+    hero.appendChild(fdReelPill(reel, { size: 'fd-code-lg' }));
     const heroInfo = fdEl('div', 'fd-hero-info');
     const status = fdEl('div', 'fd-pills fd-pills-left');
     const statusTone = { active: 'fd-badge-green', retired: 'fd-badge-variant', voided: 'fd-badge-red' }[reel.status] || 'fd-badge-variant';
@@ -2440,15 +2799,7 @@ class FilamentDashboard {
     if (reel.alert === 'open') status.appendChild(fdBadge('Almost empty', 'fd-badge-yellow'));
     if (reel.exceptions.length) status.appendChild(fdBadge('Needs review', 'fd-badge-orange'));
     heroInfo.appendChild(status);
-    if (reel.status === 'active') {
-      const percent = fdRemainingPercent(reel);
-      heroInfo.appendChild(fdMeter(percent, reel.alert === 'open' ? 'fd-meter-low' : ''));
-      heroInfo.appendChild(fdEl('div', 'fd-dim', reel.latest_reading
-        ? `${reel.latest_reading.mode === 'kg' ? fdQty(reel.latest_reading.value, 'kg') : `${fdNumber(percent, 0)}%`} left \u00b7 ${reel.latest_reading.source === 'printer'
-          ? `printer estimate${reel.latest_reading.slot ? ` from ${reel.latest_reading.slot}` : ''} ${fdDate(reel.latest_reading.observed_at || reel.latest_reading.recorded_at, true)}`
-          : `estimated ${fdDate(reel.latest_reading.recorded_at)}`}`
-        : 'No remaining estimate yet'));
-    }
+    heroInfo.appendChild(fdReelRemaining(reel));
     hero.appendChild(heroInfo);
     hero.appendChild(fdButton('Copy ID', event => fdCopy(reel.code, event.currentTarget), { variant: 'fd-btn-subtle fd-btn-sm' }));
     body.appendChild(hero);
@@ -2496,7 +2847,12 @@ class FilamentDashboard {
     const reopen = async () => { modal.close(); await this.showReel(reel.code); };
     const placement = printerInfo.placement;
     fact('Printer slot', placement
-      ? `${placement.label} \u00b7 ${placement.source === 'manual' ? 'assigned by hand' : 'read from tag'} ${fdDate(placement.since, true)}`
+      ? (() => {
+        const span = fdEl('span');
+        span.appendChild(this.slotLink(placement, { prefix: '' }));
+        span.appendChild(document.createTextNode(` \u00b7 ${placement.source === 'manual' ? 'assigned by hand' : 'read from tag'} ${fdDate(placement.since, true)}`));
+        return span;
+      })()
       : 'Not in a printer');
     const tags = fdEl('div', 'fd-tag-list');
     for (const tag of printerInfo.tags) {
@@ -2575,7 +2931,7 @@ class FilamentDashboard {
   // ── Printers ───────────────────────────────────────────────────────────────
 
   /** Live AMS slots and unlinked tags for everyone; collector trust and printer registry for staff. */
-  async showPrinters(initialTab = 'live') {
+  async showPrinters(initialTab = 'live', focusSlot = null) {
     let timer = null;
     const modal = fdModal({
       title: 'Printers', subtitle: 'Bambu Lab printers, AMS slots and RFID tags', width: 1000,
@@ -2605,10 +2961,22 @@ class FilamentDashboard {
       }
       tabs.hidden = available.length < 2;
       content.replaceChildren(tab === 'settings' ? this.printerSettings(data, send) : this.printerLive(data, send));
+      if (focusSlot != null && tab === 'live') {
+        const card = content.querySelector(`[data-slot-pk="${Number(focusSlot)}"]`);
+        if (card) {
+          card.classList.add('fd-slot-focus');
+          card.scrollIntoView({ block: 'center' });
+          card.focus({ preventScroll: true });
+        } else {
+          content.prepend(fdEl('div', 'fd-alert', 'That slot is no longer reported by a printer.'));
+        }
+        focusSlot = null;
+      }
     };
     const load = async () => {
       try {
         data = await fdFetch(`${FD_API}printers/`);
+        fdRememberPrinters(data);
         render();
       } catch (error) {
         if (!data && modal.dialog.open) content.replaceChildren(fdInlineError(`Could not load printers: ${error.message}`));
@@ -2617,6 +2985,7 @@ class FilamentDashboard {
     // Every printer change endpoint answers with the refreshed overview.
     const send = async (path, body, message) => {
       data = await fdSend(`${FD_API}printers/${path}`, 'POST', body);
+      fdRememberPrinters(data);
       render();
       if (message) fdToast(message);
       this.afterChange();
@@ -2640,6 +3009,27 @@ class FilamentDashboard {
     const tones = { connected: 'fd-badge-green', connecting: 'fd-badge-blue', disabled: 'fd-badge-variant', unknown: 'fd-badge-variant' };
     const label = printer.enabled ? (printer.status || 'unknown').replace(/_/g, ' ') : 'disabled';
     return fdBadge(label, tones[printer.enabled ? printer.status : 'disabled'] || 'fd-badge-orange', printer.status_detail || undefined);
+  }
+
+  /**
+   * Link for any reel placement ({slot, label}) that opens Printers on that slot.
+   * Hovering or focusing it shows the printer's slots and their status.
+   */
+  slotLink(placement, { prefix = 'In ', className = '' } = {}) {
+    const link = fdEl('button', `fd-slot-link ${className}`.trim(), `${prefix}${placement.label}`);
+    link.type = 'button';
+    link.setAttribute('aria-label', `Open ${placement.label} in Printers`);
+    const actions = { statusBadge: printer => this.printerStatusBadge(printer), showReel: code => this.showReel(code) };
+    link.addEventListener('mouseenter', () => fdSlotPopover.schedule(link, placement, actions));
+    link.addEventListener('focus', () => fdSlotPopover.schedule(link, placement, actions));
+    link.addEventListener('mouseleave', () => fdSlotPopover.scheduleHide());
+    link.addEventListener('blur', () => fdSlotPopover.scheduleHide());
+    link.addEventListener('click', event => {
+      event.stopPropagation();
+      fdSlotPopover.hide();
+      this.showPrinters('live', placement.slot);
+    });
+    return link;
   }
 
   printerLive(data, send) {
@@ -2716,39 +3106,29 @@ class FilamentDashboard {
   }
 
   slotCard(slot, send) {
-    const states = {
-      linked: ['Linked', 'fd-badge-green', 'The tag is linked to a reel ID.'],
-      manual: ['Manual', 'fd-badge-blue', 'Assigned by hand because the spool has no readable tag.'],
-      unlinked: ['Unlinked tag', 'fd-badge-yellow', 'Link this tag to the reel ID written on the spool.'],
-      no_identity: ['No tag', 'fd-badge-variant', 'No Bambu RFID was read. Assign the reel by hand.'],
-      conflict: ['Tag in two slots', 'fd-badge-red', 'The same tag is reported in more than one slot.'],
-      retired_conflict: ['Retired reel', 'fd-badge-orange', 'This tag is linked to a reel that is no longer active.'],
-      empty: ['Empty', 'fd-badge-variant'],
-      stale: ['Not current', 'fd-badge-variant', 'The printer has not reported this slot recently.'],
-      unknown: ['Unknown', 'fd-badge-variant', 'Waiting for the printer to report this slot.'],
-      excluded: ['Not tracked', 'fd-badge-variant', 'Staff excluded this slot from tracking.'],
-    };
-    const [label, tone, help] = states[slot.state] || [slot.state, 'fd-badge-variant'];
     const card = fdEl('div', `fd-slot fd-slot-${slot.state}`);
+    card.dataset.slotPk = slot.pk;
+    card.tabIndex = -1;
     const top = fdEl('div', 'fd-slot-top');
     const live = slot.present && !['stale', 'unknown', 'excluded'].includes(slot.state);
     top.appendChild((live && fdColourSwatch(slot.color)) || fdEl('span', 'fd-colour fd-colour-empty'));
     top.appendChild(fdEl('span', 'fd-slot-name', fdSlotName(slot)));
     if (slot.verified) top.appendChild(fdBadge('\u2713', 'fd-badge-green', 'Position verified by staff'));
     card.appendChild(top);
-    card.appendChild(fdBadge(label, tone, help));
+    card.appendChild(fdSlotStateBadge(slot));
     if (live) {
       card.appendChild(fdEl('div', 'fd-slot-material', fdTagMaterial(slot) || 'Unknown filament'));
       const likely = ['unlinked', 'no_identity'].includes(slot.state) ? fdLikely(slot.suggestions) : null;
       if (likely) card.appendChild(likely);
-      if (slot.remain != null && slot.remain >= 0) {
-        card.appendChild(fdMeter(slot.remain));
-        card.appendChild(fdEl('div', 'fd-dim', `${slot.remain}% (printer estimate)`));
-      }
+      card.appendChild(fdRemainingFilament({
+        status: 'active',
+        latest_reading: slot.remain >= 0 && slot.remain != null ? { percent: slot.remain, source: 'printer' } : null,
+        placement: { label: slot.label, seen: true },
+      }, { compact: true }));
     }
     const reel = slot.reel || (slot.state === 'retired_conflict' ? slot.tag_reel : null);
     if (reel) {
-      card.appendChild(fdButton(reel.code, () => this.showReel(reel.code), { variant: 'fd-code fd-code-btn', aria: `Show reel ${reel.code}`, title: reel.part_name }));
+      card.appendChild(fdReelPill(reel, { onClick: () => this.showReel(reel.code) }));
       card.appendChild(fdEl('div', 'fd-dim fd-slot-part', reel.part_name));
       if (slot.mismatch && live) {
         card.appendChild(fdBadge('Check reel', 'fd-badge-orange',
@@ -2794,12 +3174,11 @@ class FilamentDashboard {
       const reels = fdEl('div', 'fd-suggest-reels');
       if (match.reels.length) {
         for (const reel of match.reels) {
-          const chip = fdButton(reel.code, () => {
+          const chip = fdReelPill(reel, { action: 'Select', onClick: () => {
             code.value = reel.code;
             chips.forEach(other => other.classList.toggle('fd-chip-selected', other === chip));
             code.focus();
-          }, { variant: 'fd-chip fd-chip-code', title: [reel.part_name, reel.location].filter(Boolean).join(' \u00b7 ') });
-          chip.type = 'button';
+          } });
           chips.push(chip);
           reels.appendChild(chip);
         }
@@ -2911,7 +3290,7 @@ class FilamentDashboard {
     search.addEventListener('keydown', event => {
       if (event.key !== 'Enter') return;
       event.preventDefault();
-      const only = list.querySelectorAll('.fd-pick-item:not(:disabled)');
+      const only = list.querySelectorAll('.fd-pick-item:not(:disabled, [aria-disabled="true"])');
       if (only.length === 1) only[0].click();
     });
     code.addEventListener('input', () => render());
@@ -3021,14 +3400,12 @@ class FilamentDashboard {
     const elsewhere = reel.placement && reel.placement.slot !== slot.pk ? reel.placement : null;
     const blocked = elsewhere?.source === 'rfid';
     const selected = reel.code === String(code || '').trim().toUpperCase();
-    const button = fdButton('', () => onPick(reel), {
+    const button = fdButton('', () => { if (!blocked) onPick(reel); }, {
       variant: `fd-pick-item${selected ? ' fd-pick-on' : ''}`,
-      disabled: blocked,
-      title: blocked ? `${reel.code} is reported by its tag in ${elsewhere.label}` : `Use ${reel.code}`,
     });
-    button.type = 'button';
+    if (blocked) button.setAttribute('aria-disabled', 'true');
     button.setAttribute('aria-pressed', String(selected));
-    button.appendChild(fdEl('span', 'fd-pick-code', reel.code));
+    button.appendChild(fdReelPill(reel, { within: button }));
     const remaining = reel.remaining != null ? `${fdNumber(reel.remaining, 0)}% left` : null;
     const where = elsewhere ? `${elsewhere.source === 'rfid' ? 'In' : 'Assigned to'} ${elsewhere.label}` : (reel.tagged ? 'RFID linked' : null);
     button.appendChild(fdEl('span', 'fd-pick-meta', [reel.location || 'No location', remaining, where].filter(Boolean).join(' \u00b7 ')));
@@ -3049,8 +3426,9 @@ class FilamentDashboard {
   }
 
   unlinkTagDialog(tag, code, send) {
-    const modal = fdModal({ title: 'Unlink tag', subtitle: `Tag ${fdTagShort(tag.identifier)}${code ? ` \u00b7 ${code}` : ''}` });
+    const modal = fdModal({ title: 'Unlink tag', subtitle: `Tag ${fdTagShort(tag.identifier)}` });
     const form = fdEl('form', 'fd-form');
+    if (code) form.appendChild(fdEl('div')).appendChild(fdReelPill({ code }));
     form.appendChild(fdEl('p', 'fd-intro', `The tag stops updating ${code || 'the reel'} and appears under Unlinked tags the next time a printer reads it, so it can be linked to another reel.`));
     const reason = fdInput('textarea', { required: true, maxLength: 500, placeholder: 'e.g. Refill reused on an old spool' });
     reason.rows = 2;
@@ -3370,10 +3748,11 @@ class FilamentDashboard {
       const box = fdEl('div', 'fd-section');
       for (const reel of reels) {
         const row = fdEl('div', 'fd-item');
-        row.appendChild(fdButton(reel.code, () => { modal.close(); this.showReel(reel.code); }, { variant: 'fd-code fd-code-btn', aria: `Show reel ${reel.code}` }));
+        row.appendChild(fdReelPill(reel, { onClick: () => { modal.close(); this.showReel(reel.code); } }));
         const info = fdEl('div', 'fd-item-info');
         info.appendChild(fdEl('div', 'fd-item-title', reel.part.name));
-        info.appendChild(fdEl('div', 'fd-item-meta', describe(reel)));
+        const described = describe(reel);
+        info.appendChild(described instanceof Node ? described : fdEl('div', 'fd-item-meta', described));
         row.appendChild(info);
         const actions = fdEl('div', 'fd-item-actions');
         actions.appendChild(fdButton(actionLabel, () => { modal.close(); action(reel); }, { variant: 'fd-btn-sm' }));
@@ -3411,7 +3790,14 @@ class FilamentDashboard {
       'Retire', reel => this.retireReel(reel));
     const suggestions = data.retire_suggestions || [];
     list('Printer reports empty', 'The latest printer estimate is at or below the retire threshold. Retire them once the spool is really finished.', suggestions,
-      reel => `${fdNumber(reel.latest_reading?.percent, 0)}% left${reel.printer?.placement ? ` \u00b7 ${reel.printer.placement.label}` : ''}`,
+      reel => {
+        const meta = fdEl('div', 'fd-item-meta', `${fdNumber(reel.latest_reading?.percent, 0)}% left`);
+        if (reel.printer?.placement) {
+          meta.appendChild(document.createTextNode(' \u00b7 '));
+          meta.appendChild(this.slotLink(reel.printer.placement, { prefix: '' }));
+        }
+        return meta;
+      },
       'Retire', reel => this.retireReel(reel));
     if (!data.exceptions.length && !unsplit.length && !data.low_alerts.length && !suggestions.length) modal.body.appendChild(fdEl('div', 'fd-alert', 'Nothing needs attention.'));
   }
@@ -3481,10 +3867,11 @@ function fdRenderUnavailable(target) {
 // ── Styles ───────────────────────────────────────────────────────────────────
 
 function fdInjectStyles() {
-  const id = 'fd-styles-v3';
+  const id = 'fd-styles-v4';
   if (document.getElementById(id)) return;
   document.getElementById('fd-styles')?.remove();
   document.getElementById('fd-styles-v2')?.remove();
+  document.getElementById('fd-styles-v3')?.remove();
   const style = document.createElement('style');
   style.id = id;
   style.textContent = `
@@ -3703,6 +4090,15 @@ function fdInjectStyles() {
     .fd-vorder { color: var(--mantine-color-violet-text); }
     .fd-vnote { font-size: 0.72rem; font-weight: normal; white-space: normal; }
     .fd-variants { container: fd-variants / inline-size; }
+
+    .fd-open-reels-section { border: 1px solid var(--mantine-color-default-border); border-radius: 8px; overflow: hidden; }
+    .fd-open-reels-section .fd-section-title { padding: 7px 12px 5px; background: var(--mantine-color-default-hover); border-bottom: 1px solid var(--mantine-color-default-border); margin: 0; }
+    .fd-open-reels-list { display: flex; flex-direction: column; }
+    .fd-open-reels-empty { padding: 8px 12px; }
+    .fd-reel-warning { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; font-size: 0.82rem;
+      background: var(--mantine-color-orange-light); color: var(--mantine-color-orange-text, #d9480f);
+      border-bottom: 1px solid var(--mantine-color-default-border); }
+
     @container fd-variants (max-width: 620px) {
       .fd-vtable thead { display: none; }
       .fd-vtable, .fd-vtable tbody { display: block; }
@@ -3747,21 +4143,32 @@ function fdInjectStyles() {
     .fd-link:hover { text-decoration: underline; }
     .fd-link.fd-dim { color: var(--mantine-color-dimmed); }
 
-    .fd-code { display: inline-flex; align-items: center; justify-content: center; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-weight: 800; letter-spacing: 0.14em; padding: 4px 8px 4px 10px; border-radius: 6px; font-size: 0.86rem;
-      background: var(--mantine-color-dark-7, #1a1b1e); color: #fff; border: none; min-width: 64px; box-sizing: border-box; }
-    .fd-code-btn { cursor: pointer; }
-    .fd-code-btn:hover { box-shadow: 0 0 0 3px var(--mantine-color-blue-light); }
+    .fd-code, .fd-btn.fd-code { display: inline-flex; align-items: center; justify-content: center; flex: none; white-space: nowrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 800; letter-spacing: 0.14em;
+      padding: 3px 9px 3px 11px; border-radius: 100px; font-size: 0.86rem; line-height: 1.4;
+      background: var(--mantine-color-blue-light); color: var(--mantine-color-blue-light-color);
+      border: 1px solid var(--mantine-color-blue-outline); min-width: 64px; box-sizing: border-box; }
+    .fd-btn.fd-code:hover, .fd-btn.fd-code:focus-visible, .fd-code[aria-describedby] {
+      box-shadow: 0 0 0 2px var(--mantine-color-blue-light); }
     .fd-left-list { display: flex; flex-direction: column; gap: 8px; }
     .fd-code-list { display: flex; flex-direction: column; gap: 8px; align-self: stretch; }
     .fd-code-line { display: flex; align-items: center; gap: 12px; }
     .fd-code-line .fd-dim { flex: 1; text-align: left; }
-    .fd-code-lg { font-size: 1.5rem; padding: 8px 14px 8px 18px; border-radius: 8px; }
-    .fd-code-xl { font-size: 2.6rem; padding: 12px 22px 12px 30px; border-radius: 10px; letter-spacing: 0.22em; }
+    .fd-btn.fd-code-lg { font-size: 1.5rem; padding: 8px 14px 8px 18px; }
+    .fd-btn.fd-code-xl { font-size: 2.6rem; padding: 12px 22px 12px 30px; letter-spacing: 0.22em; }
 
+    .fd-remaining-filament { display: grid; gap: 4px; min-width: 0; font-size: 0.74rem; }
+    .fd-remaining-slot { overflow-wrap: anywhere; }
     .fd-meter { height: 8px; border-radius: 100px; background: var(--mantine-color-default-border); overflow: hidden; }
-    .fd-meter-fill { height: 100%; border-radius: 100px; background: var(--mantine-color-blue-filled); }
+    .fd-meter-fill { height: 100%; border-radius: 100px; background-color: var(--mantine-color-blue-filled); transition: width .25s ease; }
     .fd-meter-low .fd-meter-fill { background: var(--mantine-color-yellow-filled, #fab005); }
+    .fd-meter-loaded .fd-meter-fill, .fd-meter-loaded.fd-meter-no-fill {
+      background-image: repeating-linear-gradient(120deg, transparent 0 8px, rgba(255,255,255,.35) 8px 16px);
+      background-size: 18.5px 100%; animation: fd-meter-flow .8s linear infinite; }
+    @keyframes fd-meter-flow { to { background-position: 18.5px 0; } }
+    @media (prefers-reduced-motion: reduce) {
+      .fd-meter-fill, .fd-meter-loaded .fd-meter-fill, .fd-meter-loaded.fd-meter-no-fill { animation: none; transition: none; }
+    }
 
     .fd-table-wrap { overflow-x: auto; border: 1px solid var(--mantine-color-default-border); border-radius: 8px; margin-top: 6px; }
     .fd-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
@@ -3907,12 +4314,41 @@ function fdInjectStyles() {
     .fd-pick-items { display: flex; flex-direction: column; gap: 4px; }
     .fd-btn.fd-pick-item { display: flex; align-items: center; gap: 10px; width: 100%; justify-content: flex-start; text-align: left;
       padding: 5px 10px; font-weight: 400; white-space: normal; }
+    .fd-pick-item[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
     .fd-btn.fd-pick-on, .fd-btn.fd-pick-on:hover { border-color: var(--mantine-color-blue-filled); background: var(--mantine-color-blue-light); }
-    .fd-pick-code { font-family: ui-monospace, monospace; letter-spacing: 0.08em; font-weight: 700; }
     .fd-pick-meta { flex: 1; min-width: 0; color: var(--mantine-color-dimmed); font-size: 0.78rem; }
     .fd-pick-qty { font-weight: 600; white-space: nowrap; }
-    .fd-chip-code { font-family: ui-monospace, monospace; letter-spacing: 0.08em; font-weight: 600; }
     .fd-btn.fd-chip-selected, .fd-btn.fd-chip-selected:hover { background: var(--mantine-color-blue-filled, #228be6); color: #fff; border-color: transparent; }
+    .fd-slot-focus { outline: 2px solid var(--mantine-color-blue-filled, #228be6); outline-offset: 2px; animation: fd-slot-flash 1.2s ease-out 2; }
+    @keyframes fd-slot-flash { 0%, 100% { box-shadow: 0 0 0 0 transparent; } 40% { box-shadow: 0 0 0 6px var(--mantine-color-blue-light, #228be633); } }
+    .fd-slot-link { border: none; background: none; padding: 0; margin: 0; font: inherit; color: var(--mantine-color-anchor); cursor: pointer;
+      text-decoration: underline dotted; text-underline-offset: 2px; text-align: left; }
+    .fd-slot-link:hover, .fd-slot-link:focus-visible { text-decoration-style: solid; }
+    .fd-slot-link.fd-rfid { color: var(--mantine-color-anchor); }
+    .fd-slot-pop, .fd-reel-pop { position: fixed; inset: auto; margin: 0; z-index: 10001; width: max-content; max-width: min(380px, calc(100vw - 16px));
+      max-height: min(560px, calc(100vh - 16px)); overflow-y: auto; padding: 10px 12px; border-radius: 8px; font-size: 0.78rem;
+      background: var(--mantine-color-body); color: var(--mantine-color-text); border: 1px solid var(--mantine-color-default-border);
+      box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+    .fd-reel-pop { z-index: 10002; box-sizing: border-box; max-width: min(300px, calc(100vw - 16px)); }
+    .fd-reel-pop-body { display: grid; gap: 6px; min-width: min(205px, calc(100vw - 44px)); overflow-wrap: anywhere; }
+    .fd-reel-pop-details { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 0; }
+    .fd-reel-pop-details dd { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; }
+    .fd-reel-pop-details .fd-colour { width: 12px; height: 12px; flex: none; }
+    .fd-slot-pop-body { display: flex; flex-direction: column; gap: 8px; }
+    .fd-slot-pop-head { display: flex; align-items: center; gap: 8px; }
+    .fd-slot-pop-head strong { flex: 1; }
+    .fd-slot-pop-unit { display: flex; flex-direction: column; gap: 2px; }
+    .fd-slot-pop-unit-title { font-size: 0.68rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--mantine-color-dimmed); }
+    .fd-slot-pop-row { display: grid; grid-template-columns: 12px minmax(0, 1fr) minmax(54px, 1.2fr) 4ch 6.5rem;
+      align-items: center; gap: 6px; padding: 3px 6px; border-radius: 6px; border: 1px solid transparent; }
+    .fd-slot-pop-row .fd-colour { width: 12px; height: 12px; }
+    .fd-slot-pop-current { border-color: var(--mantine-color-blue-filled, #228be6); background: var(--mantine-color-blue-light, #228be61a); }
+    .fd-slot-pop-name { font-weight: 600; }
+    .fd-slot-pop-name, .fd-slot-pop-material { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .fd-slot-pop-what .fd-btn.fd-code { min-width: 54px; padding: 2px 6px; font-size: 0.75rem; }
+    .fd-slot-pop-remain { grid-column: 4; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .fd-slot-pop-row > .fd-badge { grid-column: 5; grid-row: 1; justify-self: end; }
+    .fd-slot-pop-hint { font-size: 0.7rem; }
     .fd-slot-actions { display: flex; gap: 4px; flex-wrap: wrap; margin-top: auto; }
     .fd-slot-unlinked, .fd-slot-retired_conflict { border-color: var(--mantine-color-yellow-filled, #fab005); }
     .fd-slot-conflict { border-color: var(--mantine-color-red-filled, #fa5252); }
