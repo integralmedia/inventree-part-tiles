@@ -2109,13 +2109,25 @@ class FilamentDashboard {
     form.appendChild(amountField);
     const summary = fdEl('div', 'fd-alert fd-alert-yellow');
     form.appendChild(summary);
-    const left = fdRemainingInput({ kg, max: kg ? Number(amount.value) : 100, label: `How much is left on ${reel.code}?` });
+    const percent = fdRemainingPercent(reel);
+    const portion = keep => Math.round(keep * percent * 10) / 1000;
+    const left = fdRemainingInput({ kg, max: kg ? Number(amount.value) : 100, value: kg ? portion(Number(amount.value) || 0) : percent, label: `How much is left on ${reel.code}?` });
     form.appendChild(left.element);
+    if (reel.latest_reading) {
+      const source = reel.latest_reading.source === 'printer' ? 'printer estimate' : 'last reading';
+      form.appendChild(fdEl('div', 'fd-field-help', `Starts at the ${source} (${fdNumber(percent, 0)}%). Adjust it if needed. Packages split off start at 100% when you assign their IDs.`));
+    }
+    let edited = false;
+    left.element.addEventListener('input', event => { if (event.target !== amount) edited = true; });
     const sync = () => {
       const keep = counted ? 1 : Number(amount.value) || 0;
       const rest = Math.round((total - keep) * 100000) / 100000;
       summary.textContent = `Stock #${reel.stock?.pk} (${counted ? fdPlural(total, noun) : fdQty(total, reel.unit_bucket)}) is split: ${counted ? `1 ${noun}` : fdQty(keep, reel.unit_bucket)} stays on ${reel.code}, ${counted ? fdPlural(rest, noun) : fdQty(rest, reel.unit_bucket)} ${rest === 1 && counted ? 'moves' : 'move'} to a new stock entry without an ID.`;
-      if (kg) { left.setMax(keep); if (Number(left.input.value) > keep) left.set(keep); }
+      if (kg) {
+        left.setMax(keep);
+        if (!edited) left.set(portion(keep));
+        else if (Number(left.input.value) > keep) left.set(keep);
+      }
     };
     amount.addEventListener('input', sync);
     sync();
