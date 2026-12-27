@@ -12,6 +12,17 @@ const FD_OPENED_FILTER = 'opened_filament';
 const FD_REVIEW_FILTER = 'needs_review';
 const FD_DASHBOARD_FILTERS = [FD_OPENED_FILTER, FD_REVIEW_FILTER];
 const FD_LAST_LOCATION_KEY = 'inventree_filament_open_location';
+const FD_TAB_KEY = 'inventree_filament_dashboard_tab';
+const FD_REEL_FILTERS = [
+  ['all', 'All'], ['opened', 'Opened'], ['sealed', 'Sealed'], ['unidentified', 'Opened without ID'], ['review', 'Needs review'],
+];
+const FD_REEL_SECTIONS = {
+  review: ['Needs review', 'No location, or the stock changed outside the dashboard'],
+  unidentified: ['Opened without ID', 'Assign an ID so each opened package can be traced'],
+  opened: ['Opened', 'In use and tracked by reel ID'],
+  sealed_labelled: ['Sealed \u00b7 labelled', 'Labelled with a reel ID, not opened yet'],
+  sealed: ['Sealed', 'Unopened stock; open one package when you need it'],
+};
 const FD_PERIODS = [30, 90, 180, 365];
 const FD_CODE_HELP = '4 characters: letters A\u2013Z (no I or O) and digits 2\u20139.';
 const FD_CODE_PATTERN = '[A-HJ-NP-Za-hj-np-z2-9]{4}';
@@ -1292,6 +1303,7 @@ class FilamentDashboard {
       offset: 0,
     };
     this.variantModal = null;
+    this.reels = { status: 'all', search: '', type: '', collapsed: new Set(), request: 0, stale: true };
     this.details = new Map();
     this.locations = null;
     this.categories = null;
@@ -1305,7 +1317,6 @@ class FilamentDashboard {
   dispose() {
     this.disposed = true;
     this.variantModal?.close();
-    this.reelInventoryModal?.close();
     fdReelPopover.hideWithin(this.target);
     if (this.target.contains(fdSlotPopover.anchor)) fdSlotPopover.hide();
     document.removeEventListener('click', this.closeMenus);
@@ -1352,29 +1363,64 @@ class FilamentDashboard {
     this.root = fdEl('div', 'fd-root');
     this.target.appendChild(this.root);
 
+    this.tabsEl = fdEl('div', 'fd-tabs fd-page-tabs');
+    this.tabsEl.setAttribute('role', 'tablist');
+    this.tabsEl.setAttribute('aria-label', 'Filament dashboard pages');
+    this.root.appendChild(this.tabsEl);
+    this.filamentPage = fdEl('div', 'fd-page');
+    this.reelsPage = fdEl('div', 'fd-page');
+    this.root.append(this.filamentPage, this.reelsPage);
+    this.tabButtons = {};
+    for (const [key, label, page] of [['filament', 'Filament', this.filamentPage], ['reels', 'Reels', this.reelsPage]]) {
+      const button = fdButton(label, () => this.showTab(key), { variant: 'fd-tab' });
+      button.setAttribute('role', 'tab');
+      button.id = `fd-tab-${key}`;
+      page.setAttribute('role', 'tabpanel');
+      page.setAttribute('aria-labelledby', button.id);
+      this.tabButtons[key] = button;
+      this.tabsEl.appendChild(button);
+    }
+
     this.buildToolbar();
     this.overviewEl = fdEl('div', 'fd-overview');
     this.overviewEl.setAttribute('role', 'status');
     this.overviewEl.setAttribute('aria-live', 'polite');
-    this.root.appendChild(this.overviewEl);
+    this.filamentPage.appendChild(this.overviewEl);
     this.bannerEl = fdEl('div', 'fd-banner-slot');
-    this.root.appendChild(this.bannerEl);
+    this.filamentPage.appendChild(this.bannerEl);
 
     this.errorEl = fdEl('div', 'fd-alert fd-alert-red fd-page-error');
     this.errorEl.setAttribute('role', 'alert');
     this.errorEl.hidden = true;
-    this.root.appendChild(this.errorEl);
+    this.filamentPage.appendChild(this.errorEl);
 
     this.listEl = fdEl('div', 'fd-list');
     this.listEl.setAttribute('aria-busy', 'false');
     this.listEl.appendChild(fdEl('div', 'fd-empty', 'Loading filament\u2026'));
-    this.root.appendChild(this.listEl);
+    this.filamentPage.appendChild(this.listEl);
     this.pagerEl = fdEl('div', 'fd-pager');
-    this.root.appendChild(this.pagerEl);
+    this.filamentPage.appendChild(this.pagerEl);
+    this.buildReelsPage();
 
     document.addEventListener('click', this.closeMenus);
+    let tab = 'filament';
+    try { tab = localStorage.getItem(FD_TAB_KEY) === 'reels' ? 'reels' : 'filament'; } catch { /* storage unavailable */ }
+    this.showTab(tab);
     this.load();
     this.loadAttention();
+  }
+
+  showTab(key) {
+    this.tab = key;
+    for (const [name, button] of Object.entries(this.tabButtons)) {
+      const on = name === key;
+      button.classList.toggle('fd-tab-on', on);
+      button.setAttribute('aria-selected', String(on));
+    }
+    this.filamentPage.hidden = key !== 'filament';
+    this.reelsPage.hidden = key !== 'reels';
+    try { localStorage.setItem(FD_TAB_KEY, key); } catch { /* storage unavailable */ }
+    if (key === 'reels' && this.reels.stale) this.loadReels();
   }
 
   closeMenus(event) {
@@ -1385,7 +1431,7 @@ class FilamentDashboard {
 
   buildToolbar() {
     const bar = fdEl('div', 'fd-toolbar');
-    this.root.appendChild(bar);
+    this.filamentPage.appendChild(bar);
 
     const search = fdInput('search', { placeholder: 'Search filament\u2026' });
     search.classList.add('fd-search');
@@ -1479,7 +1525,6 @@ class FilamentDashboard {
     });
     bar.appendChild(lookup);
 
-    bar.appendChild(fdButton('Manage Reels', () => this.showReelInventory()));
     bar.appendChild(fdButton('', () => this.showPrinters(), { icon: 'printer', variant: 'fd-btn-icon', aria: 'Printers', title: 'Printers, AMS slots and RFID tags' }));
     bar.appendChild(fdButton('', () => this.showHelp(), { icon: 'help', variant: 'fd-btn-icon', aria: 'How the filament dashboard works', title: 'How it works' }));
     bar.appendChild(fdButton('', () => this.refresh(), { icon: 'refresh', variant: 'fd-btn-icon', aria: 'Refresh', title: 'Refresh' }));
@@ -1656,7 +1701,10 @@ class FilamentDashboard {
   refresh() {
     this.details.clear();
     this.locations = null;
-    return Promise.all([this.load(), this.loadAttention(), this.variantModal?.refresh(), this.reelInventoryModal?.refresh()]);
+    this.reels.stale = true;
+    return Promise.all([
+      this.load(), this.loadAttention(), this.variantModal?.refresh(), this.tab === 'reels' ? this.loadReels() : null,
+    ]);
   }
 
   showError(message) {
@@ -2299,89 +2347,164 @@ class FilamentDashboard {
     }
   }
 
-  showReelInventory(initialStatus = 'all') {
-    const modal = fdModal({
-      title: 'Manage Reels', subtitle: 'Current filament stock and reel IDs', width: 960,
-      onClose: () => {
-        if (this.reelInventoryModal === modal) this.reelInventoryModal = null;
-      },
+  // ── Reels page ─────────────────────────────────────────────────────────────
+
+  showReelInventory(status = 'all') {
+    this.reels.status = status;
+    this.reels.stale = true;
+    this.renderReelChips(null);
+    this.showTab('reels');
+    this.reelsPage.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }
+
+  buildReelsPage() {
+    const page = this.reelsPage;
+    const bar = fdEl('div', 'fd-toolbar');
+    const search = fdInput('search', { placeholder: 'Reel ID, filament, code, stock # or location\u2026' });
+    search.classList.add('fd-search');
+    search.setAttribute('aria-label', 'Search reels and stock');
+    search.addEventListener('input', fdDebounce(() => {
+      this.reels.search = search.value.trim();
+      this.loadReels();
+    }, FD_DEBOUNCE_MS));
+    this.reelTypeSelect = fdSelect([['', 'All filament types']], '');
+    this.reelTypeSelect.setAttribute('aria-label', 'Filament type');
+    this.reelTypeSelect.addEventListener('change', () => {
+      this.reels.type = this.reelTypeSelect.value;
+      this.loadReels();
     });
-    this.reelInventoryModal = modal;
-    const toolbar = fdEl('div', 'fd-variant-tools');
-    const status = fdSelect([
-      ['all', 'All'], ['opened', 'Opened'], ['sealed', 'Sealed'],
-      ['unidentified', 'Opened without ID'], ['review', 'Needs review'],
-    ], initialStatus);
-    const form = fdEl('form', 'fd-variant-tools');
-    form.setAttribute('role', 'search');
-    const search = fdInput('search', { placeholder: 'Reel ID, filament, stock #, or location' });
-    const submit = fdButton('Search');
-    submit.type = 'submit';
-    form.append(fdField('Search inventory', search), submit);
-    toolbar.append(fdField('Show', status), form);
-    const links = fdEl('div', 'fd-variant-tools');
-    links.append(
-      fdButton('Printers & tags', () => this.showPrinters(), { variant: 'fd-btn-sm' }),
+    const expand = open => {
+      for (const details of this.reelsList.querySelectorAll('details.fd-reel-type')) details.open = open;
+    };
+    bar.append(
+      search, this.reelTypeSelect, fdEl('div', 'fd-spacer'),
+      fdButton('Expand all', () => expand(true), { variant: 'fd-btn-sm' }),
+      fdButton('Collapse all', () => expand(false), { variant: 'fd-btn-sm' }),
       fdButton('Reels to shelve', () => this.showShelving(), { variant: 'fd-btn-sm' }),
-      fdButton('Refresh list', () => modal.refresh(), { variant: 'fd-btn-sm' }),
+      fdButton('', () => this.showPrinters(), { icon: 'printer', variant: 'fd-btn-icon', aria: 'Printers', title: 'Printers, AMS slots and RFID tags' }),
+      fdButton('', () => this.refresh(), { icon: 'refresh', variant: 'fd-btn-icon', aria: 'Refresh', title: 'Refresh' }),
     );
-    const list = fdEl('section', 'fd-section');
-    const pager = fdEl('div', 'fd-pager');
-    modal.body.append(toolbar, links, list, pager);
-    let offset = 0;
-    let query = '';
-    let request = 0;
-    const limit = 25;
-    const goTo = next => {
-      offset = next;
-      modal.refresh();
-    };
-    status.addEventListener('change', () => goTo(0));
-    form.addEventListener('submit', event => {
-      event.preventDefault();
-      query = search.value.trim();
-      goTo(0);
-    });
-    modal.refresh = async () => {
-      if (!modal.dialog.open) return;
-      const current = ++request;
-      const isCurrent = () => modal.dialog.open && current === request;
-      list.setAttribute('aria-busy', 'true');
-      list.replaceChildren(fdEl('div', 'fd-dim fd-section-empty', 'Loading stock\u2026'));
-      pager.replaceChildren();
-      try {
-        const params = new URLSearchParams({ status: status.value, search: query, limit, offset });
-        const { count, results } = await fdFetch(`${FD_API}reel-inventory/?${params}`);
-        if (!isCurrent()) return;
-        const last = count ? Math.floor((count - 1) / limit) * limit : 0;
-        if (offset > last) {
-          offset = last;
-          return modal.refresh();
-        }
-        list.replaceChildren();
-        if (!count) list.appendChild(fdEl('div', 'fd-dim fd-section-empty', 'No stock matches.'));
-        for (const { head, part, thumbnail, state, needs_review, stock, unavailable_reel: missing } of results) {
-          const reel = stock?.reel || missing;
-          if (reel) {
-            list.appendChild(this.reelRow(reel, { inventoryState: state, needsReview: needs_review }));
-          } else {
-            list.appendChild(this.stockRow(stock, { head, parts: [{ pk: part, thumbnail }] }, { inventory: true, needsReview: needs_review }));
-          }
-        }
-        if (count) {
-          pager.append(
-            fdButton('Previous', () => goTo(offset - limit), { variant: 'fd-btn-sm', disabled: !offset }),
-            fdEl('span', '', `${offset + 1}\u2013${offset + results.length} of ${count} entries`),
-            fdButton('Next', () => goTo(offset + limit), { variant: 'fd-btn-sm', disabled: offset + limit >= count }),
-          );
-        }
-      } catch (error) {
-        if (isCurrent()) list.replaceChildren(fdInlineError(`Could not load reel inventory: ${error.message}`));
-      } finally {
-        if (isCurrent()) list.setAttribute('aria-busy', 'false');
+    this.reelChips = fdEl('div', 'fd-chips fd-reel-filters');
+    this.reelChips.setAttribute('role', 'group');
+    this.reelChips.setAttribute('aria-label', 'Show');
+    this.reelsError = fdEl('div', 'fd-alert fd-alert-red');
+    this.reelsError.setAttribute('role', 'alert');
+    this.reelsError.hidden = true;
+    this.reelsList = fdEl('div', 'fd-reels');
+    this.reelsList.setAttribute('aria-busy', 'false');
+    this.reelsList.appendChild(fdEl('div', 'fd-empty', 'Loading reels\u2026'));
+    const body = fdEl('div', 'fd-reels-body');
+    body.append(this.reelChips, this.reelsError, this.reelsList);
+    page.append(bar, body);
+    this.renderReelChips(null);
+  }
+
+  renderReelChips(counts) {
+    this.reelChips.replaceChildren();
+    for (const [key, label] of FD_REEL_FILTERS) {
+      const on = this.reels.status === key;
+      const chip = fdButton(label, () => {
+        this.reels.status = key;
+        this.renderReelChips(counts);
+        this.loadReels();
+      }, { variant: `fd-chip${on ? ' fd-chip-selected' : ''}` });
+      chip.setAttribute('aria-pressed', String(on));
+      if (counts) chip.appendChild(fdEl('span', 'fd-chip-count', String(counts[key] ?? 0)));
+      this.reelChips.appendChild(chip);
+    }
+  }
+
+  async loadReels() {
+    const request = ++this.reels.request;
+    this.reels.stale = false;
+    this.reelsList.setAttribute('aria-busy', 'true');
+    this.reelsList.classList.add('fd-loading');
+    try {
+      const { status, search, type } = this.reels;
+      const params = new URLSearchParams({ status, search });
+      if (type) params.set('type', type);
+      const data = await fdFetch(`${FD_API}reel-inventory/?${params}`);
+      if (this.disposed || request !== this.reels.request) return;
+      this.reelsError.hidden = true;
+      this.renderReels(data);
+    } catch (error) {
+      if (this.disposed || request !== this.reels.request) return;
+      this.reels.stale = true;
+      this.reelsError.hidden = false;
+      this.reelsError.textContent = `Could not load reels: ${error.message}`;
+    } finally {
+      if (request === this.reels.request) {
+        this.reelsList.setAttribute('aria-busy', 'false');
+        this.reelsList.classList.remove('fd-loading');
       }
-    };
-    modal.refresh();
+    }
+  }
+
+  renderReels(data) {
+    this.renderReelChips(data.counts);
+    const select = this.reelTypeSelect;
+    const types = [['', 'All filament types'], ...data.types.map(type => [String(type.pk), `${type.name} (${type.entries})`])];
+    if (this.reels.type && !types.some(([pk]) => pk === this.reels.type)) this.reels.type = '';
+    select.replaceChildren(...types.map(([value, label]) => {
+      const option = fdEl('option', '', label);
+      option.value = value;
+      return option;
+    }));
+    select.value = this.reels.type;
+
+    const list = this.reelsList;
+    list.replaceChildren();
+    if (!data.groups.length) {
+      const filtered = this.reels.status !== 'all' || this.reels.search || this.reels.type;
+      list.appendChild(fdEl('div', 'fd-empty', filtered ? 'No stock matches these filters.' : 'No filament stock yet.'));
+      return;
+    }
+    for (const group of data.groups) list.appendChild(this.reelTypeGroup(group));
+  }
+
+  reelTypeGroup(group) {
+    const details = fdEl('details', 'fd-reel-type');
+    const key = group.type.pk;
+    details.open = !this.reels.collapsed.has(key);
+    details.addEventListener('toggle', () => {
+      if (details.open) this.reels.collapsed.delete(key); else this.reels.collapsed.add(key);
+    });
+    const summary = fdEl('summary', 'fd-reel-type-head');
+    summary.appendChild(fdEl('span', 'fd-reel-type-name', group.type.name));
+    summary.appendChild(fdEl('span', 'fd-dim', fdPlural(group.entries, 'entry', 'entries')));
+    const badges = fdEl('span', 'fd-reel-type-badges');
+    const tones = { review: 'fd-badge-orange', unidentified: 'fd-badge-yellow', opened: 'fd-badge-blue', sealed_labelled: 'fd-badge-green', sealed: 'fd-badge-green' };
+    for (const section of group.sections) {
+      badges.appendChild(fdBadge(`${section.rows.length} ${FD_REEL_SECTIONS[section.status][0].toLowerCase().replace(/\bid\b/, 'ID')}`, tones[section.status]));
+    }
+    summary.appendChild(badges);
+    details.appendChild(summary);
+    const body = fdEl('div', 'fd-reel-type-body');
+    for (const section of group.sections) body.appendChild(this.reelSection(section));
+    details.appendChild(body);
+    return details;
+  }
+
+  reelSection({ status, rows }) {
+    const [title, help] = FD_REEL_SECTIONS[status];
+    const box = fdEl('section', 'fd-section');
+    const head = fdEl('div', 'fd-section-head');
+    head.appendChild(fdEl('h3', 'fd-section-title', title));
+    head.appendChild(fdEl('span', 'fd-section-count', String(rows.length)));
+    const totals = new Map();
+    for (const { stock } of rows) {
+      if (stock) totals.set(stock.unit_bucket, (totals.get(stock.unit_bucket) || 0) + Number(stock.quantity));
+    }
+    if (totals.size) head.appendChild(fdEl('span', 'fd-dim fd-reel-total', [...totals].map(([unit, total]) => fdQty(total, unit)).join(' \u00b7 ')));
+    head.appendChild(fdEl('span', 'fd-section-help', help));
+    box.appendChild(head);
+    for (const { head: group, part, thumbnail, state, stock, unavailable_reel: missing } of rows) {
+      const reel = stock?.reel || missing;
+      box.appendChild(reel
+        ? this.reelRow(reel, { inventoryState: state })
+        : this.stockRow(stock, { head: group, parts: [{ pk: part, thumbnail }] }, { inventory: true }));
+    }
+    return box;
   }
 
   stockRow(stock, detail, { inventory = false, needsReview = false } = {}) {
@@ -5104,6 +5227,21 @@ function fdInjectStyles() {
     .fd-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--mantine-color-default-border); margin-bottom: 12px; }
     .fd-tab { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; }
     .fd-tab-on { border-bottom-color: var(--mantine-color-blue-filled); font-weight: 600; }
+    .fd-page-tabs { padding: 0 12px; margin-bottom: 0; }
+    .fd-page[hidden] { display: none; }
+    .fd-reels-body { display: flex; flex-direction: column; gap: 12px; padding: 12px; }
+    .fd-reel-filters { flex-wrap: wrap; }
+    .fd-chip-count { margin-left: 6px; font-weight: 700; opacity: 0.75; }
+    .fd-reels { display: flex; flex-direction: column; gap: 10px; }
+    .fd-reels.fd-loading { opacity: 0.6; }
+    .fd-reel-type { border: 1px solid var(--mantine-color-default-border); border-radius: 8px; }
+    .fd-reel-type-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 10px 12px; cursor: pointer;
+      background: var(--mantine-color-default-hover); border-radius: 8px; }
+    .fd-reel-type[open] > .fd-reel-type-head { border-bottom: 1px solid var(--mantine-color-default-border); border-radius: 8px 8px 0 0; }
+    .fd-reel-type-name { font-weight: 700; font-size: 0.95rem; }
+    .fd-reel-type-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
+    .fd-reel-type-body { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 12px; }
+    .fd-reel-total { font-size: 0.74rem; }
     .fd-printers > div { display: flex; flex-direction: column; gap: 12px; }
     .fd-section-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
     .fd-ams-list { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; }

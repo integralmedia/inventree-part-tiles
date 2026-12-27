@@ -89,6 +89,10 @@ class ReelInventoryTests(FilamentBase):
         self.assertEqual(response.status_code, 200, response.data)
         return response.data
 
+    def results(self, **params):
+        data = self.inventory(**params)
+        return [row for group in data["groups"] for section in group["sections"] for row in section["rows"]]
+
     def test_includes_each_current_stock_record_once_and_filters_by_state(self):
         bulk = self.stock(self.spool, self.sealed, 3)
         opened = self.open(bulk, quantity="1")
@@ -107,14 +111,16 @@ class ReelInventoryTests(FilamentBase):
         def rows(**params):
             return {
                 row["stock"]["pk"]: (row["state"], row["stock"]["reel"]["code"] if row["stock"]["reel"] else None)
-                for row in self.inventory(**params)["results"]
+                for row in self.results(**params)
             }
 
         expected = {
             bulk.pk: ("sealed", None), sealed.stock_item_id: ("sealed", sealed.code),
             unidentified.pk: ("opened", None), opened.stock_item_id: ("opened", opened.code),
         }
-        self.assertEqual(self.inventory()["count"], 4)
+        data = self.inventory()
+        self.assertEqual(data["entries"], 4)
+        self.assertEqual(data["counts"], {"all": 4, "opened": 2, "sealed": 2, "unidentified": 1, "review": 0})
         self.assertEqual(rows(), expected)
         self.assertEqual(set(rows(status="sealed")), {bulk.pk, sealed.stock_item_id})
         self.assertEqual(set(rows(status="opened")), {unidentified.pk, opened.stock_item_id})
@@ -122,11 +128,37 @@ class ReelInventoryTests(FilamentBase):
         self.assertEqual(set(rows(search=opened.code.lower())), {opened.stock_item_id})
         self.assertEqual(set(rows(search=f"black drawer #{unidentified.pk}")), {unidentified.pk})
         self.assertEqual(rows(search="10200"), expected)
-        first = rows(limit=2)
-        second = rows(limit=2, offset=2)
-        self.assertEqual(len(first), 2)
-        self.assertTrue(first.keys().isdisjoint(second))
-        self.assertEqual(first | second, expected)
+        self.assertEqual(rows(search="pla"), expected)
+        self.assertEqual(rows(status="unidentified", search="nothing-matches"), {})
+
+    def test_groups_by_filament_type_then_status(self):
+        petg = PartCategory.objects.create(name="PETG", parent=self.filament)
+        petg_part = Part.objects.create(name="PETG Blue spool", category=petg, units="kg")
+        sealed = self.stock(self.spool, self.sealed, 1)
+        unidentified = self.stock(self.refill, self.drawer, 1)
+        opened = self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
+        review = self.stock(self.refill, self.drawer, 2)
+        blue = self.stock(petg_part, self.sealed, 1)
+        data = self.inventory()
+        layout = {
+            group["type"]["name"]: [
+                (section["status"], [row["stock"]["pk"] for row in section["rows"]]) for section in group["sections"]
+            ]
+            for group in data["groups"]
+        }
+        tree = list(PartCategory.objects.filter(pk__in=[self.pla.pk, petg.pk]).order_by("tree_id", "lft").values_list("name", flat=True))
+        self.assertEqual([group["type"]["name"] for group in data["groups"]], tree)
+        self.assertEqual(layout["PLA"], [
+            ("review", [review.pk]), ("unidentified", [unidentified.pk]),
+            ("opened", [opened.stock_item_id]), ("sealed", [sealed.pk]),
+        ])
+        self.assertEqual(layout["PETG"], [("sealed", [blue.pk])])
+        self.assertEqual({t["name"]: t["entries"] for t in data["types"]}, {"PLA": 4, "PETG": 1})
+        only = self.inventory(type=petg.pk)
+        self.assertEqual(only["counts"]["all"], 1)
+        self.assertEqual(len(only["types"]), 2)
+        self.assertEqual([group["type"]["pk"] for group in only["groups"]], [petg.pk])
+        self.assertEqual(self.api(ReelInventoryView, data={"type": "x"}).status_code, 400)
 
     def test_review_keeps_live_location_state_and_includes_stock_exceptions(self):
         unlocated = self.stock(self.spool, None, 1)
@@ -135,15 +167,15 @@ class ReelInventoryTests(FilamentBase):
         moved = self.register(self.stock(self.spool, self.drawer, 1))
         StockItem.objects.filter(pk=missing.stock_item_id).update(quantity=0)
         StockItem.objects.filter(pk=moved.stock_item_id).update(location=self.sealed)
-        data = self.inventory(status="review")
-        self.assertEqual(data["count"], 4)
-        stock = {row["stock"]["pk"]: row for row in data["results"] if row["stock"]}
+        results = self.results(status="review")
+        self.assertEqual(len(results), 4)
+        stock = {row["stock"]["pk"]: row for row in results if row["stock"]}
         self.assertEqual(set(stock), {unlocated.pk, unsplit.pk, moved.stock_item_id})
         self.assertEqual(stock[unlocated.pk]["state"], "unlocated")
         self.assertEqual(stock[moved.stock_item_id]["state"], "sealed")
         self.assertEqual(stock[moved.stock_item_id]["stock"]["reel"]["code"], moved.code)
-        self.assertEqual(self.inventory(status="sealed")["results"], [stock[moved.stock_item_id]])
-        unavailable = [row for row in data["results"] if row["unavailable_reel"]]
+        self.assertEqual(self.results(status="sealed"), [stock[moved.stock_item_id]])
+        unavailable = [row for row in results if row["unavailable_reel"]]
         self.assertEqual([row["unavailable_reel"]["code"] for row in unavailable], [missing.code])
 
     def test_inventory_requires_stock_and_part_view_and_valid_filters(self):

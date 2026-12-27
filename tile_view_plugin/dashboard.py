@@ -908,16 +908,28 @@ def stock_payload(snapshot, item):
     }
 
 
+INVENTORY_FILTERS = ("all", "opened", "sealed", "unidentified", "review")
+INVENTORY_SECTIONS = ("review", "unidentified", "opened", "sealed_labelled", "sealed")
+
+
+def inventory_section(state, reel, review):
+    """The one status section a stock entry or reel is listed under."""
+    if review:
+        return "review"
+    if state == "opened":
+        return "opened" if reel else "unidentified"
+    return "sealed_labelled" if reel else "sealed"
+
+
 def reel_inventory(scope, params):
-    """Current stock and active reel exceptions, paged by stock entry rather than package."""
+    """Current stock and active reel exceptions, grouped by filament type and then by status."""
     status = params.get("status", "all")
-    if status not in {"all", "opened", "sealed", "unidentified", "review"}:
+    if status not in INVENTORY_FILTERS:
         raise ValidationError({"status": "Choose a supported reel inventory filter."})
     try:
-        limit = min(max(int(params.get("limit", 25)), 1), MAX_PAGE)
-        offset = max(int(params.get("offset", 0)), 0)
+        chosen_type = int(params["type"]) if params.get("type") else None
     except ValueError:
-        raise ValidationError({"limit": "Use numeric paging values."})
+        raise ValidationError({"type": "Choose a filament type."})
     terms = params.get("search", "").casefold().split()
     index = PartIndex(scope)
     snapshot = Snapshot(scope, index.parts.keys())
@@ -925,6 +937,7 @@ def reel_inventory(scope, params):
     item_parts = {item.part_id for item in snapshot.items}
     reel_parts = {reel.stock_item.part_id if reel.stock_item else reel.part_pk for reel in snapshot.reels}
     heads = {part: index.head(part) for part in item_parts | reel_parts | parameters.keys()}
+    types = dict(PartCategory.objects.filter(pk__in=scope.category_ids).order_by("tree_id", "lft").values_list("pk", "name"))
     group_codes = defaultdict(set)
     for part, info in parameters.items():
         if info.get("code"):
@@ -932,16 +945,12 @@ def reel_inventory(scope, params):
     rows = []
 
     def add(part, item, reel, state, review):
-        if status != "all" and not (
-            status == state or (status == "review" and review)
-            or (status == "unidentified" and state == "opened" and not reel)
-        ):
-            return
         head = heads[part]
         name = item.part.full_name if item else reel.part_name
         stock_pk = item.pk if item else reel.stock_item_pk
+        type_pk = index.parts[head]["category_id"]
         if terms:
-            fields = [name, reel.code if reel else "", f"stock #{stock_pk}" if stock_pk else "",
+            fields = [name, types.get(type_pk), reel.code if reel else "", f"stock #{stock_pk}" if stock_pk else "",
                       location_name(item.location) if item else reel.location_name]
             for pk in {head, part}:
                 fields.extend((index.parts[pk]["name"], index.parts[pk]["IPN"]))
@@ -949,7 +958,11 @@ def reel_inventory(scope, params):
             text = " ".join(field for field in fields if field).casefold()
             if not all(term in text for term in terms):
                 return
-        rows.append((name.casefold(), stock_pk or 0, reel.code if reel else "", head, part, item, reel, state, review))
+        rows.append({
+            "sort": (name.casefold(), stock_pk or 0, reel.code if reel else ""), "type": type_pk, "head": head,
+            "part": part, "item": item, "reel": reel, "state": state, "review": review,
+            "section": inventory_section(state, reel, review),
+        })
 
     for item in snapshot.items:
         reel = snapshot.reel_by_item.get(item.pk)
@@ -964,19 +977,40 @@ def reel_inventory(scope, params):
             part = reel.stock_item.part_id if reel.stock_item else reel.part_pk
             add(part, None, reel, "unavailable", True)
 
-    rows.sort(key=lambda row: row[:3])
-    page = rows[offset:offset + limit]
-    images = thumbnails({pk for row in page for pk in (row[3], row[4])})
+    def matches(row, key):
+        return key == "all" or key == row["state"] or (key == "review" and row["review"]) or (
+            key == "unidentified" and row["state"] == "opened" and not row["reel"])
+
+    present = defaultdict(int)
+    for row in rows:
+        present[row["type"]] += 1
+    if chosen_type is not None:
+        rows = [row for row in rows if row["type"] == chosen_type]
+    counts = {key: sum(1 for row in rows if matches(row, key)) for key in INVENTORY_FILTERS}
+    rows = sorted((row for row in rows if matches(row, status)), key=lambda row: row["sort"])
+    images = thumbnails({pk for row in rows for pk in (row["head"], row["part"])})
+    by_type = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        by_type[row["type"]][row["section"]].append({
+            "head": row["head"], "part": row["part"],
+            "thumbnail": images.get(row["part"]) or images.get(row["head"]),
+            "state": row["state"], "needs_review": row["review"],
+            "stock": stock_payload(snapshot, row["item"]) if row["item"] else None,
+            "unavailable_reel": snapshot_reel_payload(snapshot, row["reel"]) if not row["item"] else None,
+        })
     return {
-        "count": len(rows),
-        "results": [
+        "entries": len(rows),
+        "counts": counts,
+        "types": [{"pk": pk, "name": name, "entries": present[pk]} for pk, name in types.items() if present[pk]],
+        "groups": [
             {
-                "head": head, "part": part, "thumbnail": images.get(part) or images.get(head),
-                "state": state, "needs_review": review,
-                "stock": stock_payload(snapshot, item) if item else None,
-                "unavailable_reel": snapshot_reel_payload(snapshot, reel) if not item else None,
+                "type": {"pk": pk, "name": name},
+                "entries": sum(len(entries) for entries in by_type[pk].values()),
+                "sections": [
+                    {"status": key, "rows": by_type[pk][key]} for key in INVENTORY_SECTIONS if by_type[pk][key]
+                ],
             }
-            for _, _, _, head, part, item, reel, state, review in page
+            for pk, name in types.items() if pk in by_type
         ],
     }
 
