@@ -497,6 +497,7 @@ function fdReelRemaining(reel, options) {
     latest_reading: reel.latest_reading,
     placement: reel.printer?.placement,
     low: reel.alert === 'open',
+    sealed: reel.sealed,
   }, { code: reel.code, ...options });
 }
 
