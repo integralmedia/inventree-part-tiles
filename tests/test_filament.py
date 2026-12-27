@@ -17,7 +17,10 @@ from part.models import Part, PartCategory
 from stock.models import StockItem, StockLocation
 
 from tile_view_plugin import dashboard, reels
-from tile_view_plugin.api import AttentionView, LookupView, OnePackageView, RegisterView, RelinkView, RetireView, SplitView, SummaryView, VariantRetirementsView
+from tile_view_plugin.api import (
+    AttentionView, LookupView, OnePackageView, ReelInventoryView, RegisterView, RelinkView,
+    RetireView, SplitView, SummaryView, VariantRetirementsView,
+)
 from tile_view_plugin.models import CODE_ALPHABET, FilamentReel, ReelEvent, ReelRetirement
 from tile_view_plugin.scope import FilamentScope
 from tile_view_plugin.tile_view import PartTilePlugin
@@ -78,6 +81,75 @@ class FilamentBase(TestCase):
         request = getattr(factory, method)("/plugin/tileview/filament/", data, format="json" if method == "post" else None)
         force_authenticate(request, user=user or self.user)
         return view.as_view(plugin=self.plugin)(request, **kwargs)
+
+
+class ReelInventoryTests(FilamentBase):
+    def inventory(self, **params):
+        response = self.api(ReelInventoryView, data=params)
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.data
+
+    def test_includes_each_current_stock_record_once_and_filters_by_state(self):
+        bulk = self.stock(self.spool, self.sealed, 3)
+        opened = self.open(bulk, quantity="1")
+        sealed = reels.register_reels(
+            self.scope, self.user, stock_item=bulk.pk, expected_quantity="2",
+            confirm_single=True, packages=[{}], quantity="1", sealed=True,
+        )[0]
+        unidentified = self.stock(self.refill, self.drawer, 1)
+        retired = self.register(self.stock(self.refill, self.drawer, 1))
+        self.retire(retired)
+        self.stock(Part.objects.create(name="Screw", category=self.other_category), self.sealed, 5)
+        part_type = ContentType.objects.get_for_model(Part)
+        code_template, _ = ParameterTemplate.objects.get_or_create(name="Filament Code", model_type=part_type)
+        Parameter.objects.create(model_type=part_type, model_id=self.spool.pk, template=code_template, data="10200")
+
+        def rows(**params):
+            return {
+                row["stock"]["pk"]: (row["state"], row["stock"]["reel"]["code"] if row["stock"]["reel"] else None)
+                for row in self.inventory(**params)["results"]
+            }
+
+        expected = {
+            bulk.pk: ("sealed", None), sealed.stock_item_id: ("sealed", sealed.code),
+            unidentified.pk: ("opened", None), opened.stock_item_id: ("opened", opened.code),
+        }
+        self.assertEqual(self.inventory()["count"], 4)
+        self.assertEqual(rows(), expected)
+        self.assertEqual(set(rows(status="sealed")), {bulk.pk, sealed.stock_item_id})
+        self.assertEqual(set(rows(status="opened")), {unidentified.pk, opened.stock_item_id})
+        self.assertEqual(set(rows(status="unidentified")), {unidentified.pk})
+        self.assertEqual(set(rows(search=opened.code.lower())), {opened.stock_item_id})
+        self.assertEqual(set(rows(search=f"black drawer #{unidentified.pk}")), {unidentified.pk})
+        self.assertEqual(rows(search="10200"), expected)
+        first = rows(limit=2)
+        second = rows(limit=2, offset=2)
+        self.assertEqual(len(first), 2)
+        self.assertTrue(first.keys().isdisjoint(second))
+        self.assertEqual(first | second, expected)
+
+    def test_review_keeps_live_location_state_and_includes_stock_exceptions(self):
+        unlocated = self.stock(self.spool, None, 1)
+        unsplit = self.stock(self.refill, self.drawer, 2)
+        missing = self.register(self.stock(self.spool, self.drawer, 1))
+        moved = self.register(self.stock(self.spool, self.drawer, 1))
+        StockItem.objects.filter(pk=missing.stock_item_id).update(quantity=0)
+        StockItem.objects.filter(pk=moved.stock_item_id).update(location=self.sealed)
+        data = self.inventory(status="review")
+        self.assertEqual(data["count"], 4)
+        stock = {row["stock"]["pk"]: row for row in data["results"] if row["stock"]}
+        self.assertEqual(set(stock), {unlocated.pk, unsplit.pk, moved.stock_item_id})
+        self.assertEqual(stock[unlocated.pk]["state"], "unlocated")
+        self.assertEqual(stock[moved.stock_item_id]["state"], "sealed")
+        self.assertEqual(stock[moved.stock_item_id]["stock"]["reel"]["code"], moved.code)
+        self.assertEqual(self.inventory(status="sealed")["results"], [stock[moved.stock_item_id]])
+        unavailable = [row for row in data["results"] if row["unavailable_reel"]]
+        self.assertEqual([row["unavailable_reel"]["code"] for row in unavailable], [missing.code])
+
+    def test_inventory_requires_stock_and_part_view_and_valid_filters(self):
+        viewer = get_user_model().objects.create(username="no-stock-view")
+        self.assertEqual(self.api(ReelInventoryView, user=viewer).status_code, 403)
+        self.assertEqual(self.api(ReelInventoryView, data={"status": "retired"}).status_code, 400)
 
 
 class ReelIdentityTests(FilamentBase):
@@ -340,6 +412,7 @@ class RetirementTests(FilamentBase):
             ("Filament Colour", self.template, "Black"),
             ("Filament Colour", self.refill, "Graphite"),
             ("Filament Brand", self.template, "Example Brand"),
+            ("Filament HEX Code", self.template, "#000000"),
             ("Filament HEX Code", self.refill, "#333333"),
         ):
             parameter, _ = ParameterTemplate.objects.get_or_create(name=name, model_type=part_type)
@@ -352,6 +425,11 @@ class RetirementTests(FilamentBase):
         self.assertEqual(response.data["filament"], {
             "type": "PLA", "colour": "Graphite", "brand": "Example Brand", "hex": "#333333",
         })
+        self.assertEqual(response.data["hex"], "#333333")
+        inherited = self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
+        detail = dashboard.group_detail(self.scope, self.template.pk)
+        colours = {stock["reel"]["code"]: stock["reel"]["hex"] for stock in detail["stock"]}
+        self.assertEqual(colours, {reel.code: "#333333", inherited.code: "#000000"})
 
     def test_retirement_removes_stock_and_lookup_survives_deletion(self):
         reel = self.open(self.stock(self.spool, self.sealed, 1, delete_on_deplete=True), quantity="1")

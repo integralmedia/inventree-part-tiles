@@ -220,6 +220,29 @@ class IngestTests(PrinterBase):
         self.assertTrue(view()["consumed"])
         self.assertFalse(view()["low"])
 
+    def test_live_remaining_includes_thresholds_location_and_current_stock_warnings(self):
+        self.use_settings(LOW_REMAINING_PERCENT=20, BAMBU_RETIRE_PERCENT=5)
+        reel = self.reel()
+        self.link(reel)
+
+        def view():
+            response = self.api(LiveRemainingView, data={"codes": reel.code})
+            self.assertEqual(response.status_code, 200, response.data)
+            return response.data[reel.code]
+
+        self.ingest(slots=[self.tray(remain=21)])
+        self.assertFalse(view()["low"])
+        self.ingest(slots=[self.tray(remain=20)])
+        at_threshold = view()
+        self.assertTrue(at_threshold["low"])
+        self.assertTrue(at_threshold["location"])
+        self.assertEqual(at_threshold["remaining_thresholds"], {"low_percent": 20, "retire_percent": 5})
+        self.assertEqual(at_threshold["exceptions"], [])
+        self.assertEqual(self.api(PrintersView).data["remaining_thresholds"], at_threshold["remaining_thresholds"])
+
+        StockItem.objects.filter(pk=reel.stock_item_id).update(quantity=0)
+        self.assertIn("depleted", [problem["code"] for problem in view()["exceptions"]])
+
     def test_linked_tag_places_reel_and_saves_estimates_only_on_change(self):
         reel = self.reel()
         quantity = reel.stock_item.quantity
@@ -324,6 +347,27 @@ class IngestTests(PrinterBase):
         self.assertEqual(FilamentReel.objects.count(), 2)
         response = self.api(OpenView, "post", {**payload, "tag": {"namespace": "bambu-uuid", "identifier": UUID_A}})
         self.assertEqual(response.status_code, 400)
+
+    def test_registering_opened_stock_can_generate_a_reel_id_and_link_the_tag_atomically(self):
+        self.ingest(slots=[self.tray(remain=75)])
+        bulk = self.stock(self.refill, self.drawer, 3)
+        payload = {"stock_item": bulk.pk, "location": self.drawer.pk, "quantity": "1", "expected_quantity": "3",
+                   "confirm_single": True, "packages": [{"remaining": "1"}],
+                   "tag": {"namespace": "bambu-uuid", "identifier": UUID_A}}
+
+        response = self.api(RegisterView, "post", payload)
+        self.assertEqual(response.status_code, 201)
+        reel = FilamentReel.objects.get(code=response.data["code"])
+        self.assertEqual(reel.part_pk, self.refill.pk)
+        self.assertNotEqual(reel.stock_item_id, bulk.pk)
+        self.assertEqual((self.slot().reel_id, self.slot().reel_source), (reel.pk, "rfid"))
+        self.assertEqual(self.printer_readings(reel), [75])
+
+        response = self.api(RegisterView, "post", {**payload, "expected_quantity": "2"})
+        self.assertEqual(response.status_code, 409)
+        bulk.refresh_from_db()
+        self.assertEqual((bulk.quantity, bulk.location_id), (2, self.drawer.pk))
+        self.assertEqual(FilamentReel.objects.count(), 1)
 
     def test_reel_choices_group_variants_with_open_reels_and_unidentified_stock(self):
         tagged = self.reel()
@@ -479,6 +523,30 @@ class MatchingTests(PrinterBase):
         self.ingest(slots=[self.tray(color="FFFFFFFF", remain=79)])
         slot = printers.overview(self.plugin, self.user)["printers"][1]["ams"][0]["slots"][0]
         self.assertEqual(slot["mismatch"]["code"], "10101")
+
+    def test_matching_thumbnail_prefers_the_template_and_falls_back_to_a_variant_without_stock(self):
+        from tile_view_plugin import matching
+
+        head, variant = self.white_spool.variant_of_id, self.white_spool.pk
+        images = {head: "/media/white.png", variant: "/media/white-spool.png"}
+        for expected in ("/media/white.png", "/media/white-spool.png"):
+            with mock.patch.object(matching, "thumbnails", return_value=images):
+                match = matching.Matcher(self.plugin).suggest("PLA", "PLA Basic", "FFFFFFFF")[0]
+                self.assertEqual((match["part"], match["thumbnail"], match["reels"]), (head, expected, []))
+            images.pop(head, None)
+
+    def test_linked_slot_uses_the_reels_filament_even_when_the_printer_reports_another_colour(self):
+        from tile_view_plugin import matching
+
+        reel = self.open(self.stock(self.white_spool, self.sealed, 1), quantity="1")
+        self.link(reel)
+        self.ingest(slots=[self.tray(color="000000FF")])
+        with mock.patch.object(matching, "thumbnails", return_value={self.white_spool.pk: "/media/white-spool.png"}):
+            slot = printers.overview(self.plugin, self.user)["printers"][1]["ams"][0]["slots"][0]
+        self.assertEqual(slot["state"], "linked")
+        filament = slot["filament"]
+        self.assertEqual((filament["code"], filament["hex"], filament["thumbnail"]),
+                         ("10100", "#FCFCFC", "/media/white-spool.png"))
 
 
 class SlotLocationTests(PrinterBase):

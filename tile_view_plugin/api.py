@@ -109,6 +109,12 @@ class ReelChoicesView(FilamentView):
         return Response(dashboard.reel_choices(self.scope()))
 
 
+class ReelInventoryView(FilamentView):
+    def get(self, request):
+        self.check_view(request)
+        return Response(dashboard.reel_inventory(self.scope(), request.query_params))
+
+
 class LookupView(FilamentView):
     def get(self, request, code):
         self.check_view(request)
@@ -504,6 +510,7 @@ VIEWS = {
     "one-package": OnePackageView,
     "reel": LookupView,
     "reel-choices": ReelChoicesView,
+    "reel-inventory": ReelInventoryView,
     "live-remaining": LiveRemainingView,
     "retire": RetireView,
     "open-sealed": OpenSealedView,

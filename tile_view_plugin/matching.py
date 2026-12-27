@@ -7,7 +7,7 @@ category is the product line, so the closest colour within the matching line is 
 
 import re
 
-from .scope import filament_category, info_parameters
+from .scope import filament_category, group_thumbnail, info_parameters, thumbnails
 
 CLOSE = 6.0
 MAX_DISTANCE = 25.0
@@ -64,6 +64,7 @@ class Matcher:
         self.filaments = []
         self.by_part = {}
         self._reels = None
+        self._thumbnails = None
         category = filament_category(plugin, required=False)
         if category is None:
             return
@@ -84,14 +85,14 @@ class Matcher:
                 for key, value in params.get(pk, {}).items():
                     info.setdefault(key, value)
             rgb = parse_hex(info.get("hex"))
-            if rgb is None:
-                continue
             filament = {
                 "part": head, "name": rows[head]["name"], "code": info.get("code", ""), "colour": info.get("colour", ""),
                 "brand": info.get("brand", ""), "hex": info.get("hex", ""), "type": rows[head]["category__name"] or "",
-                "type_key": type_key(rows[head]["category__name"]), "lab": to_lab(rgb), "members": members,
+                "type_key": type_key(rows[head]["category__name"]), "lab": to_lab(rgb) if rgb is not None else None,
+                "members": members,
             }
-            self.filaments.append(filament)
+            if rgb is not None:
+                self.filaments.append(filament)
             for pk in members:
                 self.by_part[pk] = filament
 
@@ -118,12 +119,20 @@ class Matcher:
                     {"code": reel.code, "part_name": reel.part_name, "kind": reel.kind, "location": reel.location_name})
         return self._reels
 
-    def describe(self, filament, distance):
+    def details(self, filament):
         return {
             "part": filament["part"], "name": filament["name"], "code": filament["code"], "colour": filament["colour"],
             "brand": filament["brand"], "hex": filament["hex"], "type": filament["type"],
-            "distance": round(distance, 1), "close": distance <= CLOSE,
         }
+
+    def presentation(self, part_pk):
+        filament = self.by_part.get(part_pk)
+        if filament is None:
+            return None
+        if self._thumbnails is None:
+            self._thumbnails = thumbnails(self.by_part.keys())
+        image = self._thumbnails.get(filament["part"]) or group_thumbnail(filament["members"], self._thumbnails)
+        return {**self.details(filament), "thumbnail": image}
 
     def suggest(self, material, sub_brand, color, limit=3):
         """Closest filaments in the best matching product line, each with its open untagged reels."""
@@ -142,7 +151,8 @@ class Matcher:
         for tier, distance, filament in scored:
             if tier != best or distance > limit_distance or len(results) >= limit:
                 break
-            item = self.describe(filament, distance)
+            item = self.presentation(filament["part"])
+            item.update(distance=round(distance, 1), close=distance <= CLOSE)
             item["reels"] = [reel for pk in filament["members"] for reel in reels.get(pk, [])][:REELS_PER_SUGGESTION]
             results.append(item)
         return results
@@ -151,10 +161,10 @@ class Matcher:
         """The reel's filament when the printer reports a clearly different colour or product line, else None."""
         filament = self.by_part.get(part_pk)
         rgb = parse_hex(color)
-        if filament is None or rgb is None:
+        if filament is None or filament["lab"] is None or rgb is None:
             return None
         distance = delta_e(to_lab(rgb), filament["lab"])
         wrong_type = (material or sub_brand) and self.tier(filament, material, sub_brand) == 2
         if distance <= MISMATCH and not wrong_type:
             return None
-        return self.describe(filament, distance)
+        return {**self.details(filament), "distance": round(distance, 1), "close": distance <= CLOSE}

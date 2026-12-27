@@ -254,6 +254,8 @@ A filament is flagged **Reorder** when its cover is below **Reorder cover (days)
 
 Stock is classified by location: anything under **Opened filament location** is opened, anything in another location is sealed, and stock without a location has no location. The **With Spool** checkbox parameter marks spools; anything else counts as a refill.
 
+Use **Manage Reels** in the dashboard toolbar to see current filament stock across all variants, including sealed packages and opened stock without a reel ID. Search by reel ID, filament name or code, stock number, or location. Use **Opened without ID** to label existing opened stock, or **Needs review** to find stock with no location or other tracking issues. The opened-stock notice on a filament card opens the **Opened without ID** filter directly. A sealed stock entry can hold multiple packages: opening one gives just that package a reel ID and leaves the rest sealed. You can also label packages before opening them. Retired reels stay in Reel ID lookup and variant history rather than the current-stock list.
+
 #### Reel IDs
 
 Every opened spool or refill gets a 4-character reel ID such as `M2SX` or `8AG3`. The ID identifies one load of filament, not the physical spool. Once the load is depleted, retire its ID. When you mount a new refill on the empty spool, label it with the new load's ID. IDs use `A–Z` and `2–9`, leaving out `I`, `O`, `0` and `1`, and are never reused.
@@ -307,6 +309,10 @@ A reel whose stock was deleted, used up or recounted in InvenTree stays listed u
 Type an ID in the **Reel ID** box in the toolbar to see any reel, including retired ones, with its full history.
 
 Each reel shows its **Printer slot**, linked **Bambu RFID** tag and whether **Printer estimates** are on. See [Bambu Lab printers](#bambu-lab-printers).
+
+Visible reel meters refresh their saved estimates every five seconds. The **Slots & tags** view refreshes reported slot estimates about every 20 seconds, even for slots without a linked reel. The fill uses the filament color when known. Amber glows indicate low filament or an issue to review; red indicates near-empty filament, missing or depleted stock, or a reel identity conflict. Low-filament glows get stronger as the reel empties. With reduced motion enabled, warnings use a static outline.
+
+Hover over, keyboard-focus or tap a meter to see the current warnings, estimate and its source and time when known, reel or link status, and location. A failed refresh keeps the last known value and marks it as unavailable for live updates.
 
 #### Bambu Lab printers
 
@@ -376,7 +382,7 @@ Settings: **Move reels with printer slots** (on), **Printers location** and **Un
 4. **Approve the collector.** The log prints a fingerprint. Open **Printers › Settings**, compare the fingerprint and press **Approve**. Revoking the key wipes all stored access codes. A new container generates a new key that needs approval again.
 5. **Add printers.** Discovered printers appear under **Found on the network**; press **Add…**. Or use **Add printer…** with the serial number and IP. Enter the **access code** shown on the printer's network settings. The code is encrypted with the collector's public key; InvenTree cannot read it back. LAN-only mode is not required. Give each printer a DHCP reservation.
 6. **Trust the certificate.** The collector reads the printer's TLS certificate without sending credentials, then offers it. Compare the subject (the printer serial) and press **Trust certificate**. The collector then connects only to that exact certificate. A changed certificate (factory reset or board swap) stops the connection until you trust it again.
-7. **Link tags.** Load Bambu spools; their tags appear as **Unlinked tags**. Link each one to the reel ID on the spool. Assign untagged spools by hand.
+7. **Link tags.** Load Bambu spools; their tags appear as **Unlinked tags**. In **Link tag to reel**, pick or enter the reel ID on the spool. If it has no ID, choose **Assign ID** next to the matching opened stock (spool or refill variant), or **Open new reel** for a sealed package. Either action can generate the ID and link the tag together. Assign untagged spools by hand.
 8. Turn on **Printer remaining estimates** once the slot data looks right.
 
 Plugin settings: **Printer remaining estimates** (default off), **Printer collector user**, **Printer notification group**, **Printer data freshness (minutes)** (15), **Printer full refresh (minutes)** (15), **Unlinked tag reminder (hours)** (0 = once per insertion), **Suggest retiring at (%)** (0 = off), **Printer history retention (days)** (90; audit events are kept), **Printer discovery** (on).

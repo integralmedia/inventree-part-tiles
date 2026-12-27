@@ -46,7 +46,7 @@ from .scope import (
     PUSHALL_MINUTES,
     REMINDER_HOURS,
     RETENTION_DAYS,
-    RETIRE_PERCENT,
+    remaining_thresholds,
 )
 from .reels import (
     FRACTION_PLACES, ReelConflict, location_name, lock_reel, normalize_code, num, record_event, require_text, user_name,
@@ -1352,10 +1352,13 @@ def annotate_matches(plugin, printer_rows, unlinked):
     """Suggest filament parts for unidentified spools and flag linked reels whose colour or type disagrees."""
     slots = [slot for row in printer_rows for unit in row["ams"] for slot in unit["slots"]]
     slots += [slot for row in printer_rows for slot in row["external"]]
-    if not unlinked and not any(slot["state"] in ("unlinked", "no_identity", "linked", "manual") for slot in slots):
+    if not unlinked and not any(slot["reel"] or slot["state"] in ("unlinked", "no_identity", "retired_conflict") for slot in slots):
         return
     matcher = Matcher(plugin)
     for slot in slots:
+        reel = slot["reel"] or (slot["tag_reel"] if slot["state"] == "retired_conflict" else None)
+        if reel:
+            slot["filament"] = matcher.presentation(reel["part"])
         if slot["state"] in ("unlinked", "no_identity"):
             slot["suggestions"] = matcher.suggest(slot["material"], slot["sub_brand"], slot["color"])
         elif slot["state"] in ("linked", "manual") and slot["reel"]:
@@ -1429,6 +1432,7 @@ def overview(plugin, user):
         "unlinked": unlinked,
         "health": health(plugin, now),
         "auto_remaining": auto_enabled(plugin),
+        "remaining_thresholds": remaining_thresholds(plugin),
         "fresh_minutes": int(window.total_seconds() // 60),
         "is_staff": staff,
         "slot_locations": locations.auto_enabled(plugin),
@@ -1459,7 +1463,7 @@ def overview(plugin, user):
 
 def retire_suggestions(plugin, reels, readings):
     """Active reels whose latest printer reading is at or below the retire-suggestion threshold."""
-    threshold = Decimal(max(0, min(50, setting(plugin, RETIRE_PERCENT, 0)))) / 100
+    threshold = Decimal(remaining_thresholds(plugin)["retire_percent"]) / 100
     result = []
     for reel in reels:
         latest = readings[reel.pk][-1] if readings[reel.pk] else None

@@ -4,6 +4,7 @@ from collections import defaultdict
 from copy import copy
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from functools import cached_property
 
 from django.conf import settings
 from django.db.models import Exists, OuterRef, Q, Subquery
@@ -26,7 +27,7 @@ from .locations import shelving
 from .opened_filament import with_opened_stock
 from .preferences import DASHBOARD_FILTERS, FILTER_KEYS, NEEDS_REVIEW_FILTER, OPENED_FILAMENT_FILTER
 from .reels import alert_state, holds_several, location_name, normalize_code, num, opened_from, reading_mode, reel_exceptions
-from .scope import comparable, info_parameters, spool_part_ids, unit_key
+from .scope import comparable, group_thumbnail, info_parameters, spool_part_ids, thumbnails, unit_key
 
 DEFAULT_DAYS = 90
 PRELIMINARY_DAYS = 30
@@ -237,6 +238,10 @@ class Snapshot:
     def kind(self, part_id):
         return "spool" if part_id in self.spools else "refill"
 
+    @cached_property
+    def reel_colours(self):
+        return reel_colours(reel.part_pk for reel in self.reels)
+
     def alert(self, reel):
         return alert_state(self.readings[reel.pk], self.dismissals[reel.pk], self.scope.low_percent)
 
@@ -341,6 +346,7 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
             open_reels.append(reel_payload(
                 reel, scope, available=True, readings=snapshot.readings[reel.pk],
                 dismissals=snapshot.dismissals[reel.pk], printer=snapshot.printer[reel.pk],
+                hex_colour=snapshot.reel_colours.get(reel.part_pk),
             ))
         row = rows[item.part_id]
         row["in_stock"] += item.quantity
@@ -636,22 +642,6 @@ def summary(request, scope, params, panel_category, include_on_order):
     }
 
 
-def thumbnails(pks):
-    """Thumbnail URL per part pk; parts without an image are omitted."""
-    result = {}
-    for part in Part.objects.filter(pk__in=pks).exclude(image="").exclude(image__isnull=True).only("pk", "image"):
-        try:
-            result[part.pk] = part.get_thumbnail_url()
-        except Exception:  # noqa: BLE001 - a broken image file must not break the dashboard
-            continue
-    return result
-
-
-def group_thumbnail(members, images):
-    """The first image in the group, preferring the head, so templates without a photo still show a variant's."""
-    return next((images[pk] for pk in members if pk in images), None)
-
-
 # ── Detail payloads ──────────────────────────────────────────────────────────
 
 def stamp(value):
@@ -703,7 +693,7 @@ def retirement_payload(record):
     }
 
 
-def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None, printer=None, history=False):
+def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None, printer=None, history=False, hex_colour=None):
     item = reel.stock_item
     if printer is None:
         printer = printers.reel_info([reel], scope.plugin)[reel.pk]
@@ -744,6 +734,8 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
         "stock_item_pk": reel.stock_item_pk,
         "exceptions": reel_exceptions(reel, item, scope.opened_ids, available) if active else [],
         "reading_mode": reading_mode(reel),
+        "hex": hex_colour,
+        "remaining_thresholds": scope.remaining_thresholds,
         "latest_reading": reading_payload(readings[-1] if readings else None),
         "alert": alert_state(readings, dismissals, scope.low_percent) if active else "closed",
         "shelving": shelving(scope.layout, reel, item, printer["placement"], available) if active else None,
@@ -808,6 +800,30 @@ def reel_filament(chain, category):
     return info
 
 
+def reel_colours(part_ids):
+    """Resolve variant colours in batches, including ancestors outside the filament category."""
+    ids = set(part_ids) - {None}
+    parents = {}
+    pending = ids
+    while pending:
+        rows = dict(Part.objects.filter(pk__in=pending).values_list("pk", "variant_of_id"))
+        parents.update(rows)
+        pending = set(rows.values()) - parents.keys() - {None}
+    parameters = info_parameters(parents)
+    colours = {}
+    for pk in ids:
+        seen = set()
+        ancestor = pk
+        while ancestor and ancestor not in seen:
+            colour = parameters.get(ancestor, {}).get("hex")
+            if colour:
+                colours[pk] = colour
+                break
+            seen.add(ancestor)
+            ancestor = parents.get(ancestor)
+    return colours
+
+
 def lookup(scope, code):
     canonical = normalize_code(code)
     reel = scoped_reels(scope).select_related("stock_item__part", "stock_item__location").filter(code=canonical).first()
@@ -817,6 +833,7 @@ def lookup(scope, code):
     chain, category = part_lineage(reel.part_pk)
     payload["thumbnail"] = lineage_thumbnail(reel.part_pk, chain=chain)
     payload["filament"] = reel_filament(chain, category)
+    payload["hex"] = payload["filament"].get("hex")
     return payload
 
 
@@ -838,25 +855,130 @@ def live_remaining(scope, codes):
     ))
     readings = RemainingReading.objects.in_bulk({r.latest_reading_id for r in reels if r.latest_reading_id})
     placements = printers.reel_placements([r.pk for r in reels], scope.plugin)
-    items = {item.pk: item for item in StockItem.objects.filter(pk__in=[r.stock_item_id for r in reels if r.stock_item_id])}
+    items = StockItem.objects.select_related("part", "location").in_bulk({r.stock_item_id for r in reels if r.stock_item_id})
     available = set(StockItem.objects.filter(StockItem.IN_STOCK_FILTER, pk__in=items).values_list("pk", flat=True))
     result = {}
     threshold = Decimal(scope.low_percent) / 100
     for reel in reels:
         reading = readings.get(reel.latest_reading_id)
+        item = items.get(reel.stock_item_id)
+        in_stock = reel.stock_item_id in available
         active = reel.status == FilamentReel.Status.ACTIVE
         result[reel.code] = {
             "status": reel.status,
+            "sealed": reel.sealed,
+            "location": location_name(item.location) if item else reel.location_name,
+            "exceptions": reel_exceptions(reel, item, scope.opened_ids, in_stock) if active else [],
+            "remaining_thresholds": scope.remaining_thresholds,
             "latest_reading": reading_payload(reading),
             "low": bool(active and reading and reading.fraction <= threshold and (
                 reel.dismissed_reading is None or reel.reopened
             )),
             "consumed": reel.status == FilamentReel.Status.RETIRED and reel.retirement_reason == ReelRetirement.Reason.CONSUMED,
             "placement": placements.get(reel.pk),
-            "shelving": shelving(scope.layout, reel, items.get(reel.stock_item_id), placements.get(reel.pk),
-                                 reel.stock_item_id in available) if active else None,
+            "shelving": shelving(scope.layout, reel, item, placements.get(reel.pk), in_stock) if active else None,
         }
     return result
+
+
+def snapshot_reel_payload(snapshot, reel):
+    return reel_payload(
+        reel, snapshot.scope, available=reel.stock_item_id in snapshot.in_stock_ids,
+        readings=snapshot.readings[reel.pk], dismissals=snapshot.dismissals[reel.pk],
+        printer=snapshot.printer[reel.pk], hex_colour=snapshot.reel_colours.get(reel.part_pk),
+    )
+
+
+def stock_payload(snapshot, item):
+    reel = snapshot.reel_by_item.get(item.pk)
+    return {
+        "pk": item.pk,
+        "part": item.part_id,
+        "part_name": item.part.full_name,
+        "kind": snapshot.kind(item.part_id),
+        "unit": item.part.units or "",
+        "unit_bucket": unit_key(item.part.units),
+        "quantity": num(item.quantity),
+        "unallocated": num(item.unallocated_quantity()),
+        "serialized": item.serialized,
+        "location": location_name(item.location),
+        "location_pk": item.location_id,
+        "state": snapshot.item_state(item),
+        "reel": snapshot_reel_payload(snapshot, reel) if reel else None,
+    }
+
+
+def reel_inventory(scope, params):
+    """Current stock and active reel exceptions, paged by stock entry rather than package."""
+    status = params.get("status", "all")
+    if status not in {"all", "opened", "sealed", "unidentified", "review"}:
+        raise ValidationError({"status": "Choose a supported reel inventory filter."})
+    try:
+        limit = min(max(int(params.get("limit", 25)), 1), MAX_PAGE)
+        offset = max(int(params.get("offset", 0)), 0)
+    except ValueError:
+        raise ValidationError({"limit": "Use numeric paging values."})
+    terms = params.get("search", "").casefold().split()
+    index = PartIndex(scope)
+    snapshot = Snapshot(scope, index.parts.keys())
+    parameters = info_parameters(index.parts.keys()) if terms else {}
+    item_parts = {item.part_id for item in snapshot.items}
+    reel_parts = {reel.stock_item.part_id if reel.stock_item else reel.part_pk for reel in snapshot.reels}
+    heads = {part: index.head(part) for part in item_parts | reel_parts | parameters.keys()}
+    group_codes = defaultdict(set)
+    for part, info in parameters.items():
+        if info.get("code"):
+            group_codes[heads[part]].add(info["code"])
+    rows = []
+
+    def add(part, item, reel, state, review):
+        if status != "all" and not (
+            status == state or (status == "review" and review)
+            or (status == "unidentified" and state == "opened" and not reel)
+        ):
+            return
+        head = heads[part]
+        name = item.part.full_name if item else reel.part_name
+        stock_pk = item.pk if item else reel.stock_item_pk
+        if terms:
+            fields = [name, reel.code if reel else "", f"stock #{stock_pk}" if stock_pk else "",
+                      location_name(item.location) if item else reel.location_name]
+            for pk in {head, part}:
+                fields.extend((index.parts[pk]["name"], index.parts[pk]["IPN"]))
+            fields.extend(group_codes[head])
+            text = " ".join(field for field in fields if field).casefold()
+            if not all(term in text for term in terms):
+                return
+        rows.append((name.casefold(), stock_pk or 0, reel.code if reel else "", head, part, item, reel, state, review))
+
+    for item in snapshot.items:
+        reel = snapshot.reel_by_item.get(item.pk)
+        state = "unlocated" if item.location_id is None else "opened" if scope.is_opened(item.location_id) else "sealed"
+        review = state == "unlocated" or (
+            bool(snapshot.exceptions[reel.pk]) if reel else
+            state == "opened" and holds_several(item.part.units, item.quantity)
+        )
+        add(item.part_id, item, reel, state, review)
+    for reel in snapshot.reels:
+        if reel.stock_item_id not in snapshot.in_stock_ids:
+            part = reel.stock_item.part_id if reel.stock_item else reel.part_pk
+            add(part, None, reel, "unavailable", True)
+
+    rows.sort(key=lambda row: row[:3])
+    page = rows[offset:offset + limit]
+    images = thumbnails({pk for row in page for pk in (row[3], row[4])})
+    return {
+        "count": len(rows),
+        "results": [
+            {
+                "head": head, "part": part, "thumbnail": images.get(part) or images.get(head),
+                "state": state, "needs_review": review,
+                "stock": stock_payload(snapshot, item) if item else None,
+                "unavailable_reel": snapshot_reel_payload(snapshot, reel) if not item else None,
+            }
+            for _, _, _, head, part, item, reel, state, review in page
+        ],
+    }
 
 
 def group_detail(scope, head):
@@ -884,30 +1006,9 @@ def group_detail(scope, head):
         }
         for pk in members
     ]
-    stock = []
-    for item in snapshot.items:
-        reel = snapshot.reel_by_item.get(item.pk)
-        stock.append({
-            "pk": item.pk,
-            "part": item.part_id,
-            "part_name": item.part.full_name,
-            "kind": snapshot.kind(item.part_id),
-            "unit": item.part.units or "",
-            "unit_bucket": unit_key(item.part.units),
-            "quantity": num(item.quantity),
-            "unallocated": num(item.unallocated_quantity()),
-            "serialized": item.serialized,
-            "location": location_name(item.location),
-            "location_pk": item.location_id,
-            "state": snapshot.item_state(item),
-            "reel": reel_payload(
-                reel, scope, available=True, readings=snapshot.readings[reel.pk], dismissals=snapshot.dismissals[reel.pk],
-                printer=snapshot.printer[reel.pk],
-            ) if reel else None,
-        })
+    stock = [stock_payload(snapshot, item) for item in snapshot.items]
     missing = [
-        reel_payload(reel, scope, available=False, readings=snapshot.readings[reel.pk], dismissals=snapshot.dismissals[reel.pk],
-                     printer=snapshot.printer[reel.pk])
+        snapshot_reel_payload(snapshot, reel)
         for reel in snapshot.reels if reel.stock_item_id not in snapshot.in_stock_ids
     ]
     history = ReelRetirement.objects.filter(part_pk__in=members).select_related("reel", "reversal").order_by("-retired_at", "-pk")

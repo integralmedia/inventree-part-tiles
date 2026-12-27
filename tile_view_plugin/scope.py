@@ -34,6 +34,24 @@ KG_UNITS = {"kg", "kilogram", "kilograms"}
 COUNT_UNITS = {"ea", "each", "pcs", "pc", "piece", "pieces"}
 
 
+def thumbnails(pks):
+    """Thumbnail URL per part pk; parts without an image are omitted."""
+    from part.models import Part
+
+    result = {}
+    for part in Part.objects.filter(pk__in=pks).exclude(image="").exclude(image__isnull=True).only("pk", "image"):
+        try:
+            result[part.pk] = part.get_thumbnail_url()
+        except Exception:  # noqa: BLE001 - a broken image file must not break the dashboard
+            continue
+    return result
+
+
+def group_thumbnail(members, images):
+    """The first image in the group, preferring the head, so templates without a photo still show a variant's."""
+    return next((images[pk] for pk in members if pk in images), None)
+
+
 class ScopeError(ValidationError):
     """Raised when the configured filament scope is missing or invalid."""
 
@@ -47,6 +65,14 @@ def setting_int(plugin, key):
         return int(plugin.get_setting(key))
     except (TypeError, ValueError):
         return None
+
+
+def remaining_thresholds(plugin):
+    low = setting_int(plugin, LOW_REMAINING_PERCENT)
+    return {
+        "low_percent": low if low is not None and 0 < low < 100 else 20,
+        "retire_percent": max(0, min(50, setting_int(plugin, RETIRE_PERCENT) or 0)),
+    }
 
 
 def filament_category(plugin, required=True):
@@ -77,9 +103,9 @@ class FilamentScope:
         self.category_ids = set(self.category.getUniqueChildren().values_list("pk", flat=True))
         self.opened_ids = set(self.location.getUniqueChildren().values_list("pk", flat=True))
         cover = setting_int(plugin, FORECAST_COVER_DAYS)
-        low = setting_int(plugin, LOW_REMAINING_PERCENT)
         self.cover_days = cover if cover and cover > 0 else 30
-        self.low_percent = low if low is not None and 0 < low < 100 else 20
+        self.remaining_thresholds = remaining_thresholds(plugin)
+        self.low_percent = self.remaining_thresholds["low_percent"]
 
     @property
     def layout(self):
