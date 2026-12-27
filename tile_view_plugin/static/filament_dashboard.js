@@ -14,6 +14,11 @@ const FD_DASHBOARD_FILTERS = [FD_OPENED_FILTER, FD_REVIEW_FILTER];
 const FD_LAST_LOCATION_KEY = 'inventree_filament_open_location';
 const FD_TAB_KEY = 'inventree_filament_dashboard_tab';
 const FD_LAST_SHELF_KEY = 'inventree_filament_last_shelf';
+const FD_SPECTRUM_COLLAPSED_KEY = 'inventree_filament_spectrum_collapsed';
+const FD_SPECTRUM_MODE_KEY = 'inventree_filament_spectrum_mode';
+const FD_SPECTRUM_OOS_KEY = 'inventree_filament_spectrum_oos';
+const FD_MULTI_RE = /\b(rainbow|gradient|multi[\s-]?colou?r|dual[\s-]?colou?r|dual[\s-]?silk|tri[\s-]?colou?r)\b/i;
+const FD_RAINBOW_GRADIENT = 'linear-gradient(135deg, #ff595e, #ffca3a, #8ac926, #1982c4, #6a4c93)';
 const FD_REEL_FILTERS = [
   ['all', 'All'], ['opened', 'Opened'], ['sealed', 'Sealed'], ['unidentified', 'Opened without ID'], ['review', 'Needs review'],
   ['shelving', 'Needs shelving'],
@@ -226,32 +231,251 @@ function fdMoney(amount, currency) {
   }
 }
 
-function fdFilamentBackground(hex) {
-  const colours = String(hex || '').split(/[\s,;/]+/).map(value => value.replace(/^#?/, '#'))
-    .filter(value => /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value) && value !== '#00000000');
-  return colours.length > 1 ? `linear-gradient(135deg, ${colours.join(', ')})` : colours[0];
+function fdParseHexColours(value) {
+  const tokens = Array.isArray(value) ? value : String(value || '').split(/[\s,;/+]+/);
+  const out = [];
+  for (const token of tokens) {
+    const raw = String(token || '').trim().replace(/^#/, '');
+    if (!/^([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(raw) || raw === '00000000') continue;
+    const expanded = raw.length === 3 ? [...raw].map(char => char.repeat(2)).join('') : raw;
+    const hex = `#${expanded.slice(0, 6).toUpperCase()}`;
+    if (!out.includes(hex)) out.push(hex);
+  }
+  return out;
 }
 
-function fdColourSwatch(hex) {
-  const background = fdFilamentBackground(hex);
+function fdSlotColors(obj) {
+  return obj?.colors?.length ? obj.colors : obj?.color;
+}
+
+function fdFilamentBackground(hex, colourName = '') {
+  const colours = fdParseHexColours(hex);
+  if (colours.length > 1) return `linear-gradient(135deg, ${colours.join(', ')})`;
+  if (colours.length === 1) return colours[0];
+  if (FD_MULTI_RE.test(String(colourName || ''))) return FD_RAINBOW_GRADIENT;
+  return undefined;
+}
+
+function fdColourSwatch(hex, colourName = '') {
+  const background = fdFilamentBackground(hex, colourName);
   if (!background) return null;
   const swatch = fdEl('span', 'fd-colour');
   swatch.style.background = background;
   return swatch;
 }
 
-function fdSlotHeaderColour(value) {
-  let hex = String(value || '').trim().split(/[\s,;/]+/)[0].replace(/^#/, '');
-  if (!/^([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex) || hex === '00000000') return null;
-  if (hex.length === 3) hex = [...hex].map(char => char.repeat(2)).join('');
-  hex = hex.slice(0, 6);
-  const [r, g, b] = hex.match(/../g).map(pair => {
+function fdHexLuminance(hex) {
+  const [r, g, b] = hex.slice(1, 7).match(/../g).map(pair => {
     const channel = parseInt(pair, 16) / 255;
     return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
   });
-  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  return { background: `#${hex}`, foreground: luminance >= 0.179 ? '#000' : '#fff' };
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
+
+function fdSlotHeaderColour(value) {
+  const colours = fdParseHexColours(value);
+  if (!colours.length) return null;
+  const avgLuminance = colours.reduce((sum, hex) => sum + fdHexLuminance(hex), 0) / colours.length;
+  const background = colours.length > 1 ? `linear-gradient(135deg, ${colours.join(', ')})` : colours[0];
+  return { background, foreground: avgLuminance >= 0.179 ? '#000' : '#fff' };
+}
+
+function fdRgbToOklch(hex) {
+  const [sr, sg, sb] = hex.slice(1, 7).match(/../g).map(pair => {
+    const c = parseInt(pair, 16) / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  const lum = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+  const l = Math.cbrt(0.4122214708 * sr + 0.5363325363 * sg + 0.0514459929 * sb);
+  const m = Math.cbrt(0.2119034982 * sr + 0.6806995451 * sg + 0.1073969566 * sb);
+  const s = Math.cbrt(0.0883024619 * sr + 0.2817188376 * sg + 0.6299787005 * sb);
+  const L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+  const a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+  const b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+  const C = Math.hypot(a, b);
+  const h = (Math.atan2(b, a) * 180 / Math.PI + 360) % 360;
+  return { L, C, h, lum };
+}
+
+function fdClassifySpectrum(item) {
+  const colours = fdParseHexColours(item.hex);
+  const isMulti = colours.length > 1 || FD_MULTI_RE.test(`${item.colour || ''} ${item.name || ''}`);
+  if (isMulti) {
+    const primary = colours.length ? fdRgbToOklch(colours[0]) : { L: 0.6, C: 0.15, h: 0, lum: 0.45 };
+    const hueOrder = (primary.h - 16 + 360) % 360;
+    return { group: 'multi', colours, oklch: primary, hueOrder, band: Math.floor(hueOrder / 12) };
+  }
+  if (!colours.length) {
+    return { group: 'missing', colours: [], oklch: { L: 0.6, C: 0, h: 0, lum: 0.5 }, hueOrder: 999, band: 999 };
+  }
+  const oklch = fdRgbToOklch(colours[0]);
+  const shadeWord = /\b(white|black|gr[ae]y|silver|charcoal|clear|transparent|natural|ivory)\b/i.test(item.colour || '');
+  if (oklch.C < 0.032 || oklch.L < 0.16 || (oklch.L > 0.955 && oklch.C < 0.05) || (oklch.C < 0.052 && shadeWord)) {
+    return { group: 'shades', colours, oklch, hueOrder: 0, band: 0 };
+  }
+  const hueOrder = (oklch.h - 16 + 360) % 360;
+  return { group: 'rainbow', colours, oklch, hueOrder, band: Math.floor(hueOrder / 8) };
+}
+
+function fdSortSpectrumGroup(entries, group) {
+  const titleCmp = (a, b) => (a.item.title || '').localeCompare(b.item.title || '');
+  if (group === 'shades') {
+    return entries.sort((a, b) => (b.meta.oklch.L - a.meta.oklch.L) || titleCmp(a, b));
+  }
+  if (group === 'missing') {
+    return entries.sort((a, b) => (a.item.type || '').localeCompare(b.item.type || '') || titleCmp(a, b));
+  }
+  if (group === 'multi') {
+    return entries.sort((a, b) => (a.meta.hueOrder - b.meta.hueOrder) || (b.meta.oklch.L - a.meta.oklch.L) || titleCmp(a, b));
+  }
+  // Serpentine lightness within tight OKLCH hue bands keeps adjacent bars visually smooth.
+  return entries.sort((a, b) => {
+    if (a.meta.band !== b.meta.band) return a.meta.band - b.meta.band;
+    const ld = a.meta.band % 2 === 0 ? (b.meta.oklch.L - a.meta.oklch.L) : (a.meta.oklch.L - b.meta.oklch.L);
+    return ld || (a.meta.hueOrder - b.meta.hueOrder) || titleCmp(a, b);
+  });
+}
+
+function fdEffectiveQty(item) {
+  return (Number(item.sealed) || 0) + (Number(item.opened) || 0) + (Number(item.unlocated) || 0) + (Number(item.review) || 0);
+}
+
+function fdDominantUnit(items) {
+  const counts = new Map();
+  for (const item of items) {
+    const unit = item.unit || 'kg';
+    counts.set(unit, (counts.get(unit) || 0) + 1);
+  }
+  let best = 'kg';
+  let bestCount = -1;
+  for (const [unit, count] of counts) {
+    if (count > bestCount || (count === bestCount && unit === 'kg')) {
+      best = unit;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+function fdSpoolRefillNote(spool, refill, unit) {
+  const parts = [];
+  if (Number(spool) > 0) parts.push(`${fdQty(spool, unit, 1)} spool`);
+  if (Number(refill) > 0) parts.push(`${fdQty(refill, unit, 1)} refill`);
+  return parts.join(' \u00b7 ');
+}
+
+function fdBarToneVars(meta) {
+  if (!meta.colours.length) {
+    return {
+      edge: 'var(--mantine-color-default-border)',
+      hatchA: 'rgba(128, 128, 128, 0.24)',
+      hatchB: 'rgba(128, 128, 128, 0.08)',
+    };
+  }
+  const avgLum = meta.colours.reduce((sum, hex) => sum + fdHexLuminance(hex), 0) / meta.colours.length;
+  if (avgLum > 0.62) {
+    return { edge: 'rgba(0, 0, 0, 0.18)', hatchA: 'rgba(0, 0, 0, 0.14)', hatchB: 'rgba(255, 255, 255, 0.14)' };
+  }
+  if (avgLum < 0.14) {
+    return { edge: 'rgba(255, 255, 255, 0.24)', hatchA: 'rgba(255, 255, 255, 0.24)', hatchB: 'rgba(255, 255, 255, 0.02)' };
+  }
+  return { edge: 'rgba(0, 0, 0, 0.16)', hatchA: 'rgba(255, 255, 255, 0.28)', hatchB: 'rgba(0, 0, 0, 0.06)' };
+}
+
+const fdSpectrumPopover = {
+  el: null,
+  anchor: null,
+  hideTimer: null,
+  controller: null,
+  ensure() {
+    if (this.el) return this.el;
+    const el = fdEl('div', 'fd-sp-pop fd-reel-pop');
+    el.hidden = true;
+    el.setAttribute('role', 'tooltip');
+    if (typeof el.showPopover === 'function') el.popover = 'manual';
+    document.body.appendChild(el);
+    this.el = el;
+    return el;
+  },
+  show(anchor, item, selected) {
+    clearTimeout(this.hideTimer);
+    const el = this.ensure();
+    const wasHidden = el.hidden;
+    this.anchor = anchor;
+    this.render(el, item, selected);
+    if (wasHidden) {
+      el.classList.remove('fd-sp-pop-glide');
+      el.hidden = false;
+      if (el.popover) el.showPopover();
+      this.controller = new AbortController();
+      const { signal } = this.controller;
+      window.addEventListener('scroll', () => this.hide(), { capture: true, passive: true, signal });
+      window.addEventListener('resize', () => this.hide(), { signal });
+      document.addEventListener('keydown', event => { if (event.key === 'Escape') this.hide(); }, { signal });
+    } else {
+      el.classList.add('fd-sp-pop-glide');
+    }
+    this.place(el, anchor);
+  },
+  place(el, anchor) {
+    const rect = anchor.getBoundingClientRect();
+    const width = el.offsetWidth;
+    const height = el.offsetHeight;
+    const gap = 8;
+    const left = Math.max(8, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 8));
+    const above = rect.top - gap - height >= 8;
+    const top = above ? rect.top - gap - height : Math.max(8, Math.min(rect.bottom + gap, window.innerHeight - height - 8));
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
+  },
+  render(el, item, selected) {
+    const head = fdEl('div', 'fd-sp-pop-head');
+    const swatch = fdColourSwatch(item.hex, item.colour) || fdEl('span', 'fd-colour fd-colour-empty');
+    head.append(swatch, fdEl('strong', '', item.title || item.name));
+    el.replaceChildren(head);
+    const metaText = [item.type, item.brand, item.hex].filter(Boolean).join(' \u00b7 ');
+    if (metaText) el.appendChild(fdEl('div', 'fd-dim fd-sp-pop-meta', metaText));
+
+    const lines = fdEl('div', 'fd-sp-pop-rows');
+    const row = (label, value, note) => {
+      const line = fdEl('div', 'fd-sp-pop-row');
+      line.append(fdEl('span', 'fd-dim', label), fdEl('span', 'fd-sp-pop-val', value));
+      if (note) line.appendChild(fdEl('span', 'fd-dim fd-sp-pop-note', note));
+      lines.appendChild(line);
+    };
+    if (!item.has_stock) {
+      lines.appendChild(fdEl('div', 'fd-dim', 'Out of stock'));
+    } else {
+      const sealedNote = fdSpoolRefillNote(item.sealed_spool, item.sealed_refill, item.unit);
+      if (Number(item.sealed) > 0) row('Sealed', fdQty(item.sealed, item.unit, 2), sealedNote);
+      if (Number(item.opened_nominal) > 0 || item.open_reels > 0) {
+        const notes = [];
+        if (item.open_reels > 0) notes.push(fdPlural(item.open_reels, 'reel'));
+        if (Number(item.opened_nominal) !== Number(item.opened)) notes.push(`of ${fdQty(item.opened_nominal, item.unit, 2)}`);
+        row('Opened', `${fdQty(item.opened, item.unit, 2)} est. left`, notes.join(' \u00b7 '));
+      }
+      if (Number(item.unlocated) > 0) row('No location', fdQty(item.unlocated, item.unit, 2));
+      if (Number(item.review) > 0) row('Needs review', fdQty(item.review, item.unit, 2));
+    }
+    if (Number(item.on_order) > 0) row('On order', fdQty(item.on_order, item.unit, 2));
+    el.appendChild(lines);
+    el.appendChild(fdEl('div', 'fd-dim fd-sp-pop-hint', selected ? 'Click to show all filaments' : 'Click to filter list'));
+  },
+  scheduleHide() {
+    clearTimeout(this.hideTimer);
+    this.hideTimer = setTimeout(() => this.hide(), 90);
+  },
+  hide() {
+    clearTimeout(this.hideTimer);
+    this.anchor = null;
+    if (!this.el || this.el.hidden) return;
+    this.controller?.abort();
+    this.controller = null;
+    if (this.el.popover && this.el.matches(':popover-open')) this.el.hidePopover();
+    this.el.hidden = true;
+    this.el.classList.remove('fd-sp-pop-glide');
+  },
+};
 const fdStockUrl = pk => `/web/stock/item/${pk}/details`;
 
 async function fdCopy(text, button) {
@@ -298,6 +522,7 @@ function fdThumb(src, alt, size = '') {
 function fdFilamentThumb(src, alt, {
   size = 'fd-thumb-md',
   hex = null,
+  colour = null,
   showEmptySwatch = false,
   sealed = false,
   group = false,
@@ -319,7 +544,7 @@ function fdFilamentThumb(src, alt, {
   }
   wrap.appendChild(media);
 
-  const swatch = fdColourSwatch(hex) || (showEmptySwatch ? fdEl('span', 'fd-colour fd-colour-empty') : null);
+  const swatch = fdColourSwatch(hex, colour) || (showEmptySwatch ? fdEl('span', 'fd-colour fd-colour-empty') : null);
   if (swatch) wrap.appendChild(swatch);
 
   if (group) {
@@ -699,7 +924,7 @@ function fdReelRemaining(reel, options) {
     location: reel.stock?.location || reel.location,
     shelving: reel.shelving,
     remaining_thresholds: reel.remaining_thresholds,
-  }, { code: reel.code, background: fdFilamentBackground(reel.hex || reel.filament?.hex), ...options });
+  }, { code: reel.code, background: fdFilamentBackground(reel.hex || reel.filament?.hex, reel.filament?.colour), ...options });
   fdWatchRemaining(widget, reel.code, update);
   return widget;
 }
@@ -725,7 +950,7 @@ function fdSlotMeterState(slot, thresholds, linked) {
     low: reel ? linked?.low : percent != null && percent <= thresholds?.low_percent,
     warning_reading: linked?.latest_reading,
     remaining_thresholds: linked?.remaining_thresholds || thresholds,
-    background: fdFilamentBackground(slot.color) || fdFilamentBackground(slot.filament?.hex || slot.suggestions?.[0]?.hex),
+    background: fdFilamentBackground(fdSlotColors(slot)) || fdFilamentBackground(slot.filament?.hex || slot.suggestions?.[0]?.hex, slot.filament?.colour),
     warnings,
   };
 }
@@ -761,7 +986,7 @@ function fdReelSummary(reel) {
     details.append(fdEl('dt', 'fd-dim', label), value);
   };
   detail('Type', type || 'Not recorded');
-  detail('Colour', colour || hex || 'Not recorded', fdColourSwatch(hex));
+  detail('Colour', colour || hex || 'Not recorded', fdColourSwatch(hex, colour));
   if (brand) detail('Brand', brand);
   detail('Reel', `${fdKindLabel(reel.kind)} \u00b7 ${reel.status_label}`);
   if (reel.sealed != null) detail('Package', fdPackageText(reel));
@@ -1302,7 +1527,7 @@ const fdSlotPopover = {
       for (const slot of slots) {
         const row = fdEl('div', `fd-slot-pop-row${slot.pk === placement.slot ? ' fd-slot-pop-current' : ''}`);
         const live = slot.present && !['stale', 'unknown', 'excluded'].includes(slot.state);
-        row.appendChild((live && fdColourSwatch(slot.color)) || fdEl('span', 'fd-colour fd-colour-empty'));
+        row.appendChild((live && fdColourSwatch(fdSlotColors(slot))) || fdEl('span', 'fd-colour fd-colour-empty'));
         const name = fdEl('span', 'fd-slot-pop-name', fdSlotName(slot));
         name.title = slot.label;
         row.appendChild(name);
@@ -1349,7 +1574,14 @@ class FilamentDashboard {
       start: '',
       end: '',
       offset: 0,
+      selectedHead: null,
     };
+    this.spectrum = { collapsed: false, mode: 'combined', showOutOfStock: true };
+    try {
+      this.spectrum.collapsed = localStorage.getItem(FD_SPECTRUM_COLLAPSED_KEY) === '1';
+      this.spectrum.mode = localStorage.getItem(FD_SPECTRUM_MODE_KEY) === 'type' ? 'type' : 'combined';
+      this.spectrum.showOutOfStock = localStorage.getItem(FD_SPECTRUM_OOS_KEY) !== '0';
+    } catch { /* storage unavailable */ }
     this.variantModal = null;
     this.reels = {
       status: 'all', search: '', type: '', collapsed: new Set(), picked: new Set(), focusCode: null,
@@ -1370,6 +1602,7 @@ class FilamentDashboard {
     this.disposed = true;
     this.variantModal?.close();
     fdReelPopover.hideWithin(this.target);
+    fdSpectrumPopover.hide();
     if (this.target.contains(fdSlotPopover.anchor)) fdSlotPopover.hide();
     document.removeEventListener('click', this.closeMenus);
   }
@@ -1438,6 +1671,8 @@ class FilamentDashboard {
     this.overviewEl.setAttribute('role', 'status');
     this.overviewEl.setAttribute('aria-live', 'polite');
     this.filamentPage.appendChild(this.overviewEl);
+    this.spectrumEl = fdEl('div', 'fd-spectrum-wrap');
+    this.filamentPage.appendChild(this.spectrumEl);
     this.bannerEl = fdEl('div', 'fd-banner-slot');
     this.filamentPage.appendChild(this.bannerEl);
 
@@ -1742,10 +1977,19 @@ class FilamentDashboard {
     }
     for (const pk of this.state.categoryFilters) params.append('categories', pk);
     for (const [key, value] of Object.entries(this.state.filters)) params.set(key, String(value));
+    if (this.state.selectedHead != null) params.set('head', String(this.state.selectedHead));
+    if (this.spectrum.showOutOfStock) params.set('include_zero_stock', 'true');
     return params;
   }
 
   reset() {
+    this.state.selectedHead = null;
+    this.state.offset = 0;
+    this.load();
+  }
+
+  toggleSpectrumHead(key) {
+    this.state.selectedHead = this.state.selectedHead === key ? null : key;
     this.state.offset = 0;
     this.load();
   }
@@ -1773,7 +2017,11 @@ class FilamentDashboard {
       if (this.disposed || request !== this.request) return;
       this.showError('');
       this.data = data;
+      if (this.state.selectedHead != null && !(data.spectrum || []).some(item => item.key === this.state.selectedHead)) {
+        this.state.selectedHead = null;
+      }
       this.renderOverview();
+      this.renderSpectrum();
       this.renderList(data);
       this.renderPager(data);
     } catch (error) {
@@ -1855,7 +2103,8 @@ class FilamentDashboard {
       if (title) item.title = title;
       kpis.appendChild(item);
     };
-    kpi(data.count, data.count === 1 ? 'filament' : 'filaments', '');
+    const totalFilaments = data.total_count ?? data.count;
+    kpi(totalFilaments, totalFilaments === 1 ? 'filament' : 'filaments', '');
     kpi(data.reorder_count, 'to reorder', data.reorder_count ? 'fd-tone-red' : 'fd-tone-ok', null,
       `Days of cover below ${data.cover_threshold}, or stock below the part minimum`);
     const attention = this.attention;
@@ -1914,6 +2163,278 @@ class FilamentDashboard {
     }
   }
 
+  // ── Color spectrum ─────────────────────────────────────────────────────────
+
+  renderSpectrum() {
+    const host = this.spectrumEl;
+    const raw = this.data?.spectrum;
+    if (!host) return;
+    if (!Array.isArray(raw) || !raw.length) {
+      fdSpectrumPopover.hide();
+      host.replaceChildren();
+      return;
+    }
+    const { collapsed, mode, showOutOfStock } = this.spectrum;
+    const items = showOutOfStock ? raw : raw.filter(item => item.has_stock);
+
+    const card = fdEl('section', 'fd-spectrum');
+    card.setAttribute('aria-label', 'Filament color spectrum');
+
+    // Header
+    const head = fdEl('div', 'fd-sp-head');
+    const left = fdEl('div', 'fd-sp-head-left');
+    const titleBtn = fdButton('', () => {
+      this.spectrum.collapsed = !this.spectrum.collapsed;
+      try { localStorage.setItem(FD_SPECTRUM_COLLAPSED_KEY, this.spectrum.collapsed ? '1' : '0'); } catch { /* ignore */ }
+      if (this.spectrum.collapsed) fdSpectrumPopover.hide();
+      this.renderSpectrum();
+    }, { variant: 'fd-sp-title-btn', aria: collapsed ? 'Expand color spectrum' : 'Collapse color spectrum' });
+    titleBtn.setAttribute('aria-expanded', String(!collapsed));
+    const chev = fdIcon('chevron', 15);
+    if (collapsed) chev.classList.add('fd-sp-chev-shut');
+    titleBtn.append(chev, fdEl('span', '', 'Color spectrum'));
+    left.appendChild(titleBtn);
+
+    if (items.length) {
+      const unit = fdDominantUnit(items);
+      const sameUnit = items.filter(item => (item.unit || 'kg') === unit);
+      const sealedSum = sameUnit.reduce((sum, item) => sum + (Number(item.sealed) || 0), 0);
+      const openSum = sameUnit.reduce((sum, item) => sum + (Number(item.opened) || 0), 0);
+      const onHandSum = sealedSum + openSum;
+      const summaryParts = [`${fdQty(onHandSum, unit, 1)} on hand`];
+      if (sealedSum > 0) summaryParts.push(`${fdNumber(sealedSum, 1)} sealed`);
+      if (openSum > 0) summaryParts.push(`${fdNumber(openSum, 1)} open`);
+      left.appendChild(fdEl('span', 'fd-sp-totals fd-dim', summaryParts.join(' \u00b7 ')));
+    }
+
+    if (this.state.selectedHead != null) {
+      const selectedItem = raw.find(item => item.key === this.state.selectedHead);
+      const chip = fdButton('', () => this.toggleSpectrumHead(this.state.selectedHead), {
+        variant: 'fd-sp-filter-chip',
+        title: 'Clear filament filter',
+      });
+      chip.append(fdEl('span', '', `Filtered: ${selectedItem?.title || 'Selected filament'}`), fdIcon('close', 12));
+      left.appendChild(chip);
+    }
+
+    const right = fdEl('div', 'fd-sp-head-right');
+    if (!collapsed) {
+      const legend = fdEl('div', 'fd-sp-legend');
+      const key = (cls, label) => {
+        const entry = fdEl('span', 'fd-sp-legend-item');
+        entry.append(fdEl('span', `fd-sp-key ${cls}`), fdEl('span', 'fd-dim', label));
+        legend.appendChild(entry);
+      };
+      key('fd-sp-key-sealed', 'Sealed');
+      key('fd-sp-key-open', 'Open');
+      if (showOutOfStock && raw.some(item => !item.has_stock)) key('fd-sp-key-empty', 'Empty');
+      right.appendChild(legend);
+    }
+
+    const seg = fdEl('div', 'fd-sp-seg');
+    seg.setAttribute('role', 'group');
+    seg.setAttribute('aria-label', 'Spectrum grouping');
+    for (const [value, label] of [['combined', 'Combined'], ['type', 'By type']]) {
+      const btn = fdButton(label, () => {
+        if (this.spectrum.mode === value) return;
+        this.spectrum.mode = value;
+        try { localStorage.setItem(FD_SPECTRUM_MODE_KEY, value); } catch { /* ignore */ }
+        this.renderSpectrum();
+      }, { variant: `fd-sp-seg-btn${mode === value ? ' fd-sp-seg-on' : ''}` });
+      btn.setAttribute('aria-pressed', String(mode === value));
+      seg.appendChild(btn);
+    }
+    right.appendChild(seg);
+
+    const oosBtn = fdButton('Out of stock', () => {
+      this.spectrum.showOutOfStock = !this.spectrum.showOutOfStock;
+      try { localStorage.setItem(FD_SPECTRUM_OOS_KEY, this.spectrum.showOutOfStock ? '1' : '0'); } catch { /* ignore */ }
+      if (this.state.filters.has_stock) this.load();
+      else this.renderSpectrum();
+    }, { variant: `fd-sp-pill${showOutOfStock ? ' fd-sp-pill-on' : ''}` });
+    oosBtn.setAttribute('aria-pressed', String(showOutOfStock));
+    oosBtn.title = 'Show out-of-stock filaments as baseline markers';
+    right.appendChild(oosBtn);
+
+    head.append(left, right);
+    card.appendChild(head);
+
+    if (collapsed) {
+      host.replaceChildren(card);
+      return;
+    }
+
+    const body = fdEl('div', 'fd-sp-body');
+    if (!items.length) {
+      body.appendChild(fdEl('div', 'fd-sp-empty-msg fd-dim', 'No in-stock filaments match the current filters.'));
+      card.appendChild(body);
+      host.replaceChildren(card);
+      return;
+    }
+
+    const classified = items.map(item => ({ item, meta: fdClassifySpectrum(item) }));
+    const colDefs = [
+      { key: 'rainbow', label: 'Rainbow', lineCls: 'fd-sp-line-rainbow' },
+      { key: 'shades', label: 'Shades', lineCls: 'fd-sp-line-shades' },
+      { key: 'multi', label: 'Multi', lineCls: 'fd-sp-line-multi' },
+      { key: 'missing', label: 'No HEX', lineCls: 'fd-sp-line-missing' },
+    ];
+    const buckets = Object.fromEntries(colDefs.map(def => [def.key, []]));
+    for (const entry of classified) buckets[entry.meta.group].push(entry);
+    for (const def of colDefs) fdSortSpectrumGroup(buckets[def.key], def.key);
+
+    const activeCols = colDefs.filter(def => buckets[def.key].length > 0);
+
+    const renderBar = (entry, maxVal) => {
+      const { item, meta } = entry;
+      const selected = this.state.selectedHead === item.key;
+      const dimmed = this.state.selectedHead != null && !selected;
+      const bar = fdEl('button', `fd-sp-bar${selected ? ' fd-sp-bar-selected' : ''}${dimmed ? ' fd-sp-bar-dim' : ''}`);
+      bar.type = 'button';
+      bar.setAttribute('aria-label', `${item.title || item.name}: ${item.has_stock ? fdQty(fdEffectiveQty(item), item.unit, 2) : 'out of stock'}`);
+      bar.setAttribute('aria-pressed', String(selected));
+
+      const bg = fdFilamentBackground(item.hex, item.colour) || 'var(--mantine-color-gray-5, #adb5bd)';
+      const tone = fdBarToneVars(meta);
+      bar.style.setProperty('--fd-bar-edge', tone.edge);
+      bar.style.setProperty('--fd-hatch-a', tone.hatchA);
+      bar.style.setProperty('--fd-hatch-b', tone.hatchB);
+
+      if (!item.has_stock) {
+        const pill = fdEl('span', 'fd-sp-empty');
+        pill.style.background = bg;
+        bar.appendChild(pill);
+      } else {
+        const sealedQty = Number(item.sealed) || 0;
+        const openedQty = (Number(item.opened) || 0) + (Number(item.unlocated) || 0) + (Number(item.review) || 0);
+        const totalQty = sealedQty + openedQty;
+        const heightPct = maxVal > 0 ? Math.max(5, (totalQty / maxVal) * 100) : 6;
+        const stack = fdEl('span', 'fd-sp-stack');
+        stack.style.height = `${heightPct}%`;
+        const showOpen = openedQty > 0 || (totalQty === 0 && item.open_reels > 0);
+        const showSealed = sealedQty > 0;
+        if (showOpen) {
+          const openSeg = fdEl('span', `fd-sp-seg-open${showSealed ? ' fd-sp-seg-gap' : ''}`);
+          openSeg.style.flexGrow = String(totalQty > 0 ? Math.max(openedQty, totalQty * 0.06) : 1);
+          openSeg.style.background = bg;
+          stack.appendChild(openSeg);
+        }
+        if (showSealed) {
+          const sealedSeg = fdEl('span', 'fd-sp-seg-sealed');
+          sealedSeg.style.flexGrow = String(totalQty > 0 ? sealedQty : 1);
+          sealedSeg.style.background = bg;
+          stack.appendChild(sealedSeg);
+        }
+        bar.appendChild(stack);
+      }
+
+      bar.addEventListener('pointerenter', event => { if (event.pointerType !== 'touch') fdSpectrumPopover.show(bar, item, selected); });
+      bar.addEventListener('pointerleave', () => fdSpectrumPopover.scheduleHide());
+      bar.addEventListener('focus', () => fdSpectrumPopover.show(bar, item, selected));
+      bar.addEventListener('blur', () => fdSpectrumPopover.scheduleHide());
+      bar.addEventListener('click', () => {
+        fdSpectrumPopover.hide();
+        this.toggleSpectrumHead(item.key);
+      });
+      return bar;
+    };
+
+    const maxLabel = (entries, maxVal) => {
+      if (!(maxVal > 0)) return 'empty';
+      return `max ${fdQty(maxVal, fdDominantUnit(entries.map(e => e.item)), 1)}`;
+    };
+
+    const BAR_MIN_W = 5;
+    const BAR_GAP = 2;
+    const sectionMinWidth = count => Math.max(count * BAR_MIN_W + Math.max(count - 1, 0) * BAR_GAP, 56);
+
+    if (mode === 'combined') {
+      const row = fdEl('div', 'fd-sp-row');
+      for (const def of activeCols) {
+        const entries = buckets[def.key];
+        const colMax = Math.max(...entries.map(e => fdEffectiveQty(e.item)), 0);
+        const section = fdEl('div', 'fd-sp-section');
+        section.style.flex = `${Math.max(entries.length, 2)} 1 0`;
+        section.style.minWidth = `${sectionMinWidth(entries.length)}px`;
+
+        const top = fdEl('div', 'fd-sp-top');
+        top.appendChild(fdEl('span', 'fd-sp-max fd-dim', maxLabel(entries, colMax)));
+        section.appendChild(top);
+
+        const track = fdEl('div', 'fd-sp-track');
+        for (const entry of entries) track.appendChild(renderBar(entry, colMax));
+        section.appendChild(track);
+
+        section.appendChild(fdEl('div', `fd-sp-line ${def.lineCls}`));
+        const caption = fdEl('div', 'fd-sp-caption');
+        caption.appendChild(fdEl('span', '', def.label));
+        caption.appendChild(fdEl('span', 'fd-dim', String(entries.length)));
+        section.appendChild(caption);
+        row.appendChild(section);
+      }
+      body.appendChild(row);
+    } else {
+      const typeMap = new Map();
+      for (const entry of classified) {
+        const name = entry.item.type || 'Uncategorized';
+        if (!typeMap.has(name)) typeMap.set(name, []);
+        typeMap.get(name).push(entry);
+      }
+      const types = [...typeMap.keys()].sort((a, b) => a.localeCompare(b));
+      const colMaxMap = {};
+      const colCounts = {};
+      for (const def of activeCols) {
+        const colItems = buckets[def.key];
+        colMaxMap[def.key] = Math.max(...colItems.map(e => fdEffectiveQty(e.item)), 0);
+        colCounts[def.key] = Math.max(2, ...types.map(t => typeMap.get(t).filter(e => e.meta.group === def.key).length));
+      }
+
+      const matrix = fdEl('div', 'fd-sp-matrix');
+      const headerRow = fdEl('div', 'fd-sp-type-row fd-sp-type-head');
+      headerRow.appendChild(fdEl('div', 'fd-sp-type-label'));
+      const headerCols = fdEl('div', 'fd-sp-type-cols');
+      for (const def of activeCols) {
+        const colHead = fdEl('div', 'fd-sp-col-head');
+        colHead.style.flex = `${colCounts[def.key]} 1 0`;
+        colHead.style.minWidth = `${sectionMinWidth(colCounts[def.key])}px`;
+        const meta = fdEl('div', 'fd-sp-col-meta');
+        meta.append(fdEl('span', '', def.label), fdEl('span', 'fd-dim', maxLabel(buckets[def.key], colMaxMap[def.key])));
+        colHead.append(meta, fdEl('div', `fd-sp-line ${def.lineCls}`));
+        headerCols.appendChild(colHead);
+      }
+      headerRow.appendChild(headerCols);
+      matrix.appendChild(headerRow);
+
+      for (const typeName of types) {
+        const typeEntries = typeMap.get(typeName);
+        const typeUnit = fdDominantUnit(typeEntries.map(e => e.item));
+        const typeTotal = typeEntries.filter(e => (e.item.unit || 'kg') === typeUnit)
+          .reduce((sum, e) => sum + fdEffectiveQty(e.item), 0);
+
+        const row = fdEl('div', 'fd-sp-type-row');
+        const label = fdEl('div', 'fd-sp-type-label');
+        label.append(fdEl('span', 'fd-sp-type-name', typeName), fdEl('span', 'fd-dim fd-sp-type-qty', fdQty(typeTotal, typeUnit, 1)));
+        row.appendChild(label);
+
+        const cols = fdEl('div', 'fd-sp-type-cols');
+        for (const def of activeCols) {
+          const cellEntries = fdSortSpectrumGroup(typeEntries.filter(e => e.meta.group === def.key), def.key);
+          const cell = fdEl('div', 'fd-sp-type-track');
+          cell.style.flex = `${colCounts[def.key]} 1 0`;
+          cell.style.minWidth = `${sectionMinWidth(colCounts[def.key])}px`;
+          for (const entry of cellEntries) cell.appendChild(renderBar(entry, colMaxMap[def.key]));
+          cols.appendChild(cell);
+        }
+        row.appendChild(cols);
+        matrix.appendChild(row);
+      }
+      body.appendChild(matrix);
+    }
+
+    card.appendChild(body);
+    host.replaceChildren(card);
+  }
+
   renderPager(data) {
     this.pagerEl.replaceChildren();
     if (!data.count) return;
@@ -1954,6 +2475,7 @@ class FilamentDashboard {
     imageLink.appendChild(fdFilamentThumb(group.head.thumbnail, group.head.name, {
       size: '',
       hex: group.filament?.hex,
+      colour: group.filament?.colour,
       group: group.full_group,
       groupTitle: group.full_group ? `Template with ${fdPlural(group.variants, 'variant')}; totals include all of them` : '',
     }));
@@ -2015,7 +2537,7 @@ class FilamentDashboard {
     add('Code', info.code ? fdEl('span', 'fd-mono', info.code) : '');
     add('Colour', info.colour);
     add('Brand', info.brand);
-    const swatch = fdColourSwatch(info.hex);
+    const swatch = fdColourSwatch(info.hex, info.colour);
     if (swatch) {
       const hex = fdEl('span', 'fd-hex');
       hex.appendChild(swatch);
@@ -2306,17 +2828,48 @@ class FilamentDashboard {
     brand.setAttribute('list', brandListId);
     const colour = fdInput('text', { value: colourInit, maxLength: 100, placeholder: 'e.g. Green' });
     colour.setAttribute('list', colourListId);
-    const hexInput = fdInput('text', { value: hexInit, maxLength: 9, placeholder: '#01963A' });
+    const hexInput = fdInput('text', { value: hexInit, maxLength: 100, placeholder: '#01963A or #7F3696 + #006EC9' });
     hexInput.classList.add('fd-mono');
     const picker = document.createElement('input');
     picker.type = 'color';
     picker.className = 'fd-color-picker';
     picker.setAttribute('aria-label', 'Pick HEX colour');
+    const stopsWrap = fdEl('div', 'fd-hex-stops');
     const syncPickerFromText = () => {
-      const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(hexInput.value.trim());
-      if (!m) return;
-      const raw = m[1].length === 3 ? [...m[1]].map(c => c + c).join('') : m[1];
-      picker.value = `#${raw.toLowerCase()}`;
+      const list = fdParseHexColours(hexInput.value);
+      if (list.length) picker.value = list[0].toLowerCase();
+    };
+    const renderStopChips = () => {
+      const stops = fdParseHexColours(hexInput.value);
+      stopsWrap.hidden = stops.length < 2;
+      stopsWrap.replaceChildren();
+      if (stops.length < 2) return;
+      stops.forEach((stop, index) => {
+        const chip = fdEl('span', 'fd-hex-stop');
+        const chipPicker = document.createElement('input');
+        chipPicker.type = 'color';
+        chipPicker.className = 'fd-hex-stop-picker';
+        chipPicker.value = stop.toLowerCase();
+        chipPicker.setAttribute('aria-label', `Edit colour stop ${index + 1}`);
+        chipPicker.addEventListener('input', () => {
+          const next = fdParseHexColours(hexInput.value);
+          next[index] = chipPicker.value.toUpperCase();
+          hexInput.value = next.join(' + ');
+          hexTouched = true;
+          syncPickerFromText();
+          updatePreview();
+        });
+        const remove = fdButton('', () => {
+          const next = fdParseHexColours(hexInput.value).filter((_, i) => i !== index);
+          hexInput.value = next.join(' + ');
+          hexTouched = true;
+          syncPickerFromText();
+          renderStopChips();
+          updatePreview();
+        }, { icon: 'close', variant: 'fd-btn-icon fd-hex-stop-del', aria: `Remove colour stop ${index + 1}` });
+        chip.append(chipPicker, fdEl('span', 'fd-mono', stop), remove);
+        stopsWrap.appendChild(chip);
+      });
     };
     syncPickerFromText();
     const code = fdInput('text', { value: codeInit, maxLength: 100, placeholder: 'Optional' });
@@ -2330,18 +2883,28 @@ class FilamentDashboard {
       previewThumbSlot.replaceChildren(fdFilamentThumb(data.thumbnail, label, {
         size: 'fd-thumb-md',
         hex: hexInput.value.trim() || null,
+        colour: c || null,
       }));
     };
     updatePreview();
+    renderStopChips();
 
     picker.addEventListener('input', () => {
       hexTouched = true;
-      hexInput.value = picker.value.toUpperCase();
+      const stops = fdParseHexColours(hexInput.value);
+      if (stops.length > 1) {
+        stops[0] = picker.value.toUpperCase();
+        hexInput.value = stops.join(' + ');
+      } else {
+        hexInput.value = picker.value.toUpperCase();
+      }
+      renderStopChips();
       updatePreview();
     });
     hexInput.addEventListener('input', () => {
       hexTouched = true;
       syncPickerFromText();
+      renderStopChips();
       updatePreview();
     });
     brand.addEventListener('input', updatePreview);
@@ -2351,13 +2914,29 @@ class FilamentDashboard {
         if (match) {
           hexInput.value = match;
           syncPickerFromText();
+          renderStopChips();
         }
       }
       updatePreview();
     });
 
+    const addStop = fdButton('+ Colour', () => {
+      hexTouched = true;
+      const stops = fdParseHexColours(hexInput.value);
+      const nextColor = stops.length ? '#228BE6' : picker.value.toUpperCase();
+      if (stops.length >= 8) return;
+      if (!stops.length) stops.push(nextColor);
+      else stops.push(stops.includes(nextColor) ? '#006EC9' : nextColor);
+      hexInput.value = stops.join(' + ');
+      syncPickerFromText();
+      renderStopChips();
+      updatePreview();
+    }, { variant: 'fd-btn-sm', title: 'Add another colour stop for gradient or dual-colour filaments' });
+
     const hexRow = fdEl('div', 'fd-hex-row');
-    hexRow.append(picker, hexInput);
+    hexRow.append(picker, hexInput, addStop);
+    const hexFieldWrap = fdEl('div', 'fd-hex-wrap');
+    hexFieldWrap.append(hexRow, stopsWrap);
 
     const suggestHelp = key => (!data.values[key] && data.suggestions[key] ? 'Suggested from part metadata' : '');
     const error = fdErrorBox();
@@ -2365,7 +2944,7 @@ class FilamentDashboard {
       preview,
       fdField('Brand', brand, suggestHelp('brand')),
       fdField('Colour', colour, suggestHelp('colour')),
-      fdField('HEX code', hexRow, suggestHelp('hex')),
+      fdField('HEX code', hexFieldWrap, suggestHelp('hex')),
       fdField('Filament code', code, suggestHelp('code')),
       brandList,
       colourList,
@@ -4112,7 +4691,7 @@ class FilamentDashboard {
       box.appendChild(head);
       for (const tag of data.unlinked) {
         const row = fdEl('div', 'fd-item');
-        row.appendChild(fdColourSwatch(tag.metadata?.color) || fdEl('span', 'fd-colour fd-colour-empty'));
+        row.appendChild(fdColourSwatch(fdSlotColors(tag.metadata)) || fdEl('span', 'fd-colour fd-colour-empty'));
         const info = fdEl('div', 'fd-item-info');
         info.appendChild(fdEl('div', 'fd-item-title', fdTagMaterial(tag.metadata) || 'Unknown filament'));
         const likely = fdLikely(tag.suggestions);
@@ -4138,10 +4717,10 @@ class FilamentDashboard {
     const top = fdEl('div', 'fd-slot-top');
     const live = slot.present && !['stale', 'unknown', 'excluded'].includes(slot.state);
     const reel = slot.reel || (slot.state === 'retired_conflict' ? slot.tag_reel : null);
-    const reportedColour = live ? fdSlotHeaderColour(slot.color) : null;
+    const reportedColour = live ? fdSlotHeaderColour(fdSlotColors(slot)) : null;
     const header = live && (reportedColour || fdSlotHeaderColour(slot.filament?.hex || slot.suggestions?.[0]?.hex));
     if (header) {
-      top.style.backgroundColor = header.background;
+      top.style.background = header.background;
       top.style.color = header.foreground;
     }
     top.appendChild(fdEl('span', 'fd-slot-name', fdSlotName(slot)));
@@ -4174,7 +4753,7 @@ class FilamentDashboard {
     }
     if (reel) {
       const filament = slot.filament || { name: reel.part_name };
-      card.appendChild(fdFilamentItem({ ...filament, hex: filament.hex || reportedColour?.background }));
+      card.appendChild(fdFilamentItem({ ...filament, hex: filament.hex || fdParseHexColours(fdSlotColors(slot)).join(' + ') }));
       card.appendChild(fdReelPill(reel, { onClick: () => this.showReel(reel.code) }));
       if (slot.mismatch && live) {
         card.appendChild(fdBadge('Check reel', 'fd-badge-orange',
@@ -5324,7 +5903,7 @@ function fdRenderUnavailable(target) {
 // ── Styles ───────────────────────────────────────────────────────────────────
 
 function fdInjectStyles() {
-  const id = 'fd-styles-v9';
+  const id = 'fd-styles-v10';
   if (document.getElementById(id)) return;
   document.getElementById('fd-styles')?.remove();
   document.getElementById('fd-styles-v2')?.remove();
@@ -5334,6 +5913,7 @@ function fdInjectStyles() {
   document.getElementById('fd-styles-v6')?.remove();
   document.getElementById('fd-styles-v7')?.remove();
   document.getElementById('fd-styles-v8')?.remove();
+  document.getElementById('fd-styles-v9')?.remove();
   const style = document.createElement('style');
   style.id = id;
   style.textContent = `
@@ -5526,8 +6106,16 @@ function fdInjectStyles() {
     .fd-param-preview { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 8px; background: var(--mantine-color-default-hover); }
     .fd-param-preview-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
     .fd-param-preview-desc { font-size: 0.78rem; overflow-wrap: anywhere; }
+    .fd-hex-wrap { display: flex; flex-direction: column; gap: 6px; }
     .fd-hex-row { display: flex; align-items: center; gap: 8px; }
     .fd-hex-row .fd-input { flex: 1; }
+    .fd-hex-stops { display: flex; flex-wrap: wrap; gap: 6px; }
+    .fd-hex-stops[hidden] { display: none; }
+    .fd-hex-stop { display: inline-flex; align-items: center; gap: 5px; padding: 2px 4px 2px 3px; border-radius: 6px;
+      border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-default); font-size: 0.72rem; }
+    .fd-hex-stop-picker { width: 18px; height: 18px; padding: 0; border: none; border-radius: 4px; background: none; cursor: pointer; }
+    .fd-hex-stop-del { padding: 1px 2px; border: none; background: transparent; color: var(--mantine-color-dimmed); }
+    .fd-hex-stop-del:hover:not(:disabled) { color: var(--mantine-color-text); background: var(--mantine-color-default-hover); }
     .fd-color-picker { width: 38px; height: 34px; padding: 2px; border-radius: 6px; border: 1px solid var(--mantine-color-default-border);
       background: var(--mantine-color-default); cursor: pointer; flex-shrink: 0; }
 
@@ -5939,6 +6527,150 @@ function fdInjectStyles() {
     .fd-tag-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .fd-printer-banner { flex-direction: row; align-items: center; gap: 12px; margin-bottom: 8px; }
     .fd-printer-banner .fd-banner-text { flex: 1; }
+
+    /* Color spectrum */
+    .fd-spectrum-wrap { margin: 8px 12px 2px; }
+    .fd-spectrum-wrap:empty { display: none; }
+    .fd-spectrum {
+      border: 1px solid var(--mantine-color-default-border); border-radius: 10px;
+      background: var(--mantine-color-body); padding: 10px 14px 12px;
+    }
+    .fd-sp-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; }
+    .fd-sp-head-left, .fd-sp-head-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+    .fd-sp-title-btn {
+      border: none; background: transparent; padding: 2px 4px 2px 0; font-weight: 600; font-size: 0.88rem;
+      color: var(--mantine-color-text); gap: 5px;
+    }
+    .fd-sp-title-btn:hover:not(:disabled) { background: transparent; color: var(--mantine-color-blue-text, var(--mantine-color-text)); }
+    .fd-sp-title-btn .fd-icon { color: var(--mantine-color-dimmed); transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1); }
+    .fd-sp-chev-shut { transform: rotate(-90deg); }
+    .fd-sp-totals { font-size: 0.78rem; }
+    .fd-sp-filter-chip {
+      padding: 2px 8px; border-radius: 999px; font-size: 0.74rem; gap: 5px;
+      background: var(--mantine-color-blue-light); color: var(--mantine-color-blue-text, var(--mantine-color-blue-filled));
+      border-color: transparent;
+    }
+    .fd-sp-legend { display: inline-flex; align-items: center; gap: 10px; font-size: 0.73rem; margin-right: 4px; }
+    .fd-sp-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .fd-sp-key { display: inline-block; width: 9px; height: 9px; border-radius: 2.5px; }
+    .fd-sp-key-sealed { background: var(--mantine-color-dimmed); }
+    .fd-sp-key-open {
+      background: repeating-linear-gradient(-45deg, var(--mantine-color-dimmed) 0 1.5px, transparent 1.5px 3.5px);
+      box-shadow: inset 0 0 0 1px var(--mantine-color-dimmed);
+    }
+    .fd-sp-key-empty { height: 3.5px; border-radius: 999px; background: var(--mantine-color-dimmed); opacity: 0.45; }
+    .fd-sp-seg {
+      display: inline-flex; padding: 2px; border-radius: 7px;
+      background: var(--mantine-color-default-hover); border: 1px solid var(--mantine-color-default-border);
+    }
+    .fd-sp-seg-btn {
+      border: none; background: transparent; padding: 3px 9px; border-radius: 5px; font-size: 0.74rem;
+      color: var(--mantine-color-dimmed); font-weight: 500;
+    }
+    .fd-sp-seg-btn:hover:not(:disabled) { background: transparent; color: var(--mantine-color-text); }
+    .fd-sp-seg-on {
+      background: var(--mantine-color-body) !important; color: var(--mantine-color-text) !important;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+    }
+    .fd-sp-pill {
+      padding: 4px 10px; border-radius: 999px; font-size: 0.74rem; background: transparent;
+      color: var(--mantine-color-dimmed); border-color: var(--mantine-color-default-border);
+    }
+    .fd-sp-pill-on {
+      background: var(--mantine-color-default-hover); color: var(--mantine-color-text);
+      border-color: color-mix(in srgb, var(--mantine-color-text) 24%, var(--mantine-color-default-border));
+    }
+    .fd-sp-body { margin-top: 10px; }
+    .fd-sp-empty-msg { padding: 18px 0; text-align: center; font-size: 0.82rem; }
+    .fd-sp-row { display: flex; align-items: flex-end; gap: 20px; overflow-x: auto; padding: 2px 2px 2px; }
+    .fd-sp-section { display: flex; flex-direction: column; min-width: 0; }
+    .fd-sp-top {
+      display: flex; justify-content: flex-end; min-height: 15px; padding-bottom: 2px;
+      border-top: 1px solid color-mix(in srgb, var(--mantine-color-default-border) 55%, transparent);
+    }
+    .fd-sp-max { font-size: 0.67rem; letter-spacing: 0.01em; line-height: 1.2; padding-top: 2px; white-space: nowrap; }
+    .fd-sp-track { height: 112px; display: flex; align-items: flex-end; gap: 2px; padding: 4px 0 2px; }
+    .fd-sp-bar {
+      position: relative; flex: 1 1 0; min-width: 5px; max-width: 32px; height: 100%;
+      padding: 0; margin: 0; border: none; background: transparent; cursor: pointer;
+      display: flex; align-items: flex-end; border-radius: 5px;
+      transition: opacity 150ms ease, transform 150ms ease;
+    }
+    .fd-sp-bar:focus-visible { outline: 2px solid var(--mantine-color-blue-filled); outline-offset: 2px; }
+    .fd-sp-bar-dim { opacity: 0.28; }
+    .fd-sp-bar-dim:hover, .fd-sp-bar-dim:focus-visible { opacity: 0.78; }
+    .fd-sp-bar-selected .fd-sp-stack, .fd-sp-bar-selected .fd-sp-empty {
+      box-shadow: 0 0 0 2px var(--mantine-color-body), 0 0 0 3.5px var(--mantine-color-blue-filled);
+    }
+    .fd-sp-stack {
+      width: 100%; display: flex; flex-direction: column; border-radius: 5px 5px 3px 3px; overflow: hidden;
+      transition: height 260ms cubic-bezier(0.22, 1, 0.36, 1), transform 150ms ease, filter 150ms ease;
+    }
+    .fd-sp-bar:hover .fd-sp-stack { filter: brightness(1.04); transform: translateY(-1px); }
+    .fd-sp-seg-sealed {
+      width: 100%; min-height: 2px; border-radius: 3px 3px 2px 2px;
+      box-shadow: inset 0 0 0 1px var(--fd-bar-edge, rgba(0, 0, 0, 0.14));
+    }
+    .fd-sp-seg-open {
+      position: relative; width: 100%; min-height: 3px; border-radius: 5px 5px 2px 2px; overflow: hidden;
+      box-shadow: inset 0 0 0 1px var(--fd-bar-edge, rgba(0, 0, 0, 0.14));
+    }
+    .fd-sp-seg-open::after {
+      content: ''; position: absolute; inset: 0; pointer-events: none;
+      background: repeating-linear-gradient(
+        -45deg,
+        var(--fd-hatch-a, rgba(255, 255, 255, 0.28)) 0 2.5px,
+        var(--fd-hatch-b, rgba(0, 0, 0, 0.05)) 2.5px 5px
+      );
+    }
+    .fd-sp-seg-gap { margin-bottom: 1.5px; }
+    .fd-sp-empty {
+      width: 100%; height: 4px; border-radius: 999px; opacity: 0.42;
+      box-shadow: inset 0 0 0 0.5px var(--fd-bar-edge, rgba(0, 0, 0, 0.18));
+      transition: opacity 150ms ease, transform 150ms ease;
+    }
+    .fd-sp-bar:hover .fd-sp-empty, .fd-sp-bar:focus-visible .fd-sp-empty { opacity: 0.95; transform: scaleY(1.4); }
+    .fd-sp-line { height: 2px; border-radius: 999px; margin-top: 2px; opacity: 0.85; }
+    .fd-sp-line-rainbow { background: linear-gradient(90deg, #b8292f, #e8590c, #f0b400, #2f9e44, #0ca678, #1971c2, #6741d9, #d6336c); }
+    .fd-sp-line-shades { background: linear-gradient(90deg, #f1f3f5, #adb5bd, #495057, #111315); }
+    .fd-sp-line-multi { background: linear-gradient(90deg, #7f3696, #006ec9, #20c997, #ffd43b, #ff6b6b); }
+    .fd-sp-line-missing { background: repeating-linear-gradient(90deg, var(--mantine-color-dimmed) 0 4px, transparent 4px 7px); opacity: 0.5; }
+    .fd-sp-caption { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; font-size: 0.7rem; color: var(--mantine-color-text); }
+
+    /* By-type matrix */
+    .fd-sp-matrix { display: flex; flex-direction: column; overflow-x: auto; padding-bottom: 2px; }
+    .fd-sp-type-row {
+      display: flex; align-items: flex-end; gap: 14px; padding: 6px 2px;
+      width: max-content; min-width: 100%; box-sizing: border-box;
+      border-top: 1px solid color-mix(in srgb, var(--mantine-color-default-border) 50%, transparent);
+    }
+    .fd-sp-type-head { border-top: none; padding-top: 0; padding-bottom: 4px; }
+    .fd-sp-type-label { flex: 0 0 132px; display: flex; flex-direction: column; justify-content: flex-end; min-width: 0; padding-bottom: 2px; }
+    .fd-sp-type-name { font-size: 0.78rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .fd-sp-type-qty { font-size: 0.69rem; }
+    .fd-sp-type-cols { flex: 1; display: flex; align-items: flex-end; gap: 20px; min-width: 0; }
+    .fd-sp-col-head { display: flex; flex-direction: column; min-width: 0; }
+    .fd-sp-col-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 0.7rem; }
+    .fd-sp-type-track { height: 54px; display: flex; align-items: flex-end; gap: 2px; }
+
+    /* Gliding spectrum popover */
+    .fd-sp-pop {
+      min-width: 210px; max-width: 290px; pointer-events: none; z-index: 1100;
+      padding: 10px 12px; display: flex; flex-direction: column; gap: 5px;
+    }
+    .fd-sp-pop[hidden] { display: none; }
+    .fd-sp-pop-glide { transition: left 90ms cubic-bezier(0.22, 1, 0.36, 1), top 90ms cubic-bezier(0.22, 1, 0.36, 1); }
+    .fd-sp-pop-head { display: flex; align-items: center; gap: 7px; font-size: 0.84rem; line-height: 1.25; }
+    .fd-sp-pop-meta { font-size: 0.72rem; }
+    .fd-sp-pop-rows { display: flex; flex-direction: column; gap: 2px; font-size: 0.78rem; }
+    .fd-sp-pop-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 7px; }
+    .fd-sp-pop-val { font-weight: 600; }
+    .fd-sp-pop-note { font-size: 0.71rem; }
+    .fd-sp-pop-hint { font-size: 0.7rem; margin-top: 2px; border-top: 1px solid color-mix(in srgb, var(--mantine-color-default-border) 50%, transparent); padding-top: 4px; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .fd-sp-stack, .fd-sp-bar, .fd-sp-empty, .fd-sp-pop-glide, .fd-sp-title-btn .fd-icon { transition: none !important; }
+    }
   `;
   document.head.appendChild(style);
 }

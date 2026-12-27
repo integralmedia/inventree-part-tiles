@@ -15,18 +15,30 @@ MISMATCH = 30.0
 REELS_PER_SUGGESTION = 6
 
 
+def parse_hex_list(value):
+    """RGB tuples from a multi-HEX string or list of ``#RGB``, ``RRGGBB`` or ``RRGGBBAA`` stops."""
+    tokens = value if isinstance(value, (list, tuple)) else re.split(r"[\s,;/+]+", str(value or ""))
+    out = []
+    for token in tokens:
+        text = re.sub(r"[^0-9a-fA-F]", "", str(token or ""))
+        if len(text) == 3:
+            text = "".join(char * 2 for char in text)
+        if len(text) == 8:
+            if text == "00000000":
+                continue
+            text = text[:6]
+        if len(text) != 6:
+            continue
+        rgb = tuple(int(text[index:index + 2], 16) for index in (0, 2, 4))
+        if rgb not in out:
+            out.append(rgb)
+    return out
+
+
 def parse_hex(value):
-    """RGB tuple from ``#RGB``, ``RRGGBB`` or ``RRGGBBAA``; None when blank or the printer's unset ``00000000``."""
-    text = re.sub(r"[^0-9a-fA-F]", "", str(value or "").split(",")[0].split(";")[0])
-    if len(text) == 3:
-        text = "".join(char * 2 for char in text)
-    if len(text) == 8:
-        if text == "00000000":
-            return None
-        text = text[:6]
-    if len(text) != 6:
-        return None
-    return tuple(int(text[index:index + 2], 16) for index in (0, 2, 4))
+    """Primary RGB tuple from ``#RGB``, ``RRGGBB`` or ``RRGGBBAA``; None when blank or ``00000000``."""
+    rgbs = parse_hex_list(value)
+    return rgbs[0] if rgbs else None
 
 
 def to_lab(rgb):
@@ -49,6 +61,14 @@ def to_lab(rgb):
 def delta_e(lab1, lab2):
     """CIE76 colour difference; about 2 is barely visible, over 25 is a different colour."""
     return sum((a - b) ** 2 for a, b in zip(lab1, lab2)) ** 0.5
+
+
+def labs_distance(labs_a, labs_b):
+    """Symmetric mean best-match CIE76 distance across one or more colour stops."""
+    d_ab = sum(min(delta_e(a, b) for b in labs_b) for a in labs_a) / len(labs_a)
+    d_ba = sum(min(delta_e(b, a) for a in labs_a) for b in labs_b) / len(labs_b)
+    penalty = 4.0 if (len(labs_a) > 1) != (len(labs_b) > 1) else 0.0
+    return (d_ab + d_ba) / 2 + penalty
 
 
 def type_key(value):
@@ -84,14 +104,15 @@ class Matcher:
             for pk in [head] + [pk for pk in members if pk != head]:
                 for key, value in params.get(pk, {}).items():
                     info.setdefault(key, value)
-            rgb = parse_hex(info.get("hex"))
+            rgbs = parse_hex_list(info.get("hex"))
+            labs = [to_lab(rgb) for rgb in rgbs]
             filament = {
                 "part": head, "name": rows[head]["name"], "code": info.get("code", ""), "colour": info.get("colour", ""),
                 "brand": info.get("brand", ""), "hex": info.get("hex", ""), "type": rows[head]["category__name"] or "",
-                "type_key": type_key(rows[head]["category__name"]), "lab": to_lab(rgb) if rgb is not None else None,
-                "members": members,
+                "type_key": type_key(rows[head]["category__name"]), "lab": labs[0] if labs else None,
+                "labs": labs, "members": members,
             }
-            if rgb is not None:
+            if labs:
                 self.filaments.append(filament)
             for pk in members:
                 self.by_part[pk] = filament
@@ -136,12 +157,12 @@ class Matcher:
 
     def suggest(self, material, sub_brand, color, limit=3):
         """Closest filaments in the best matching product line, each with its open untagged reels."""
-        rgb = parse_hex(color)
-        if rgb is None or not self.filaments:
+        query_labs = [to_lab(rgb) for rgb in parse_hex_list(color)]
+        if not query_labs or not self.filaments:
             return []
-        lab = to_lab(rgb)
         scored = sorted(
-            ((self.tier(filament, material, sub_brand), delta_e(lab, filament["lab"]), filament) for filament in self.filaments),
+            ((self.tier(filament, material, sub_brand), labs_distance(filament["labs"], query_labs), filament)
+             for filament in self.filaments),
             key=lambda row: (row[0], row[1]),
         )
         best = scored[0][0]
@@ -160,10 +181,10 @@ class Matcher:
     def mismatch(self, part_pk, material, sub_brand, color):
         """The reel's filament when the printer reports a clearly different colour or product line, else None."""
         filament = self.by_part.get(part_pk)
-        rgb = parse_hex(color)
-        if filament is None or filament["lab"] is None or rgb is None:
+        query_labs = [to_lab(rgb) for rgb in parse_hex_list(color)]
+        if filament is None or not filament["labs"] or not query_labs:
             return None
-        distance = delta_e(to_lab(rgb), filament["lab"])
+        distance = labs_distance(filament["labs"], query_labs)
         wrong_type = (material or sub_brand) and self.tier(filament, material, sub_brand) == 2
         if distance <= MISMATCH and not wrong_type:
             return None

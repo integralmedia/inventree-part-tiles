@@ -896,3 +896,82 @@ class SummaryTests(FilamentBase):
                 FilamentScope(PartTilePlugin())
         with self.assertRaises(NotFound):
             dashboard.lookup(self.scope, "ZZZZ")
+
+
+class SpectrumTests(FilamentBase):
+    def summary(self, **params):
+        response = self.api(SummaryView, data={"category": self.filament.pk, **params})
+        self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+        return response.data
+
+    def set_info(self, part, **values):
+        part_ct = ContentType.objects.get_for_model(Part)
+        names = {"brand": "Filament Brand", "colour": "Filament Colour", "hex": "Filament HEX Code"}
+        for key, value in values.items():
+            tpl, _ = ParameterTemplate.objects.get_or_create(name=names[key], model_type=part_ct)
+            Parameter.objects.update_or_create(model_type=part_ct, model_id=part.pk, template=tpl, defaults={"data": value})
+
+    def test_spectrum_spans_all_pages_and_uses_remaining_estimates(self):
+        self.set_info(self.template, brand="Bambu Lab", colour="Black", hex="#000000")
+        self.stock(self.spool, self.sealed, 2)
+        opened = self.open(self.stock(self.refill, self.sealed, 1), quantity="1")
+        reels.record_remaining(self.scope, self.user, code=opened.code, value="0.4")
+
+        red = Part.objects.create(name="PLA Red", category=self.pla, units="kg")
+        self.set_info(red, brand="Bambu Lab", colour="Red", hex="#E03131")
+        # Zero stock part
+
+        data = self.summary(limit=1, ordering="name")
+        self.assertEqual(len(data["results"]), 1)
+        self.assertEqual(data["total_count"], 2)
+        by_key = {item["key"]: item for item in data["spectrum"]}
+        self.assertEqual(set(by_key), {self.template.pk, red.pk})
+
+        black = by_key[self.template.pk]
+        self.assertEqual((black["brand"], black["colour"], black["hex"], black["type"]),
+                         ("Bambu Lab", "Black", "#000000", "PLA"))
+        self.assertEqual((Decimal(black["sealed"]), Decimal(black["opened"]), Decimal(black["opened_nominal"])),
+                         (Decimal("2"), Decimal("0.4"), Decimal("1")))
+        self.assertEqual((black["open_reels"], black["has_stock"]), (1, True))
+
+        self.assertEqual((by_key[red.pk]["has_stock"], Decimal(by_key[red.pk]["sealed"])), (False, Decimal("0")))
+
+    def test_head_filter_keeps_kpis_and_full_spectrum(self):
+        self.stock(self.spool, self.sealed, 2)
+        blue = Part.objects.create(name="PLA Blue", category=self.pla, units="kg")
+        self.stock(blue, self.sealed, 1)
+
+        data = self.summary(head=blue.pk)
+        self.assertEqual([g["key"] for g in data["results"]], [blue.pk])
+        self.assertEqual((data["count"], data["total_count"], data["selected_head"]), (1, 2, blue.pk))
+        self.assertEqual({item["key"] for item in data["spectrum"]}, {self.template.pk, blue.pk})
+
+        bad = self.api(SummaryView, data={"category": self.filament.pk, "head": "abc"})
+        self.assertEqual(bad.status_code, 400)
+
+    def test_include_zero_stock_expands_only_spectrum(self):
+        self.stock(self.spool, self.sealed, 1)
+        oos = Part.objects.create(name="PLA Green", category=self.pla, units="kg")
+
+        strict = self.summary(has_stock="true")
+        self.assertEqual({item["key"] for item in strict["spectrum"]}, {self.template.pk})
+
+        expanded = self.summary(has_stock="true", include_zero_stock="true")
+        self.assertEqual([g["key"] for g in expanded["results"]], [self.template.pk])
+        self.assertEqual(expanded["total_count"], 1)
+        self.assertEqual({item["key"] for item in expanded["spectrum"]}, {self.template.pk, oos.pk})
+
+    def test_multi_hex_parameter_normalization(self):
+        from tile_view_plugin.api import GroupParametersView
+
+        self.stock(self.spool, self.sealed, 1)
+        resp = self.api(GroupParametersView, method="post", data={"hex": "#7f3696, #006ec9"}, head=self.template.pk)
+        self.assertEqual(resp.status_code, 200, getattr(resp, "data", None))
+        self.assertEqual(resp.data["values"]["hex"], "#7F3696 + #006EC9")
+
+        resp2 = self.api(GroupParametersView, method="post", data={"hex": "#7f3696 + #006ec9ff"}, head=self.template.pk)
+        self.assertEqual(resp2.status_code, 200, getattr(resp2, "data", None))
+        self.assertEqual(resp2.data["values"]["hex"], "#7F3696 + #006EC9")
+
+        bad = self.api(GroupParametersView, method="post", data={"hex": "#00000000"}, head=self.template.pk)
+        self.assertEqual(bad.status_code, 400)

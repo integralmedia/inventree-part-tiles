@@ -761,3 +761,36 @@ class SlotLocationTests(PrinterBase):
         loose.refresh_from_db()
         self.assertEqual(loose.location, self.unloaded())
         self.assertEqual(locations.sync(self.plugin, self.user)["actions"], [])
+
+    def test_multicolor_colors_stored_exposed_and_matched(self):
+        from django.contrib.contenttypes.models import ContentType
+        from common.models import Parameter, ParameterTemplate
+        from part.models import Part
+        from tile_view_plugin.matching import Matcher
+        from tile_view_plugin.models import ObservedTag
+
+        silk = PartCategory.objects.create(name="PLA Silk", parent=self.filament)
+        single = Part.objects.create(name="PLA Silk Purple", category=silk, units="kg")
+        dual = Part.objects.create(name="PLA Silk Purple Blue", category=silk, units="kg")
+        part_ct = ContentType.objects.get_for_model(Part)
+        hex_tpl, _ = ParameterTemplate.objects.get_or_create(name="Filament HEX Code", model_type=part_ct)
+        Parameter.objects.create(model_type=part_ct, model_id=single.pk, template=hex_tpl, data="#7F3696")
+        Parameter.objects.create(model_type=part_ct, model_id=dual.pk, template=hex_tpl, data="#7F3696 + #006EC9")
+
+        self.ingest(slots=[self.tray(
+            uuid=UUID_B, sub_brand="PLA Silk", color="7F3696FF",
+            colors=["7F3696FF", "006EC9FF", "00000000"],
+        )])
+        slot = self.slot()
+        self.assertEqual(slot.metadata["colors"], ["7F3696FF", "006EC9FF"])
+        tag = ObservedTag.objects.get(namespace="bambu-uuid", identifier=UUID_B)
+        self.assertEqual(tag.metadata["colors"], ["7F3696FF", "006EC9FF"])
+
+        data = self.api(PrintersView).data
+        printer_data = next(p for p in data["printers"] if p["serial"] == self.printer.serial)
+        slot_data = printer_data["ams"][0]["slots"][0]
+        self.assertEqual(slot_data["colors"], ["7F3696FF", "006EC9FF"])
+        self.assertEqual(slot_data["suggestions"][0]["part"], dual.pk)
+
+        matcher = Matcher(self.plugin)
+        self.assertEqual(matcher.suggest("PLA", "PLA Silk", ["7F3696FF", "006EC9FF"])[0]["part"], dual.pk)

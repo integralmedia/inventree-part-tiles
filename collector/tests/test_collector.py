@@ -93,6 +93,20 @@ class ParserTests(unittest.TestCase):
         first, second = parser.snapshot("P", state), parser.snapshot("P", state)
         self.assertEqual(parser.fingerprint(first), parser.fingerprint(second))
 
+    def test_tray_fields_extracts_multicolor_cols_and_keeps_black(self):
+        dual = parser.tray_fields(tray(
+            0, tray_type="PLA", tray_color="7F3696FF",
+            cols=["7F3696FF", "006EC9FF", "7F3696FF", "00000000"],
+        ))
+        self.assertEqual(dual["color"], "7F3696FF")
+        self.assertEqual(dual["colors"], ["7F3696FF", "006EC9FF"])
+
+        black = parser.tray_fields(tray(1, tray_type="PLA", tray_color="000000FF"))
+        self.assertEqual(black["colors"], ["000000FF"])
+
+        unset = parser.tray_fields(tray(2, tray_type="PLA", tray_color="00000000", cols=["00000000"]))
+        self.assertEqual(unset["colors"], [])
+
 
 class OutboxTests(unittest.TestCase):
     def test_keeps_only_the_latest_snapshot_per_printer(self):

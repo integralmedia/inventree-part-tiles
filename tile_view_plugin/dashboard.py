@@ -220,7 +220,11 @@ def new_bucket(key):
         "label": UNIT_LABELS.get(key, key),
         "comparable": comparable(key),
         "sealed": {"quantity": zero(), "spool": zero(), "refill": zero(), "entries": 0},
-        "opened": {"quantity": zero(), "spool": zero(), "refill": zero(), "entries": 0, "identified": 0, "unidentified": 0, "unsplit": 0},
+        "opened": {
+            "quantity": zero(), "spool": zero(), "refill": zero(),
+            "remaining": zero(), "remaining_spool": zero(), "remaining_refill": zero(),
+            "entries": 0, "identified": 0, "unidentified": 0, "unsplit": 0,
+        },
         "unlocated": {"quantity": zero(), "entries": 0},
         "exceptions": {"quantity": zero(), "reels": 0},
         "on_order": zero(),
@@ -416,6 +420,8 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
                 row["unsplit_entries"] += 1
                 segment["unsplit"] += 1
         if reel and snapshot.exceptions[reel.pk]:
+            segment["remaining"] += item.quantity
+            segment[f"remaining_{kind}"] += item.quantity
             continue
         readings = snapshot.readings[reel.pk] if reel else []
         remaining = readings[-1].fraction * reel.registered_quantity if readings else item.quantity
@@ -424,6 +430,8 @@ def build_group(head, members, index, snapshot, covered_days, scope, include_on_
             row["in_use_remaining"] += remaining
             if not readings:
                 row["in_use_nominal"] += 1
+        segment["remaining"] += remaining
+        segment[f"remaining_{kind}"] += remaining
         bucket["_available"] += remaining
         if readings:
             bucket["_estimated"] += 1
@@ -591,15 +599,17 @@ def filament_info(head, members, index, parameters, categories):
     return info
 
 
-def enrich(page, members, index):
+def enrich(page, members, index, *, parameters=None, categories=None):
     """Attach images, filament descriptors and purchase history to one page of groups."""
     pks = {pk for group in page for pk in members[group["key"]]}
     images = thumbnails(pks)
-    parameters = info_parameters(pks)
+    if parameters is None:
+        parameters = info_parameters(pks)
     orders = last_orders(pks)
-    categories = dict(PartCategory.objects.filter(
-        pk__in={index.parts[group["key"]]["category_id"] for group in page},
-    ).values_list("pk", "name"))
+    if categories is None:
+        categories = dict(PartCategory.objects.filter(
+            pk__in={index.parts[group["key"]]["category_id"] for group in page},
+        ).values_list("pk", "name"))
     for group in page:
         group_members = members[group["key"]]
         group["head"]["thumbnail"] = group_thumbnail(group_members, images)
@@ -612,6 +622,46 @@ def enrich(page, members, index):
             group["last_order"] = dict(orders[pk], part=pk, part_name=index.parts[pk]["name"])
         else:
             group["last_order"] = None
+
+
+def spectrum_entry(group, info, head_unit):
+    """Compact colour-spectrum entry for one filtered filament group."""
+    primary = group["buckets"][0] if group["buckets"] else None
+    sealed = Decimal(primary["sealed"]["quantity"]) if primary else zero()
+    sealed_spool = Decimal(primary["sealed"]["spool"]) if primary else zero()
+    sealed_refill = Decimal(primary["sealed"]["refill"]) if primary else zero()
+    opened_rem = Decimal(primary["opened"]["remaining"]) if primary else zero()
+    opened_nom = Decimal(primary["opened"]["quantity"]) if primary else zero()
+    opened_spool = Decimal(primary["opened"]["spool"]) if primary else zero()
+    opened_refill = Decimal(primary["opened"]["refill"]) if primary else zero()
+    unlocated = Decimal(primary["unlocated"]["quantity"]) if primary else zero()
+    review = Decimal(primary["exceptions"]["quantity"]) if primary else zero()
+    on_order = Decimal(primary["on_order"]) if primary else zero()
+    return {
+        "key": group["key"],
+        "name": group["head"]["name"],
+        "title": info.get("title") or group["head"]["name"],
+        "type": info.get("type") or "",
+        "brand": info.get("brand") or "",
+        "colour": info.get("colour") or "",
+        "hex": info.get("hex") or "",
+        "unit": primary["unit"] if primary else unit_key(head_unit),
+        "sealed": num(sealed),
+        "sealed_spool": num(sealed_spool),
+        "sealed_refill": num(sealed_refill),
+        "opened": num(opened_rem),
+        "opened_nominal": num(opened_nom),
+        "opened_spool": num(opened_spool),
+        "opened_refill": num(opened_refill),
+        "unlocated": num(unlocated),
+        "review": num(review),
+        "on_order": num(on_order),
+        "open_reels": len(group["open_reels"]),
+        "unidentified_entries": group["unidentified_entries"],
+        "reorder": group["reorder"],
+        "needs_review": group["needs_review"],
+        "has_stock": bool(sealed > 0 or opened_nom > 0 or unlocated > 0 or review > 0),
+    }
 
 
 def sort_groups(groups, ordering):
@@ -646,24 +696,73 @@ def summary(request, scope, params, panel_category, include_on_order):
         offset = max(int(params.get("offset", 0)), 0)
     except ValueError:
         raise ValidationError({"limit": "Use numeric paging values."})
+    focus_head = None
+    if params.get("head") not in (None, ""):
+        try:
+            focus_head = int(params["head"])
+        except (TypeError, ValueError):
+            raise ValidationError({"head": "Use a numeric ID."})
+    include_zero_stock = params.get("include_zero_stock") == "true"
     start, end = date_range(params)
     tracked, covered_days = coverage(start, end)
 
     index = PartIndex(scope)
     candidates = candidate_part_ids(request, scope, params, panel_category) & index.parts.keys()
-    heads = sorted({index.head(pk) for pk in candidates})
-    members = {head: index.members(head) for head in heads}
+    list_heads = sorted({index.head(pk) for pk in candidates})
+    if (
+        include_zero_stock
+        and params.get("has_stock") == "true"
+        and params.get(OPENED_FILAMENT_FILTER) != "true"
+        and params.get(NEEDS_REVIEW_FILTER) != "true"
+    ):
+        spec_params = params.copy()
+        spec_params.pop("has_stock", None)
+        spec_candidates = candidate_part_ids(request, scope, spec_params, panel_category) & index.parts.keys()
+        all_heads = sorted(set(list_heads) | {index.head(pk) for pk in spec_candidates})
+    else:
+        all_heads = list_heads
+
+    members = {head: index.members(head) for head in all_heads}
     snapshot = Snapshot(scope, {pk for group in members.values() for pk in group}, start, end)
-    groups = [build_group(head, members[head], index, snapshot, covered_days, scope, include_on_order) for head in heads]
+    built = {
+        head: build_group(head, members[head], index, snapshot, covered_days, scope, include_on_order)
+        for head in all_heads
+    }
+    groups = [built[head] for head in list_heads]
+    spectrum_groups = [built[head] for head in all_heads]
     if params.get(NEEDS_REVIEW_FILTER) == "true":
         groups = [group for group in groups if group["needs_review"]]
-    groups = sort_groups(groups, ordering)
-    page = groups[offset:offset + limit]
-    for group in page:
-        del group["_sort"]
-    enrich(page, members, index)
+        spectrum_groups = [group for group in spectrum_groups if group["needs_review"]]
+
+    all_pks = {pk for group in spectrum_groups for pk in members[group["key"]]}
+    parameters = info_parameters(all_pks)
+    categories = dict(PartCategory.objects.filter(
+        pk__in={index.parts[group["key"]]["category_id"] for group in spectrum_groups},
+    ).values_list("pk", "name"))
+    spectrum = [
+        spectrum_entry(
+            group,
+            filament_info(group["key"], members[group["key"]], index, parameters, categories),
+            index.parts[group["key"]]["units"],
+        )
+        for group in spectrum_groups
+    ]
+
+    total_count = len(groups)
+    reorder_count = sum(1 for group in groups if group["reorder"])
+    review_count = sum(1 for group in groups if group["needs_review"])
+
+    visible = [group for group in groups if group["key"] == focus_head] if focus_head is not None else groups
+    visible = sort_groups(visible, ordering)
+    page = visible[offset:offset + limit]
+    for group in built.values():
+        group.pop("_sort", None)
+    enrich(page, members, index, parameters=parameters, categories=categories)
     return {
-        "count": len(groups),
+        "count": len(visible),
+        "total_count": total_count,
+        "selected_head": focus_head,
+        "spectrum": spectrum,
         "results": page,
         "range": {
             "start": start.isoformat(),
@@ -677,8 +776,8 @@ def summary(request, scope, params, panel_category, include_on_order):
         "include_on_order": include_on_order,
         "cover_threshold": scope.cover_days,
         "low_percent": scope.low_percent,
-        "reorder_count": sum(1 for group in groups if group["reorder"]),
-        "review_count": sum(1 for group in groups if group["needs_review"]),
+        "reorder_count": reorder_count,
+        "review_count": review_count,
         "printer_health": printers.health(scope.plugin),
     }
 
@@ -1133,10 +1232,23 @@ def _normalize_hex(value):
     text = (value or "").strip()
     if not text:
         return ""
-    match = HEX_RE.match(text)
-    if not match:
-        raise ValidationError({"hex": "Enter a valid HEX colour like #01963A."})
-    return f"#{match.group(1).upper()}"
+    tokens = [token for token in re.split(r"[\s,;/+]+", text) if token]
+    stops = []
+    for token in tokens:
+        match = HEX_RE.match(token)
+        if not match or match.group(1).upper() == "00000000":
+            raise ValidationError({"hex": "Enter valid HEX colour(s) like #01963A or #7F3696 + #006EC9."})
+        raw = match.group(1).upper()
+        if len(raw) == 3:
+            raw = "".join(ch * 2 for ch in raw)
+        elif len(raw) == 8 and raw.endswith("FF"):
+            raw = raw[:6]
+        norm = f"#{raw}"
+        if norm not in stops:
+            stops.append(norm)
+            if len(stops) >= 8:
+                break
+    return " + ".join(stops)
 
 
 def _parameter_template(key):
@@ -1268,9 +1380,15 @@ def group_parameters(scope, head):
         if colour:
             key = colour.lower()
             colour_labels.setdefault(key, colour)
-            if hx and HEX_RE.match(hx):
-                norm = f"#{HEX_RE.match(hx).group(1).upper()}"
-                colour_counts[key][norm] += 1
+            if hx:
+                try:
+                    norm = _normalize_hex(hx)
+                except ValidationError:
+                    norm = ""
+                if norm:
+                    colour_counts[key][norm] += 1
+                else:
+                    colour_counts.setdefault(key, Counter())
             else:
                 colour_counts.setdefault(key, Counter())
 

@@ -65,6 +65,7 @@ COLLECTOR_OFFLINE = timedelta(minutes=3)
 FUTURE_SKEW = timedelta(minutes=2)
 MIN_KEY_BITS = 3072
 HEX = re.compile(r"^[0-9A-F]{8,64}$")
+COLOR_HEX = re.compile(r"^[0-9A-F]{6}([0-9A-F]{2})?$")
 SERIAL = re.compile(r"^[0-9A-Z]{6,40}$")
 HOST = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,255}$")
 ACCESS_CODE = re.compile(r"^[A-Za-z0-9]{6,32}$")
@@ -649,6 +650,21 @@ def clean_identity(value, length):
     return value[:length]
 
 
+def clean_colors(values, primary=""):
+    out = []
+    for item in (values if isinstance(values, list) else []):
+        value = str(item or "").strip().lstrip("#").upper()[:8]
+        if COLOR_HEX.match(value) and value != "00000000" and value not in out:
+            out.append(value)
+            if len(out) >= 8:
+                break
+    if not out:
+        fallback = str(primary or "").strip().lstrip("#").upper()[:8]
+        if COLOR_HEX.match(fallback) and fallback != "00000000":
+            out.append(fallback)
+    return out
+
+
 def clean_snapshot(data):
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
         raise ValidationError({"schema": f"Send schema {SCHEMA} observations."})
@@ -679,6 +695,16 @@ def clean_snapshot(data):
         )
         uuid = clean_identity(entry.get("tray_uuid"), 64)
         tag = clean_identity(entry.get("tag_uid"), 64)
+        raw_color = str(entry.get("color") or "")[:12]
+        colors = clean_colors(entry.get("colors"), raw_color)
+        if not raw_color and colors:
+            raw_color = colors[0]
+        metadata = {
+            key: entry.get(key) for key in ("tray_info_idx", "weight", "diameter", "remain_g", "nozzle_temp_min", "nozzle_temp_max")
+            if entry.get(key) not in (None, "")
+        }
+        if colors:
+            metadata["colors"] = colors
         slots.append({
             "kind": entry["kind"],
             "ams_index": entry.get("ams_index"),
@@ -688,12 +714,9 @@ def clean_snapshot(data):
             "tag_uid": tag,
             "material": str(entry.get("material") or "")[:40],
             "sub_brand": str(entry.get("sub_brand") or "")[:80],
-            "color": str(entry.get("color") or "")[:12],
+            "color": raw_color,
             "remain": remain if valid_remain else None,
-            "metadata": {
-                key: entry.get(key) for key in ("tray_info_idx", "weight", "diameter", "remain_g", "nozzle_temp_min", "nozzle_temp_max")
-                if entry.get(key) not in (None, "")
-            },
+            "metadata": metadata,
         })
     return {"serial": serial, "observed_at": observed_at, "ams": ams, "slots": slots,
             "firmware": str(data.get("firmware") or "")[:40], "model": str(data.get("model") or "")[:20]}
@@ -1257,6 +1280,7 @@ def slot_payload(slot, reel_by_identity, live_counts, now, window, stock=None):
         "material": slot.material,
         "sub_brand": slot.sub_brand,
         "color": slot.color,
+        "colors": (slot.metadata or {}).get("colors") or ([slot.color] if slot.color else []),
         "remain": slot.remain,
         "observed_at": stamp(slot.observed_at),
         "inserted_at": stamp(slot.inserted_at),
@@ -1360,12 +1384,12 @@ def annotate_matches(plugin, printer_rows, unlinked):
         if reel:
             slot["filament"] = matcher.presentation(reel["part"])
         if slot["state"] in ("unlinked", "no_identity"):
-            slot["suggestions"] = matcher.suggest(slot["material"], slot["sub_brand"], slot["color"])
+            slot["suggestions"] = matcher.suggest(slot["material"], slot["sub_brand"], slot.get("colors") or slot["color"])
         elif slot["state"] in ("linked", "manual") and slot["reel"]:
-            slot["mismatch"] = matcher.mismatch(slot["reel"]["part"], slot["material"], slot["sub_brand"], slot["color"])
+            slot["mismatch"] = matcher.mismatch(slot["reel"]["part"], slot["material"], slot["sub_brand"], slot.get("colors") or slot["color"])
     for tag in unlinked:
         meta = tag["metadata"] or {}
-        tag["suggestions"] = matcher.suggest(meta.get("material"), meta.get("sub_brand"), meta.get("color"))
+        tag["suggestions"] = matcher.suggest(meta.get("material"), meta.get("sub_brand"), meta.get("colors") or meta.get("color"))
 
 
 def overview(plugin, user):

@@ -9,8 +9,10 @@ Payload semantics follow Bambu Studio (DevFilaSystem.cpp, json_diff.cpp):
 """
 
 from datetime import datetime, timezone
+import re
 
 SCHEMA = 1
+COLOR_HEX = re.compile(r"^[0-9A-F]{6}([0-9A-F]{2})?$")
 AMS_TYPES = {1: "ams", 2: "ams_lite", 3: "ams_2_pro", 4: "ams_ht", 5: "ams_lite"}
 MODULE_KINDS = {"ams": "ams", "ams_f1": "ams_lite", "n3f": "ams_2_pro", "n3s": "ams_ht"}
 REMAIN_STATUS = {0: "done", 1: "refreshing", 2: "cloud_timeout", 3: "no_data", 4: "initializing"}
@@ -136,14 +138,31 @@ def remain_fields(tray):
     }
 
 
+def clean_colors(raw_cols, primary):
+    out = []
+    for item in (raw_cols if isinstance(raw_cols, list) else []):
+        value = str(item or "").strip().lstrip("#").upper()[:8]
+        if COLOR_HEX.match(value) and value != "00000000" and value not in out:
+            out.append(value)
+            if len(out) >= 8:
+                break
+    if not out:
+        fallback = str(primary or "").strip().lstrip("#").upper()[:8]
+        if COLOR_HEX.match(fallback) and fallback != "00000000":
+            out.append(fallback)
+    return out
+
+
 def tray_fields(tray):
     color = str(tray.get("tray_color") or "")
+    colors = clean_colors(tray.get("cols"), color[:8])
     return {
         "tray_uuid": str(tray.get("tray_uuid") or ""),
         "tag_uid": str(tray.get("tag_uid") or ""),
         "material": str(tray.get("tray_type") or ""),
         "sub_brand": str(tray.get("tray_sub_brands") or ""),
         "color": color[:8],
+        "colors": colors,
         "tray_info_idx": str(tray.get("tray_info_idx") or ""),
         "weight": as_int(tray.get("tray_weight")),
         "diameter": as_float(tray.get("tray_diameter")),
