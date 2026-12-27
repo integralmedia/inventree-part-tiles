@@ -469,7 +469,9 @@ function fdRemainingFilament(initial, { code, compact = false, nominal } = {}) {
     const estimate = !consumed && reading?.source === 'printer' ? ' \u00b7 printer estimate' : '';
     amount.textContent = known
       ? `${status !== 'active' && !consumed ? 'Last estimate: ' : ''}${fdNumber(left, 1)}% left${kg}${estimate}`
-      : `${nominal ? `${nominal} \u00b7 ` : ''}No remaining estimate`;
+      : (state.sealed ?? initial?.sealed)
+        ? `${nominal ? `${nominal} \u00b7 ` : ''}Full \u00b7 sealed`
+        : `${nominal ? `${nominal} \u00b7 ` : ''}No remaining estimate`;
     amount.title = !consumed && reading?.recorded_at
       ? `${reading.slot || (reading.source === 'printer' ? 'Printer estimate' : 'Recorded estimate')} \u00b7 ${fdDate(reading.observed_at || reading.recorded_at, true)}`
       : '';
@@ -2989,7 +2991,7 @@ class FilamentDashboard {
       return span;
     })() : 'Not linked to stock');
     fact('Package', fdPackageText(reel));
-    fact('ID assigned', `${fdDate(reel.registered_at)}${reel.registered_by ? ` by ${reel.registered_by}` : ''} \u00b7 ${reel.origin}`);
+    fact('ID assigned', `${fdDate(reel.registered_at)}${reel.registered_by ? ` by ${reel.registered_by}` : ''}${reel.sealed && reel.origin !== 'Labelled while sealed' ? '' : ` \u00b7 ${reel.origin}`}`);
     fact('Started with', fdQty(reel.registered_quantity, reel.unit_bucket));
     const printerInfo = reel.printer || { tags: [], placement: null, auto_remaining: {} };
     const reopen = async () => { modal.close(); await this.showReel(reel.code); };
