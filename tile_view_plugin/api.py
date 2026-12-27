@@ -82,6 +82,20 @@ class GroupView(FilamentView):
         return Response(dashboard.group_detail(self.scope(), head))
 
 
+class GroupParametersView(FilamentView):
+    http_method_names = ["get", "post", "options"]
+
+    def get(self, request, head):
+        self.check_view(request)
+        return Response(dashboard.group_parameters(self.scope(), head))
+
+    def post(self, request, head):
+        self.check_view(request)
+        if not check_user_permission(request.user, Part, "change"):
+            raise PermissionDenied("You need permission to edit parts.")
+        return Response(dashboard.save_group_parameters(self.scope(), head, request.data))
+
+
 class VariantRetirementsView(FilamentView):
     def get(self, request, part):
         self.check_view(request)
@@ -501,6 +515,7 @@ class LocationSyncView(PrinterAdminView):
 VIEWS = {
     "summary": SummaryView,
     "group": GroupView,
+    "group-parameters": GroupParametersView,
     "variant-retirements": VariantRetirementsView,
     "attention": AttentionView,
     "locations": LocationsView,

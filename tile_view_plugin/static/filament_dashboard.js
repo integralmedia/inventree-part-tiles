@@ -13,6 +13,7 @@ const FD_REVIEW_FILTER = 'needs_review';
 const FD_DASHBOARD_FILTERS = [FD_OPENED_FILTER, FD_REVIEW_FILTER];
 const FD_LAST_LOCATION_KEY = 'inventree_filament_open_location';
 const FD_TAB_KEY = 'inventree_filament_dashboard_tab';
+const FD_LAST_SHELF_KEY = 'inventree_filament_last_shelf';
 const FD_REEL_FILTERS = [
   ['all', 'All'], ['opened', 'Opened'], ['sealed', 'Sealed'], ['unidentified', 'Opened without ID'], ['review', 'Needs review'],
   ['shelving', 'Needs shelving'],
@@ -291,6 +292,54 @@ function fdThumb(src, alt, size = '') {
   } else {
     wrap.appendChild(fdIcon('spool', 28));
   }
+  return wrap;
+}
+
+function fdFilamentThumb(src, alt, {
+  size = 'fd-thumb-md',
+  hex = null,
+  showEmptySwatch = false,
+  sealed = false,
+  group = false,
+  groupTitle = '',
+  reel = null,
+  onReelClick = null,
+} = {}) {
+  const wrap = fdEl('div', `fd-thumb fd-filament-thumb ${size}${reel ? ' fd-filament-thumb-reel' : ''}`.trim());
+  const media = fdEl('div', 'fd-thumb-media');
+  if (src) {
+    const img = document.createElement('img');
+    img.src = src;
+    img.alt = alt || '';
+    img.loading = 'lazy';
+    img.addEventListener('error', () => { img.replaceWith(fdIcon('spool', 28)); }, { once: true });
+    media.appendChild(img);
+  } else {
+    media.appendChild(fdIcon('spool', 28));
+  }
+  wrap.appendChild(media);
+
+  const swatch = fdColourSwatch(hex) || (showEmptySwatch ? fdEl('span', 'fd-colour fd-colour-empty') : null);
+  if (swatch) wrap.appendChild(swatch);
+
+  if (group) {
+    const overlay = fdEl('span', 'fd-group-overlay');
+    if (groupTitle) overlay.title = groupTitle;
+    overlay.appendChild(fdIcon('layers', 14));
+    wrap.appendChild(overlay);
+  } else if (sealed) {
+    const lock = fdEl('span', 'fd-thumb-sealed');
+    lock.title = 'Sealed';
+    lock.setAttribute('aria-label', 'Sealed');
+    lock.appendChild(fdIcon('lock', 11));
+    wrap.appendChild(lock);
+  }
+
+  if (reel) {
+    const pill = fdReelPill(reel, { size: 'fd-code-thumb', onClick: onReelClick });
+    wrap.appendChild(pill);
+  }
+
   return wrap;
 }
 
@@ -1087,9 +1136,7 @@ function fdFilamentLabel(match) {
 
 function fdFilamentItem(filament, { href, prefix = '', detail, badge } = {}) {
   const item = fdEl('div', 'fd-filament-item');
-  const thumb = fdThumb(filament.thumbnail, '', 'fd-thumb-sm fd-filament-thumb');
-  thumb.appendChild(fdColourSwatch(filament.hex) || fdEl('span', 'fd-colour fd-colour-empty'));
-  item.appendChild(thumb);
+  item.appendChild(fdFilamentThumb(filament.thumbnail, '', { size: 'fd-thumb-sm', hex: filament.hex, showEmptySwatch: true }));
   const text = item.appendChild(fdEl('div', 'fd-filament-item-label'));
   const name = text.appendChild(fdEl(href ? 'a' : 'span', 'fd-filament-item-name', `${prefix}${fdFilamentLabel(filament)}`));
   if (href) {
@@ -1305,7 +1352,8 @@ class FilamentDashboard {
     };
     this.variantModal = null;
     this.reels = {
-      status: 'all', search: '', type: '', collapsed: new Set(), picked: new Set(), focusCode: null, request: 0, stale: true,
+      status: 'all', search: '', type: '', collapsed: new Set(), picked: new Set(), focusCode: null,
+      lastShelf: '', shelvingData: null, request: 0, stale: true,
     };
     this.attentionRequest = 0;
     this.details = new Map();
@@ -1903,13 +1951,12 @@ class FilamentDashboard {
     const media = fdEl('div', 'fd-media');
     const imageLink = fdLink('', fdPartUrl(group.head.pk), 'fd-media-link');
     imageLink.setAttribute('aria-label', `Open ${group.head.name}`);
-    imageLink.appendChild(fdThumb(group.head.thumbnail, group.head.name));
-    if (group.full_group) {
-      const overlay = fdEl('span', 'fd-group-overlay');
-      overlay.title = `Template with ${fdPlural(group.variants, 'variant')}; totals include all of them`;
-      overlay.appendChild(fdIcon('layers', 14));
-      imageLink.appendChild(overlay);
-    }
+    imageLink.appendChild(fdFilamentThumb(group.head.thumbnail, group.head.name, {
+      size: '',
+      hex: group.filament?.hex,
+      group: group.full_group,
+      groupTitle: group.full_group ? `Template with ${fdPlural(group.variants, 'variant')}; totals include all of them` : '',
+    }));
     media.appendChild(imageLink);
     media.appendChild(this.specs(group));
     card.appendChild(media);
@@ -2043,6 +2090,14 @@ class FilamentDashboard {
     const review = (group.exception_reels || 0) + (group.unsplit_entries || 0);
     if (review) pills.appendChild(fdBadge(`${review} to review`, 'fd-badge-orange'));
     if (group.low_alerts) pills.appendChild(fdBadge(`${group.low_alerts} almost empty`, 'fd-badge-yellow'));
+    const missing = group.filament?.missing || [];
+    if (missing.length) {
+      const labels = missing.map(key => ({ brand: 'Brand', colour: 'Colour', hex: 'HEX' }[key] || key));
+      pills.appendChild(fdButton('Missing parameters', () => this.editFilamentParameters(group.head.pk), {
+        variant: 'fd-badge fd-badge-yellow fd-badge-btn',
+        title: `Missing: ${labels.join(', ')} \u2014 click to set`,
+      }));
+    }
     if (!pills.childNodes.length && group.buckets.length) pills.appendChild(fdBadge('Stock OK', 'fd-badge-green'));
     return pills;
   }
@@ -2201,6 +2256,140 @@ class FilamentDashboard {
     metric('On order', Number(bucket.on_order) ? fdQty(bucket.on_order, unit) : '\u2014', Number(bucket.on_order) ? 'open POs' : '',
       Number(bucket.on_order) ? 'fd-metric-violet' : 'fd-metric-muted');
     return grid;
+  }
+
+  async editFilamentParameters(head) {
+    const modal = fdModal({ title: 'Filament parameters', subtitle: 'Loading\u2026', width: 500 });
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }));
+    modal.body.appendChild(fdEl('div', 'fd-dim', 'Loading parameters and suggestions\u2026'));
+    let data;
+    try {
+      data = await fdFetch(`${FD_API}groups/${head}/parameters/`);
+    } catch (error) {
+      modal.setTitle('Filament parameters', '');
+      modal.body.replaceChildren(fdInlineError(`Could not load parameters: ${error.message}`));
+      return;
+    }
+    if (!modal.dialog.isConnected) return;
+    modal.setTitle('Filament parameters', data.name);
+
+    const preview = fdEl('div', 'fd-param-preview');
+    const previewThumbSlot = fdEl('div');
+    const previewText = fdEl('div', 'fd-param-preview-text');
+    const previewTitle = fdEl('strong', '', data.name);
+    const previewDesc = fdEl('div', 'fd-dim fd-param-preview-desc', data.description || '');
+    previewDesc.hidden = !data.description;
+    previewText.append(previewTitle, previewDesc);
+    preview.append(previewThumbSlot, previewText);
+
+    const form = fdEl('form', 'fd-form');
+    const brandListId = `fd-brands-${Math.random().toString(36).slice(2, 8)}`;
+    const brandList = fdEl('datalist');
+    brandList.id = brandListId;
+    for (const item of data.known_brands || []) brandList.appendChild(new Option('', item));
+
+    const colourListId = `fd-colours-${Math.random().toString(36).slice(2, 8)}`;
+    const colourList = fdEl('datalist');
+    colourList.id = colourListId;
+    const colourHexMap = new Map();
+    for (const entry of data.known_colours || []) {
+      colourList.appendChild(new Option('', entry.name));
+      if (entry.hex) colourHexMap.set(entry.name.toLowerCase(), entry.hex);
+    }
+
+    const brandInit = data.values.brand || data.suggestions.brand || '';
+    const colourInit = data.values.colour || data.suggestions.colour || '';
+    const hexInit = data.values.hex || data.suggestions.hex || '';
+    const codeInit = data.values.code || data.suggestions.code || '';
+
+    const brand = fdInput('text', { value: brandInit, maxLength: 100, placeholder: 'e.g. Bambu Lab' });
+    brand.setAttribute('list', brandListId);
+    const colour = fdInput('text', { value: colourInit, maxLength: 100, placeholder: 'e.g. Green' });
+    colour.setAttribute('list', colourListId);
+    const hexInput = fdInput('text', { value: hexInit, maxLength: 9, placeholder: '#01963A' });
+    hexInput.classList.add('fd-mono');
+    const picker = document.createElement('input');
+    picker.type = 'color';
+    picker.className = 'fd-color-picker';
+    picker.setAttribute('aria-label', 'Pick HEX colour');
+    const syncPickerFromText = () => {
+      const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(hexInput.value.trim());
+      if (!m) return;
+      const raw = m[1].length === 3 ? [...m[1]].map(c => c + c).join('') : m[1];
+      picker.value = `#${raw.toLowerCase()}`;
+    };
+    syncPickerFromText();
+    const code = fdInput('text', { value: codeInit, maxLength: 100, placeholder: 'Optional' });
+
+    let hexTouched = Boolean(data.values.hex);
+    const updatePreview = () => {
+      const b = brand.value.trim();
+      const c = colour.value.trim();
+      const label = b || c ? [b, data.type, c].filter(Boolean).join(' - ') : data.name;
+      previewTitle.textContent = label;
+      previewThumbSlot.replaceChildren(fdFilamentThumb(data.thumbnail, label, {
+        size: 'fd-thumb-md',
+        hex: hexInput.value.trim() || null,
+      }));
+    };
+    updatePreview();
+
+    picker.addEventListener('input', () => {
+      hexTouched = true;
+      hexInput.value = picker.value.toUpperCase();
+      updatePreview();
+    });
+    hexInput.addEventListener('input', () => {
+      hexTouched = true;
+      syncPickerFromText();
+      updatePreview();
+    });
+    brand.addEventListener('input', updatePreview);
+    colour.addEventListener('input', () => {
+      if (!hexTouched || !hexInput.value.trim()) {
+        const match = colourHexMap.get(colour.value.trim().toLowerCase());
+        if (match) {
+          hexInput.value = match;
+          syncPickerFromText();
+        }
+      }
+      updatePreview();
+    });
+
+    const hexRow = fdEl('div', 'fd-hex-row');
+    hexRow.append(picker, hexInput);
+
+    const suggestHelp = key => (!data.values[key] && data.suggestions[key] ? 'Suggested from part metadata' : '');
+    const error = fdErrorBox();
+    form.append(
+      preview,
+      fdField('Brand', brand, suggestHelp('brand')),
+      fdField('Colour', colour, suggestHelp('colour')),
+      fdField('HEX code', hexRow, suggestHelp('hex')),
+      fdField('Filament code', code, suggestHelp('code')),
+      brandList,
+      colourList,
+    );
+    if (data.variants > 1) {
+      form.appendChild(fdEl('div', 'fd-dim fd-field-help', `Saved on template ${data.name}; applies to all ${data.variants} variants.`));
+    }
+    form.appendChild(error);
+    modal.body.replaceChildren(form);
+
+    const submit = fdSubmit('Save parameters', modal, error, async () => {
+      await fdSend(`${FD_API}groups/${head}/parameters/`, 'POST', {
+        brand: brand.value.trim(),
+        colour: colour.value.trim(),
+        hex: hexInput.value.trim(),
+        code: code.value.trim(),
+      });
+      fdToast('Filament parameters saved');
+      modal.close();
+      await this.afterChange();
+    });
+    form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
+    requestAnimationFrame(() => (brand.value ? (colour.value ? hexInput : colour) : brand).focus());
   }
 
   // ── Variant management ─────────────────────────────────────────────────────
@@ -2426,8 +2615,12 @@ class FilamentDashboard {
     this.reelsList.appendChild(fdEl('div', 'fd-empty', 'Loading reels\u2026'));
     this.shelvingTools = fdEl('div');
     this.shelvingTools.hidden = true;
-    const body = fdEl('div', 'fd-reels-body');
-    body.append(this.reelChips, this.reelsError, this.shelvingTools, this.reelsList);
+    this.shelvingDock = fdEl('div', 'fd-shelving-dock');
+    this.shelvingDock.setAttribute('role', 'region');
+    this.shelvingDock.setAttribute('aria-label', 'Bulk shelving actions');
+    this.shelvingDock.hidden = true;
+    const body = this.reelsBody = fdEl('div', 'fd-reels-body');
+    body.append(this.reelChips, this.reelsError, this.shelvingTools, this.reelsList, this.shelvingDock);
     page.append(bar, body);
     this.renderReelChips(null);
   }
@@ -2454,7 +2647,7 @@ class FilamentDashboard {
     this.reels.stale = false;
     this.reelsList.setAttribute('aria-busy', 'true');
     this.reelsList.classList.add('fd-loading');
-    this.reelsList.inert = this.shelvingTools.inert = true;
+    this.reelsList.inert = this.shelvingTools.inert = this.shelvingDock.inert = true;
     try {
       const { status, search, type } = this.reels;
       const params = new URLSearchParams({ status, search });
@@ -2469,12 +2662,14 @@ class FilamentDashboard {
       this.reelsError.hidden = false;
       this.reelsError.textContent = `Could not load reels: ${error.message}`;
       this.shelvingTools.hidden = true;
+      this.shelvingDock.hidden = true;
+      this.reelsBody.classList.remove('fd-has-dock');
       this.reelsList.replaceChildren();
     } finally {
       if (request === this.reels.request) {
         this.reelsList.setAttribute('aria-busy', 'false');
         this.reelsList.classList.remove('fd-loading');
-        this.reelsList.inert = this.shelvingTools.inert = false;
+        this.reelsList.inert = this.shelvingTools.inert = this.shelvingDock.inert = false;
       }
     }
   }
@@ -2494,6 +2689,10 @@ class FilamentDashboard {
     const list = this.reelsList;
     list.replaceChildren();
     this.shelvingTools.replaceChildren();
+    this.shelvingDock.replaceChildren();
+    this.shelvingDock.hidden = true;
+    this.reels.shelvingData = null;
+    this.reelsBody.classList.remove('fd-has-dock');
     this.shelvingTools.hidden = !data.shelving || !data.groups.length;
     if (!data.groups.length) {
       const filtered = this.reels.status !== 'all' || this.reels.search || this.reels.type;
@@ -2503,7 +2702,7 @@ class FilamentDashboard {
       this.clearShelvingSelection();
       return;
     }
-    let updateShelving;
+    let shelvingCtx;
     if (data.shelving) {
       const visible = new Set();
       for (const group of data.groups) {
@@ -2515,9 +2714,11 @@ class FilamentDashboard {
         }
       }
       for (const key of this.reels.picked) if (!visible.has(key)) this.reels.picked.delete(key);
-      updateShelving = this.renderShelvingTools(data.shelving);
+      this.reels.shelvingData = { shelves: [...data.shelving.shelves], parents: [...data.shelving.parents] };
+      shelvingCtx = this.renderShelvingTools(this.reels.shelvingData);
     }
-    for (const group of data.groups) list.appendChild(this.reelTypeGroup(group, updateShelving));
+    for (const group of data.groups) list.appendChild(this.reelTypeGroup(group, shelvingCtx));
+    shelvingCtx?.sync();
     if (this.reels.focusCode) {
       const code = this.reels.focusCode;
       this.reels.focusCode = null;
@@ -2525,7 +2726,7 @@ class FilamentDashboard {
     }
   }
 
-  reelTypeGroup(group, updateShelving) {
+  reelTypeGroup(group, shelvingCtx) {
     const details = fdEl('details', 'fd-reel-type');
     const key = group.type.pk;
     details.open = !this.reels.collapsed.has(key);
@@ -2533,6 +2734,17 @@ class FilamentDashboard {
       if (details.open) this.reels.collapsed.delete(key); else this.reels.collapsed.add(key);
     });
     const summary = fdEl('summary', 'fd-reel-type-head');
+    if (shelvingCtx) {
+      const groupCheck = fdInput('checkbox');
+      groupCheck.className = 'fd-check fd-group-check';
+      groupCheck.setAttribute('aria-label', `Select all ${group.type.name} for shelving`);
+      groupCheck.addEventListener('click', event => event.stopPropagation());
+      groupCheck.addEventListener('change', () => {
+        shelvingCtx.toggleGroup(key, groupCheck.checked);
+      });
+      summary.appendChild(groupCheck);
+      shelvingCtx.groupChecks.set(key, groupCheck);
+    }
     summary.appendChild(fdEl('span', 'fd-reel-type-name', group.type.name));
     summary.appendChild(fdEl('span', 'fd-dim', fdPlural(group.entries, 'entry', 'entries')));
     const badges = fdEl('span', 'fd-reel-type-badges');
@@ -2543,12 +2755,12 @@ class FilamentDashboard {
     summary.appendChild(badges);
     details.appendChild(summary);
     const body = fdEl('div', 'fd-reel-type-body');
-    for (const section of group.sections) body.appendChild(this.reelSection(section, updateShelving));
+    for (const section of group.sections) body.appendChild(this.reelSection(section, key, shelvingCtx));
     details.appendChild(body);
     return details;
   }
 
-  reelSection({ status, rows }, updateShelving) {
+  reelSection({ status, rows }, groupKey, shelvingCtx) {
     const [title, help] = FD_REEL_SECTIONS[status];
     const box = fdEl('section', 'fd-section');
     const head = fdEl('div', 'fd-section-head');
@@ -2561,12 +2773,28 @@ class FilamentDashboard {
     if (totals.size) head.appendChild(fdEl('span', 'fd-dim fd-reel-total', [...totals].map(([unit, total]) => fdQty(total, unit)).join(' \u00b7 ')));
     head.appendChild(fdEl('span', 'fd-section-help', help));
     box.appendChild(head);
-    for (const { head: group, part, thumbnail, state, stock, unavailable_reel: missing, needs_shelving: needsShelving } of rows) {
+    for (const { head: group, part, thumbnail, hex, title, missing_params: missingParams, state, stock, unavailable_reel: missing, needs_shelving: needsShelving } of rows) {
       const reel = stock?.reel || missing;
-      const shelving = Boolean(updateShelving && needsShelving);
+      const shelving = Boolean(shelvingCtx && needsShelving);
       const row = reel
-        ? this.reelRow(reel, { inventoryState: state, shelving })
-        : this.stockRow(stock, { head: group, parts: [{ pk: part, thumbnail }] }, { inventory: true });
+        ? this.reelRow(reel, {
+          inventoryState: state,
+          thumbnail,
+          hex: reel.hex || hex,
+          title,
+          head: group,
+          missingParams,
+          shelving,
+          onShelve: shelving ? () => shelvingCtx.openItemShelve({ reel, title }) : null,
+        })
+        : this.stockRow(stock, { head: group, parts: [{ pk: part, thumbnail, hex }] }, {
+          inventory: true,
+          title,
+          head: group,
+          missingParams,
+          shelving,
+          onShelve: shelving ? () => shelvingCtx.openItemShelve({ stock, title }) : null,
+        });
       if (shelving) {
         const key = reel ? `r:${reel.code}` : `s:${stock.pk}`;
         const pick = fdInput('checkbox');
@@ -2576,21 +2804,36 @@ class FilamentDashboard {
         if (reel) pick.dataset.shelvingReel = reel.code;
         pick.addEventListener('change', () => {
           if (pick.checked) this.reels.picked.add(key); else this.reels.picked.delete(key);
-          updateShelving();
+          shelvingCtx.sync();
+        });
+        row.classList.add('fd-item-selectable');
+        row.addEventListener('click', event => {
+          if (event.target.closest('a, button, input, select, textarea, label, .fd-menu, .fd-menu-wrap')) return;
+          if (window.getSelection?.().toString()) return;
+          if (this.reels.picked.has(key)) this.reels.picked.delete(key); else this.reels.picked.add(key);
+          shelvingCtx.sync();
         });
         row.prepend(pick);
+        shelvingCtx.entries.push({ key, checkbox: pick, row, groupKey });
       }
       box.appendChild(row);
     }
     return box;
   }
 
-  stockRow(stock, detail, { inventory = false, needsReview = false } = {}) {
+  stockRow(stock, detail, { inventory = false, needsReview = false, shelving = false, onShelve = null, title = '', head = null, missingParams = [] } = {}) {
     const row = fdEl('div', 'fd-item');
     const part = detail.parts.find(p => p.pk === stock.part);
-    row.appendChild(fdThumb(part?.thumbnail ?? detail.thumbnail, stock.part_name, 'fd-thumb-xs'));
+    row.appendChild(fdFilamentThumb(part?.thumbnail ?? detail.thumbnail, stock.part_name, {
+      size: 'fd-thumb-md',
+      hex: part?.hex ?? detail.hex ?? stock.hex,
+      sealed: stock.state === 'sealed',
+    }));
     const info = fdEl('div', 'fd-item-info');
-    info.appendChild(fdLink(stock.part_name, fdPartUrl(stock.part), 'fd-item-title'));
+    const displayName = title || stock.part_name;
+    const titleLink = fdLink(displayName, fdPartUrl(stock.part), 'fd-item-title');
+    if (title && title !== stock.part_name) titleLink.title = stock.part_name;
+    info.appendChild(titleLink);
     const meta = fdEl('div', 'fd-item-meta');
     meta.appendChild(fdBadge(fdKindLabel(stock.kind), stock.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
     meta.appendChild(fdEl('span', '', stock.location || 'No location'));
@@ -2604,10 +2847,23 @@ class FilamentDashboard {
       const label = fdCounted(stock.unit_bucket) ? `${fdNumber(stock.quantity, 0)} packages` : `${fdQty(stock.quantity, 'kg')} in one entry`;
       meta.appendChild(fdBadge(label, 'fd-badge-orange', 'Needs review: Assign ID splits it so each package gets its own ID and stock entry'));
     }
+    if (head && missingParams?.length) {
+      const labels = missingParams.map(key => ({ brand: 'Brand', colour: 'Colour', hex: 'HEX' }[key] || key));
+      meta.appendChild(fdButton('Missing params', () => this.editFilamentParameters(head), {
+        variant: 'fd-badge fd-badge-yellow fd-badge-btn',
+        title: `Missing: ${labels.join(', ')} \u2014 click to set`,
+      }));
+    }
     info.appendChild(meta);
+    if (shelving) info.appendChild(fdEl('div', 'fd-shelve-note', 'Needs shelving'));
     row.appendChild(info);
     row.appendChild(fdEl('div', 'fd-item-qty', fdQty(stock.quantity, stock.unit_bucket)));
     const actions = fdEl('div', 'fd-item-actions');
+    if (shelving && onShelve) {
+      actions.appendChild(fdButton('Shelve\u2026', onShelve, {
+        variant: 'fd-btn-primary fd-btn-sm', title: 'Choose a shelf for this stock',
+      }));
+    }
     if (stock.state === 'sealed') {
       const noun = fdKindLabel(stock.kind).toLowerCase();
       actions.appendChild(fdButton('Assign ID', () => this.registerReel(stock, detail, { sealed: true }), {
@@ -2620,7 +2876,7 @@ class FilamentDashboard {
       }));
     } else if (stock.state === 'opened') {
       actions.appendChild(fdButton('Assign ID', () => this.registerReel(stock, detail), {
-        variant: 'fd-btn-primary fd-btn-sm', disabled: stock.serialized,
+        variant: shelving ? 'fd-btn-sm' : 'fd-btn-primary fd-btn-sm', disabled: stock.serialized,
         title: stock.serialized ? 'Serialized stock cannot get a reel ID here' : 'Give this opened package a reel ID',
       }));
     }
@@ -2628,12 +2884,26 @@ class FilamentDashboard {
     return row;
   }
 
-  reelRow(reel, { inventoryState, needsReview = false, shelving = false } = {}) {
+  reelRow(reel, { inventoryState, needsReview = false, shelving = false, onShelve = null, thumbnail, hex, title = '', head = null, missingParams = [] } = {}) {
     const row = fdEl('div', `fd-item fd-item-reel${reel.exceptions.length ? ' fd-item-warn' : ''}`);
-    row.appendChild(fdReelPill(reel, { onClick: () => this.showReel(reel.code) }));
+    const showThumb = thumbnail !== undefined;
+    row.appendChild(showThumb
+      ? fdFilamentThumb(thumbnail, reel.part.name, {
+        size: 'fd-thumb-md',
+        hex: reel.hex || hex,
+        sealed: Boolean(reel.sealed && reel.status !== 'retired' && reel.status !== 'voided'),
+        reel,
+        onReelClick: () => this.showReel(reel.code),
+      })
+      : fdReelPill(reel, { onClick: () => this.showReel(reel.code) }));
     const info = fdEl('div', 'fd-item-info');
     const partPk = reel.part.pk;
-    info.appendChild(reel.part.exists ? fdLink(reel.part.name, fdPartUrl(partPk), 'fd-item-title') : fdEl('span', 'fd-item-title', `${reel.part.name} (deleted)`));
+    const displayName = title || reel.part.name;
+    const titleEl = reel.part.exists
+      ? fdLink(displayName, fdPartUrl(partPk), 'fd-item-title')
+      : fdEl('span', 'fd-item-title', `${displayName} (deleted)`);
+    if (title && title !== reel.part.name) titleEl.title = reel.part.name;
+    info.appendChild(titleEl);
     const meta = fdEl('div', 'fd-item-meta');
     meta.appendChild(fdBadge(fdKindLabel(reel.kind), reel.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
     meta.appendChild(fdEl('span', '', reel.stock?.location || reel.location || 'No location'));
@@ -2649,6 +2919,13 @@ class FilamentDashboard {
     meta.appendChild(placement
       ? this.slotLink(placement, { className: 'fd-rfid' })
       : fdEl('span', 'fd-rfid', reel.rfid_uuid ? `RFID ${fdTagShort(reel.rfid_uuid)}` : 'RFID not linked'));
+    if (head && missingParams?.length) {
+      const labels = missingParams.map(key => ({ brand: 'Brand', colour: 'Colour', hex: 'HEX' }[key] || key));
+      meta.appendChild(fdButton('Missing params', () => this.editFilamentParameters(head), {
+        variant: 'fd-badge fd-badge-yellow fd-badge-btn',
+        title: `Missing: ${labels.join(', ')} \u2014 click to set`,
+      }));
+    }
     info.appendChild(meta);
     if (shelving) {
       const home = reel.shelving.home;
@@ -2666,11 +2943,19 @@ class FilamentDashboard {
     row.appendChild(remaining);
 
     const actions = fdEl('div', 'fd-item-actions');
-    if (shelving && reel.shelving.home) {
-      const home = reel.shelving.home;
-      actions.appendChild(fdAction('Shelve to home', () => this.shelve([reel.code], [], home.pk), {
-        variant: 'fd-btn-sm fd-btn-primary', title: home.name,
-      }));
+    if (shelving) {
+      if (reel.shelving.home) {
+        const home = reel.shelving.home;
+        actions.appendChild(fdAction('Shelve to home', () => this.shelve([reel.code], [], home.pk), {
+          variant: 'fd-btn-sm fd-btn-primary', title: home.name,
+        }));
+      }
+      if (onShelve) {
+        actions.appendChild(fdButton('Shelve\u2026', onShelve, {
+          variant: reel.shelving.home ? 'fd-btn-sm' : 'fd-btn-sm fd-btn-primary',
+          title: reel.shelving.home ? 'Choose a different shelf' : 'Choose a shelf for this reel',
+        }));
+      }
     }
     if (reel.status === 'active' && reel.sealed && !reel.exceptions.length) {
       actions.appendChild(fdButton(`Open ${fdKindLabel(reel.kind).toLowerCase()}`, () => this.openSealed(reel), {
@@ -2805,12 +3090,12 @@ class FilamentDashboard {
       return;
     }
     if (!modal.dialog.isConnected) return;
-    modal.dialog.querySelector('.fd-modal-header .fd-thumb')?.replaceWith(fdThumb(detail.thumbnail, detail.name, 'fd-thumb-sm'));
+    modal.dialog.querySelector('.fd-modal-header .fd-thumb')?.replaceWith(fdFilamentThumb(detail.thumbnail, detail.name, { size: 'fd-thumb-sm', hex: detail.hex }));
     const variant = partPk ? detail.parts.find(part => part.pk === partPk) : null;
     const sealed = detail.stock.filter(stock => stock.state === 'sealed' && !stock.reel && !stock.serialized && (!variant || stock.part === variant.pk));
     const noun = variant ? fdKindLabel(variant.kind).toLowerCase() : 'reel';
     modal.setTitle(`Open a ${noun}`, variant ? variant.name : detail.name);
-    if (variant) modal.dialog.querySelector('.fd-modal-header .fd-thumb')?.replaceWith(fdThumb(variant.thumbnail, variant.name, 'fd-thumb-sm'));
+    if (variant) modal.dialog.querySelector('.fd-modal-header .fd-thumb')?.replaceWith(fdFilamentThumb(variant.thumbnail, variant.name, { size: 'fd-thumb-sm', hex: variant.hex ?? detail.hex }));
     if (!sealed.length) {
       modal.body.replaceChildren(fdEl('div', 'fd-alert', `There is no sealed ${variant ? noun : 'stock'} left for this filament.`));
       return;
@@ -2843,7 +3128,11 @@ class FilamentDashboard {
       badges: [fdBadge(fdKindLabel(stock.kind), stock.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant')],
       help: `${stock.location || 'No location'} \u00b7 Stock #${stock.pk}`,
       aside: fdQty(stock.quantity, stock.unit_bucket),
-      visual: fdThumb(thumbFor(stock), stock.part_name, 'fd-thumb-xs'),
+      visual: fdFilamentThumb(thumbFor(stock), stock.part_name, {
+        size: 'fd-thumb-md',
+        hex: detail.parts.find(part => part.pk === stock.part)?.hex ?? detail.hex,
+        sealed: true,
+      }),
     })), selected.pk, pk => {
       selected = sealed.find(stock => stock.pk === Number(pk));
       syncAmount();
@@ -3437,7 +3726,11 @@ class FilamentDashboard {
       modal.body.replaceChildren(fdInlineError(`No reel has ID ${code} in this variant.`));
       return;
     }
-    modal.dialog.querySelector('.fd-modal-header .fd-thumb')?.replaceWith(fdThumb(reel.thumbnail, reel.part.name, 'fd-thumb-sm'));
+    modal.dialog.querySelector('.fd-modal-header .fd-thumb')?.replaceWith(fdFilamentThumb(reel.thumbnail, reel.part.name, {
+      size: 'fd-thumb-sm',
+      hex: reel.hex || reel.filament?.hex,
+      sealed: Boolean(reel.sealed && reel.status !== 'retired' && reel.status !== 'voided'),
+    }));
     modal.setTitle('Reel details', reel.part.name);
     this.renderReelDetails(reel, modal);
   }
@@ -4594,22 +4887,263 @@ class FilamentDashboard {
     await onDone?.();
   }
 
-  renderShelvingTools({ shelves, parents }) {
+  getLastShelf(shelves) {
+    let value = this.reels.lastShelf;
+    if (!value) {
+      try { value = sessionStorage.getItem(FD_LAST_SHELF_KEY) || ''; } catch { value = ''; }
+      if (value) this.reels.lastShelf = value;
+    }
+    return value && shelves.some(row => String(row.pk) === value) ? value : '';
+  }
+
+  setLastShelf(value) {
+    const next = value ? String(value) : '';
+    this.reels.lastShelf = next;
+    try {
+      if (next) sessionStorage.setItem(FD_LAST_SHELF_KEY, next);
+      else sessionStorage.removeItem(FD_LAST_SHELF_KEY);
+    } catch { /* storage unavailable */ }
+  }
+
+  renderShelvingTools(shelvingData) {
     const tools = this.shelvingTools;
+    const dock = this.shelvingDock;
     const picked = this.reels.picked;
-    if (!shelves.length) {
+    const entries = [];
+    const groupChecks = new Map();
+    let saving = false;
+
+    if (!shelvingData.shelves.length) {
       tools.appendChild(fdEl('div', 'fd-alert fd-alert-yellow', 'No shelves yet. Create a shelf inside the opened filament location, outside Printers and Unloaded.'));
     }
-    const form = fdEl('form', 'fd-form');
-    const shelf = fdSelect([['', 'Choose a shelf\u2026'], ...shelves.map(row => [String(row.pk), row.path])], '');
-    const error = fdErrorBox();
+
+    const bar = fdEl('div', 'fd-shelving-bar');
+    const selectAllWrap = fdEl('label', 'fd-shelving-select-all');
+    const selectAll = fdInput('checkbox');
+    selectAll.className = 'fd-check';
+    const selectAllLabel = fdEl('span', '', 'Select all');
+    selectAllWrap.append(selectAll, selectAllLabel);
+    selectAll.addEventListener('change', () => {
+      if (selectAll.checked) {
+        for (const entry of entries) picked.add(entry.key);
+      } else {
+        picked.clear();
+      }
+      sync();
+    });
+    bar.append(
+      selectAllWrap,
+      fdEl('span', 'fd-dim fd-shelving-hint', 'Select items to shelve together, or use Shelve\u2026 on any row'),
+    );
+    const onShelfCreated = made => {
+      if (!shelvingData.shelves.some(row => row.pk === made.pk)) {
+        shelvingData.shelves.push({ pk: made.pk, name: made.name, path: made.path });
+      }
+      if (!shelvingData.parents.some(row => row.pk === made.pk)) {
+        shelvingData.parents.push({ pk: made.pk, name: made.name, path: made.path });
+      }
+      this.setLastShelf(String(made.pk));
+      if (!shelf.isConnected) {
+        if (this.tab === 'reels' && this.reels.status === 'shelving') this.loadReels();
+        return;
+      }
+      if (![...shelf.options].some(option => option.value === String(made.pk))) {
+        shelf.add(new Option(made.path, String(made.pk)));
+      }
+      shelf.value = String(made.pk);
+      tools.querySelector('.fd-alert-yellow')?.remove();
+      sync();
+    };
+    if (shelvingData.parents.length) {
+      bar.appendChild(fdButton('+ New shelf', () => this.newShelfModal(shelvingData, onShelfCreated), { variant: 'fd-btn-sm' }));
+    }
+    tools.appendChild(bar);
+
+    const form = fdEl('form', 'fd-shelving-dock-inner');
+    const selection = fdEl('div', 'fd-dock-selection');
+    const countEl = fdEl('span', 'fd-dock-count', '0 selected');
+    const clearBtn = fdButton('Clear', () => { picked.clear(); sync(); }, { variant: 'fd-btn-sm fd-btn-subtle' });
+    selection.append(countEl, clearBtn);
+
+    const shelf = fdSelect(
+      [['', 'Choose a shelf\u2026'], ...shelvingData.shelves.map(row => [String(row.pk), row.path])],
+      this.getLastShelf(shelvingData.shelves),
+    );
+    shelf.classList.add('fd-dock-select');
+    shelf.setAttribute('aria-label', 'Shelve selected in');
+    shelf.addEventListener('change', () => {
+      this.setLastShelf(shelf.value);
+      sync();
+    });
+
     const submit = fdEl('button', 'fd-btn fd-btn-primary', 'Shelve selected');
+    submit.type = 'submit';
+
+    const error = fdErrorBox();
+    error.classList.add('fd-dock-error');
+
+    const sync = () => {
+      for (const { key, checkbox, row } of entries) {
+        const on = picked.has(key);
+        checkbox.checked = on;
+        row.classList.toggle('fd-item-selected', on);
+      }
+      for (const [groupKey, gCheck] of groupChecks) {
+        const groupEntries = entries.filter(entry => entry.groupKey === groupKey);
+        const checkedCount = groupEntries.filter(entry => picked.has(entry.key)).length;
+        gCheck.disabled = groupEntries.length === 0;
+        gCheck.checked = groupEntries.length > 0 && checkedCount === groupEntries.length;
+        gCheck.indeterminate = checkedCount > 0 && checkedCount < groupEntries.length;
+      }
+      const total = entries.length;
+      const count = picked.size;
+      selectAll.disabled = total === 0;
+      selectAll.checked = total > 0 && count === total;
+      selectAll.indeterminate = count > 0 && count < total;
+      selectAllLabel.textContent = count ? `${count} of ${total} selected` : `Select all (${total})`;
+
+      const showDock = count > 0;
+      dock.hidden = !showDock;
+      this.reelsBody.classList.toggle('fd-has-dock', showDock);
+      if (!showDock) {
+        error.hidden = true;
+        error.textContent = '';
+      }
+      countEl.textContent = `${count} selected`;
+      submit.disabled = saving || !count || !shelf.value;
+      submit.textContent = count ? `Shelve ${fdPlural(count, 'item')}` : 'Shelve selected';
+    };
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      saving = true;
+      sync();
+      error.hidden = true;
+      try {
+        const codes = [...picked].filter(key => key.startsWith('r:')).map(key => key.slice(2));
+        const items = [...picked].filter(key => key.startsWith('s:')).map(key => Number(key.slice(2)));
+        this.setLastShelf(shelf.value);
+        await this.shelve(codes, items, Number(shelf.value));
+      } catch (failure) {
+        error.textContent = failure.message;
+        error.hidden = false;
+      } finally {
+        saving = false;
+        sync();
+      }
+    });
+
+    form.append(selection, shelf);
+    if (shelvingData.parents.length) {
+      form.appendChild(fdButton('+ New shelf', () => this.newShelfModal(shelvingData, onShelfCreated), { variant: 'fd-btn-sm' }));
+    }
+    form.appendChild(submit);
+    dock.append(form, error);
+    sync();
+
+    return {
+      entries,
+      groupChecks,
+      sync,
+      toggleGroup(groupKey, checked) {
+        for (const entry of entries) {
+          if (entry.groupKey !== groupKey) continue;
+          if (checked) picked.add(entry.key); else picked.delete(entry.key);
+        }
+        sync();
+      },
+      openItemShelve(target) {
+        this.shelveItemModal(target, shelvingData, onShelfCreated);
+      },
+    };
+  }
+
+  newShelfModal(shelvingData, onCreated) {
+    const modal = fdModal({
+      title: 'New shelf',
+      subtitle: 'Create a shelf location inside the opened filament location',
+      width: 440,
+    });
+    const form = fdEl('form', 'fd-form');
+    const name = fdInput('text', { required: true, maxLength: 100, placeholder: 'e.g. Rack A \u2013 shelf 2' });
+    const parent = fdSelect(
+      shelvingData.parents.map(row => [String(row.pk), row.path]),
+      String(shelvingData.parents[0].pk),
+    );
+    const error = fdErrorBox();
+    form.append(fdField('Name', name), fdField('Inside', parent), error);
+    modal.body.appendChild(form);
+    const submit = fdSubmit('Create shelf', modal, error, async () => {
+      if (!form.reportValidity()) return;
+      const made = await fdSend(`${FD_API}shelving/shelves/`, 'POST', {
+        name: name.value.trim(),
+        parent: Number(parent.value),
+      });
+      this.locations = null;
+      fdToast(`Created ${made.path}`);
+      onCreated?.(made);
+      modal.close();
+    });
+    form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
+    requestAnimationFrame(() => name.focus());
+  }
+
+  shelveItemModal({ reel, stock, title = '' }, shelvingData, onShelfCreated) {
+    const modalTitle = reel ? `Shelve reel ${reel.code}` : `Shelve stock #${stock.pk}`;
+    const subtitle = title || (reel ? reel.part.name : stock.part_name);
+    const modal = fdModal({ title: modalTitle, subtitle, width: 460 });
+
+    const currentLoc = reel ? (reel.stock?.location || reel.location || 'No location') : (stock.location || 'No location');
+    const recap = fdEl('div', 'fd-recap');
+    recap.appendChild(fdEl('span', 'fd-dim', 'Current location:'));
+    recap.appendChild(fdEl('strong', '', currentLoc));
+    if (reel?.shelving?.home) {
+      recap.appendChild(fdBadge(`Home: ${reel.shelving.home.name}`, 'fd-badge-blue'));
+    }
+    modal.body.appendChild(recap);
+
+    if (!shelvingData.shelves.length) {
+      modal.body.appendChild(fdEl('div', 'fd-alert fd-alert-yellow', 'No shelves yet. Create one to shelve this item.'));
+    }
+
+    const homePk = reel?.shelving?.home ? String(reel.shelving.home.pk) : '';
+    const initialShelf = homePk && shelvingData.shelves.some(row => String(row.pk) === homePk)
+      ? homePk
+      : this.getLastShelf(shelvingData.shelves);
+
+    const form = fdEl('form', 'fd-form');
+    const shelf = fdSelect(
+      [['', 'Choose a shelf\u2026'], ...shelvingData.shelves.map(row => [String(row.pk), row.path])],
+      initialShelf,
+    );
+    const error = fdErrorBox();
+    const submit = fdEl('button', 'fd-btn fd-btn-primary', 'Shelve');
+    submit.type = 'submit';
     let saving = false;
     const update = () => {
-      submit.disabled = saving || !picked.size || !shelf.value;
-      submit.textContent = picked.size ? `Shelve ${fdPlural(picked.size, 'item')}` : 'Shelve selected';
+      submit.disabled = saving || !shelf.value;
     };
     shelf.addEventListener('change', update);
+
+    const shelfRow = fdEl('div', 'fd-shelf-modal-row');
+    shelfRow.appendChild(shelf);
+    if (shelvingData.parents.length) {
+      shelfRow.appendChild(fdButton('+ New shelf', () => this.newShelfModal(shelvingData, made => {
+        onShelfCreated?.(made);
+        if (![...shelf.options].some(option => option.value === String(made.pk))) {
+          shelf.add(new Option(made.path, String(made.pk)));
+        }
+        shelf.value = String(made.pk);
+        modal.body.querySelector('.fd-alert-yellow')?.remove();
+        update();
+      }), { variant: 'fd-btn-sm' }));
+    }
+
+    form.append(fdField('Shelf', shelfRow), error);
+    modal.body.appendChild(form);
+
     form.addEventListener('submit', async event => {
       event.preventDefault();
       if (submit.disabled) return;
@@ -4617,53 +5151,27 @@ class FilamentDashboard {
       update();
       error.hidden = true;
       try {
-        const codes = [...picked].filter(key => key.startsWith('r:')).map(key => key.slice(2));
-        const items = [...picked].filter(key => key.startsWith('s:')).map(key => Number(key.slice(2)));
-        await this.shelve(codes, items, Number(shelf.value));
+        const codes = reel ? [reel.code] : [];
+        const items = stock ? [stock.pk] : [];
+        this.setLastShelf(shelf.value);
+        await this.shelve(codes, items, Number(shelf.value), () => modal.close());
       } catch (failure) {
         error.textContent = failure.message;
         error.hidden = false;
       } finally {
         saving = false;
-        update();
+        if (submit.isConnected) update();
       }
     });
-    form.append(fdField('Shelve selected in', shelf), error, submit);
-    tools.appendChild(form);
-    if (parents.length) {
-      const create = fdEl('details', 'fd-new-shelf');
-      create.appendChild(fdEl('summary', '', 'New shelf\u2026'));
-      const createForm = fdEl('form', 'fd-form');
-      const name = fdInput('text', { required: true, maxLength: 100, placeholder: 'e.g. Rack A \u2013 shelf 2' });
-      createForm.appendChild(fdField('Name', name));
-      const parent = fdSelect(parents.map(row => [String(row.pk), row.path]), String(parents[0].pk));
-      createForm.appendChild(fdField('Inside', parent));
-      const createError = fdErrorBox();
-      createForm.appendChild(createError);
-      const createButton = fdSubmit('Create shelf', null, createError, async () => {
-        if (!createForm.reportValidity()) return;
-        const made = await fdSend(`${FD_API}shelving/shelves/`, 'POST', { name: name.value.trim(), parent: Number(parent.value) });
-        this.locations = null;
-        fdToast(`Created ${made.path}`);
-        if (!shelf.isConnected) {
-          if (this.tab === 'reels' && this.reels.status === 'shelving') await this.loadReels();
-          return;
-        }
-        shelf.add(new Option(made.path, String(made.pk)));
-        parent.add(new Option(made.path, String(made.pk)));
-        shelf.value = String(made.pk);
-        name.value = '';
-        create.open = false;
-        tools.querySelector('.fd-alert-yellow')?.remove();
-        update();
-      }, 'fd-btn-sm');
-      createForm.appendChild(createButton);
-      createForm.addEventListener('submit', event => { event.preventDefault(); createButton.click(); });
-      create.appendChild(createForm);
-      tools.appendChild(create);
-    }
+
+    submit.addEventListener('click', event => {
+      event.preventDefault();
+      form.requestSubmit();
+    });
+
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
     update();
-    return update;
+    requestAnimationFrame(() => shelf.focus());
   }
 
   async setReelAuto(reel, enabled, onDone) {
@@ -4816,11 +5324,16 @@ function fdRenderUnavailable(target) {
 // ── Styles ───────────────────────────────────────────────────────────────────
 
 function fdInjectStyles() {
-  const id = 'fd-styles-v4';
+  const id = 'fd-styles-v9';
   if (document.getElementById(id)) return;
   document.getElementById('fd-styles')?.remove();
   document.getElementById('fd-styles-v2')?.remove();
   document.getElementById('fd-styles-v3')?.remove();
+  document.getElementById('fd-styles-v4')?.remove();
+  document.getElementById('fd-styles-v5')?.remove();
+  document.getElementById('fd-styles-v6')?.remove();
+  document.getElementById('fd-styles-v7')?.remove();
+  document.getElementById('fd-styles-v8')?.remove();
   const style = document.createElement('style');
   style.id = id;
   style.textContent = `
@@ -4965,12 +5478,28 @@ function fdInjectStyles() {
     .fd-thumb { display: flex; align-items: center; justify-content: center; border-radius: 6px; overflow: hidden; flex-shrink: 0;
       background: var(--mantine-color-default-hover); border: 1px solid var(--mantine-color-default-border); color: var(--mantine-color-dimmed); box-sizing: border-box; }
     .fd-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .fd-thumb-md { width: 48px; height: 48px; }
     .fd-thumb-sm { width: 44px; height: 44px; }
     .fd-thumb-xs { width: 36px; height: 36px; }
     .fd-thumb-xs .fd-icon svg { width: 20px; height: 20px; }
-    .fd-filament-thumb { position: relative; }
-    .fd-filament-thumb .fd-colour { position: absolute; right: 2px; bottom: 2px; width: 12px; height: 12px;
-      box-shadow: 0 0 0 1px var(--mantine-color-body); }
+    .fd-filament-thumb { position: relative; overflow: visible; }
+    .fd-thumb-media { width: 100%; height: 100%; border-radius: inherit; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+    .fd-filament-thumb .fd-colour { position: absolute; right: 2px; bottom: 2px; width: 13px; height: 13px;
+      box-shadow: 0 0 0 1.5px var(--mantine-color-body); z-index: 2; }
+    .fd-filament-thumb-reel .fd-colour { bottom: auto; right: auto; top: 2px; left: 2px; }
+    .fd-media .fd-filament-thumb .fd-colour { width: 18px; height: 18px; right: 6px; bottom: 6px; border-radius: 5px; }
+    .fd-thumb-sealed { position: absolute; top: 2px; right: 2px; width: 17px; height: 17px; border-radius: 4px;
+      display: flex; align-items: center; justify-content: center;
+      background: var(--mantine-color-green-light); color: var(--mantine-color-green-text);
+      border: 1px solid var(--mantine-color-green-outline); box-shadow: 0 0 0 1px var(--mantine-color-body);
+      z-index: 2; pointer-events: none; }
+    .fd-filament-thumb .fd-group-overlay { top: 4px; right: 4px; z-index: 2; }
+    .fd-btn.fd-code.fd-code-thumb {
+      position: absolute; left: 50%; bottom: -5px; transform: translateX(-50%); z-index: 3;
+      min-width: 0; padding: 1px 5px; font-size: 0.62rem; letter-spacing: 0.08em; line-height: 1.25;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, .28);
+    }
+    .fd-btn.fd-code.fd-code-thumb .fd-icon { display: none; }
     .fd-main { flex: 1; min-width: 0; padding: 12px 14px 10px; display: flex; flex-direction: column; gap: 10px; }
     .fd-card-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
     .fd-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -4990,6 +5519,17 @@ function fdInjectStyles() {
     .fd-badge-violet { background: var(--mantine-color-violet-light); color: var(--mantine-color-violet-text); }
     .fd-badge-blue { background: var(--mantine-color-blue-light); color: var(--mantine-color-blue-text); }
     .fd-badge-variant { background: var(--mantine-color-default-hover); color: var(--mantine-color-dimmed); border: 1px solid var(--mantine-color-default-border); font-weight: 500; }
+    .fd-btn.fd-badge-btn { padding: 2px 9px; border-radius: 100px; font-size: 0.68rem; font-weight: 600; line-height: 1.4;
+      border: 1px solid transparent; cursor: pointer; }
+    .fd-btn.fd-badge-btn.fd-badge-yellow { background: var(--mantine-color-yellow-light); color: var(--mantine-color-yellow-text); border-color: var(--mantine-color-yellow-outline, transparent); }
+    .fd-btn.fd-badge-btn:hover:not(:disabled) { filter: brightness(0.95); }
+    .fd-param-preview { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 8px; background: var(--mantine-color-default-hover); }
+    .fd-param-preview-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .fd-param-preview-desc { font-size: 0.78rem; overflow-wrap: anywhere; }
+    .fd-hex-row { display: flex; align-items: center; gap: 8px; }
+    .fd-hex-row .fd-input { flex: 1; }
+    .fd-color-picker { width: 38px; height: 34px; padding: 2px; border-radius: 6px; border: 1px solid var(--mantine-color-default-border);
+      background: var(--mantine-color-default); cursor: pointer; flex-shrink: 0; }
 
     /* Metrics + lifecycle bar */
     .fd-bucket { display: flex; flex-direction: column; gap: 8px; }
@@ -5083,7 +5623,7 @@ function fdInjectStyles() {
     .fd-item:hover { background: var(--mantine-color-default-hover); }
     .fd-item-warn { background: var(--mantine-color-orange-light); }
     .fd-item-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-    .fd-item-title { font-size: 0.85rem; font-weight: 600; color: var(--mantine-color-text); text-decoration: none; }
+    .fd-item-title { align-self: flex-start; font-size: 0.85rem; font-weight: 600; color: var(--mantine-color-text); text-decoration: none; }
     a.fd-item-title:hover { color: var(--mantine-color-anchor); text-decoration: underline; }
     .fd-item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 0.75rem; color: var(--mantine-color-dimmed); }
     .fd-item-warning { font-size: 0.75rem; color: var(--mantine-color-orange-text); font-weight: 600; }
@@ -5123,10 +5663,40 @@ function fdInjectStyles() {
       50% { box-shadow: 0 0 0 1px var(--mantine-color-red-filled), 0 0 10px 3px var(--mantine-color-red-filled); } }
     @media (prefers-reduced-motion: reduce) {
       .fd-code.fd-code-shelve, .fd-btn.fd-code.fd-code-shelve, .fd-reels-attention { animation: none; box-shadow: 0 0 0 2px var(--mantine-color-red-filled); }
+      .fd-shelving-dock { animation: none; }
+    }
+    .fd-shelving-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px;
+      border: 1px solid var(--mantine-color-default-border); border-radius: 8px; background: var(--mantine-color-default-hover); }
+    .fd-shelving-select-all { display: inline-flex; align-items: center; gap: 8px; font-size: 0.82rem; font-weight: 600;
+      cursor: pointer; user-select: none; }
+    .fd-shelving-hint { font-size: 0.78rem; flex: 1; min-width: 180px; }
+    .fd-group-check { flex-shrink: 0; cursor: pointer; }
+    .fd-item-selected { background: var(--mantine-color-blue-light); box-shadow: inset 3px 0 0 var(--mantine-color-blue-filled); }
+    .fd-item-selected:hover { background: var(--mantine-color-blue-light-hover, var(--mantine-color-blue-light)); }
+    .fd-item-selectable { cursor: pointer; }
+    .fd-reels-body.fd-has-dock { padding-bottom: 96px; }
+    .fd-shelving-dock {
+      position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 950;
+      max-width: calc(100vw - 24px); padding: 10px 14px; border-radius: 12px;
+      background: var(--mantine-color-body); color: var(--mantine-color-text);
+      border: 1px solid var(--mantine-color-blue-outline, var(--mantine-color-default-border));
+      box-shadow: 0 10px 30px rgba(0, 0, 0, .24);
+      animation: fd-dock-in .16s ease-out;
+    }
+    .fd-shelving-dock[hidden] { display: none; }
+    @keyframes fd-dock-in { from { opacity: 0; transform: translate(-50%, 10px); } to { opacity: 1; transform: translate(-50%, 0); } }
+    .fd-shelving-dock-inner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+    .fd-dock-selection { display: inline-flex; align-items: center; gap: 6px; }
+    .fd-dock-count { font-size: 0.82rem; font-weight: 700; padding: 3px 10px; border-radius: 100px;
+      background: var(--mantine-color-blue-light); color: var(--mantine-color-blue-light-color, var(--mantine-color-blue-text)); white-space: nowrap; }
+    .fd-dock-select { min-width: 190px; max-width: 300px; }
+    .fd-dock-error { margin-top: 8px; padding: 6px 10px; font-size: 0.8rem; }
+    .fd-shelf-modal-row { display: flex; gap: 8px; align-items: center; }
+    .fd-shelf-modal-row .fd-input { flex: 1; min-width: 0; }
+    @media (max-width: 760px) {
+      .fd-shelving-hint { display: none; }
     }
     .fd-shelve-note { color: var(--mantine-color-red-text); font-weight: 600; }
-    .fd-new-shelf { margin-top: 12px; }
-    .fd-new-shelf > summary { cursor: pointer; font-size: 0.85rem; font-weight: 600; margin-bottom: 8px; }
 
     .fd-remaining-filament { display: grid; gap: 4px; min-width: 0; font-size: 0.74rem; }
     .fd-remaining-slot { overflow-wrap: anywhere; }
@@ -5261,6 +5831,10 @@ function fdInjectStyles() {
       .fd-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .fd-item { flex-wrap: wrap; }
       .fd-code-picker .fd-choices { flex-direction: column; }
+      .fd-reels-body.fd-has-dock { padding-bottom: 140px; }
+      .fd-shelving-dock { left: 12px; right: 12px; bottom: 12px; transform: none; max-width: none; }
+      @keyframes fd-dock-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+      .fd-dock-select { flex: 1 1 180px; max-width: none; }
     }
     .fd-text-green { color: var(--mantine-color-green-text, #2b8a3e); }
     .fd-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--mantine-color-default-border); margin-bottom: 12px; }

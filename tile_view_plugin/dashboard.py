@@ -1,12 +1,14 @@
 """Filament dashboard reporting: grouped stock states, on-order totals, usage and forecasts."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from copy import copy
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from functools import cached_property
+import re
 
 from django.conf import settings
+from django.contrib.contenttypes.models import ContentType
 from django.db.models import Exists, OuterRef, Q, Subquery
 from django.db.models.functions import Coalesce
 from django.http import QueryDict
@@ -14,6 +16,7 @@ from django.utils import timezone
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.request import Request
 
+from common.models import Parameter, ParameterTemplate
 from part.api import PartList
 from part.filters import annotate_on_order_quantity
 from order.models import PurchaseOrderLineItem
@@ -27,7 +30,44 @@ from .locations import loose_stock_needs_shelving, shelf_parents, shelves, shelv
 from .opened_filament import with_opened_stock
 from .preferences import DASHBOARD_FILTERS, FILTER_KEYS, NEEDS_REVIEW_FILTER, OPENED_FILAMENT_FILTER
 from .reels import alert_state, holds_several, location_name, normalize_code, num, opened_from, reading_mode, reel_exceptions
-from .scope import comparable, group_thumbnail, info_parameters, spool_part_ids, thumbnails, unit_key
+from .scope import INFO_PARAMETERS, comparable, group_thumbnail, info_parameters, spool_part_ids, thumbnails, unit_key
+
+REQUIRED_INFO_FIELDS = ("brand", "colour", "hex")
+KNOWN_BRANDS = (
+    "Bambu Lab", "Sunlu", "Elegoo", "Overture", "Likesilk", "eSUN", "Polymaker",
+    "Prusament", "Hatchbox", "Creality", "Eryone", "Inland", "Anycubic",
+    "Flashforge", "Geeetech", "Amolen", "MatterHackers", "Fillamentum",
+    "Proto-pasta", "ColorFabb", "FormFutura", "3DJake", "Fiberlogy", "Raise3D",
+)
+BRAND_ALIASES = {
+    "bbl": "Bambu Lab", "bambu": "Bambu Lab", "slu": "Sunlu", "sunlu": "Sunlu",
+    "ele": "Elegoo", "ovt": "Overture", "ovature": "Overture", "lsk": "Likesilk",
+    "esn": "eSUN", "ply": "Polymaker", "pru": "Prusament",
+}
+COLOUR_HEX_MAP = {
+    "Mint Green": "#63E6BE", "Dark Brown": "#5C4033", "Tan Birch": "#D2B48C",
+    "Light Blue": "#74C0FC", "Sky Blue": "#4DABF7", "Navy Blue": "#1B365D",
+    "Forest Green": "#2B8A3E", "Olive Green": "#6B8E23", "Lime Green": "#82C91E",
+    "Hot Pink": "#E64980", "Rose Gold": "#B76E79", "Space Grey": "#495057",
+    "Warm White": "#F8F4EC", "Cold White": "#F8F9FA", "Misty Blue": "#7FA1B8",
+    "Dark Gray": "#495057", "Dark Grey": "#495057", "Light Gray": "#CED4DA",
+    "Light Grey": "#CED4DA", "Dark Blue": "#1864AB", "Dark Green": "#2B8A3E",
+    "Light Green": "#8CE99A", "Royal Blue": "#3B5BDB", "Matte Black": "#1A1A1A",
+    "Matte White": "#F5F5F5", "Oak": "#C49A6C", "Walnut": "#5C4033",
+    "Rosewood": "#65000B", "Bamboo": "#D6B588", "Clear": "#E9ECEF",
+    "Transparent": "#E9ECEF", "Natural": "#EDE6D6", "Black": "#000000",
+    "White": "#FFFFFF", "Gray": "#868E96", "Grey": "#868E96",
+    "Silver": "#C0C0C0", "Gold": "#D4AF37", "Copper": "#B87333",
+    "Bronze": "#8C6239", "Red": "#E03131", "Orange": "#FD7E14",
+    "Yellow": "#FAB005", "Green": "#2F9E44", "Teal": "#0CA678",
+    "Cyan": "#15AABF", "Blue": "#228BE6", "Indigo": "#4263EB",
+    "Purple": "#7950F2", "Violet": "#7950F2", "Magenta": "#BE4BDB",
+    "Pink": "#F06595", "Brown": "#795548", "Beige": "#D8C3A5",
+    "Ivory": "#FFFFF0", "Charcoal": "#343A40", "Mint": "#63E6BE",
+    "Turquoise": "#20C997", "Maroon": "#800000", "Coral": "#FF6B6B",
+}
+HEX_RE = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+NOISE_WORDS = {"generic", "filament", "spool", "refill", "with", "1.75mm", "1.75", "1kg", "kg", "3df", "fil"}
 
 DEFAULT_DAYS = 90
 PRELIMINARY_DAYS = 30
@@ -547,6 +587,7 @@ def filament_info(head, members, index, parameters, categories):
     info["type"] = categories.get(index.parts[head]["category_id"], "")
     parts = [info.get("brand"), info.get("type"), info.get("colour")]
     info["title"] = " - ".join(part for part in parts if part) if info.get("brand") or info.get("colour") else ""
+    info["missing"] = [key for key in REQUIRED_INFO_FIELDS if not info.get(key)]
     return info
 
 
@@ -997,11 +1038,24 @@ def reel_inventory(scope, params):
     counts = {key: sum(1 for row in rows if matches(row, key)) for key in INVENTORY_FILTERS}
     rows = sorted((row for row in rows if matches(row, status)), key=lambda row: row["sort"])
     images = thumbnails({pk for row in rows for pk in (row["head"], row["part"])})
+    row_heads = {row["head"] for row in rows}
+    head_members = {head: index.members(head) for head in row_heads}
+    all_member_pks = {pk for group in head_members.values() for pk in group}
+    if not terms:
+        parameters = info_parameters(all_member_pks)
+    head_info = {
+        head: filament_info(head, head_members[head], index, parameters, types)
+        for head in row_heads
+    }
     by_type = defaultdict(lambda: defaultdict(list))
     for row in rows:
+        info = head_info.get(row["head"], {})
         by_type[row["type"]][row["section"]].append({
             "head": row["head"], "part": row["part"],
             "thumbnail": images.get(row["part"]) or images.get(row["head"]),
+            "title": info.get("title") or "",
+            "hex": parameters.get(row["part"], {}).get("hex") or info.get("hex"),
+            "missing_params": info.get("missing", []),
             "state": row["state"], "needs_review": row["review"],
             "needs_shelving": row["shelving"],
             "stock": stock_payload(snapshot, row["item"]) if row["item"] else None,
@@ -1035,6 +1089,10 @@ def group_detail(scope, head):
     spools = snapshot.spools
     images = thumbnails(members)
     excluded = printers.excluded_part_ids(members)
+    parameters = info_parameters(members)
+    head_hex = parameters.get(head, {}).get("hex") or next(
+        (parameters.get(pk, {}).get("hex") for pk in members if parameters.get(pk, {}).get("hex")), None,
+    )
     parts = [
         {
             "pk": pk,
@@ -1048,6 +1106,7 @@ def group_detail(scope, head):
             "minimum_stock": num(index.parts[pk]["minimum_stock"] or 0),
             "auto_remaining_excluded": pk in excluded,
             "thumbnail": images.get(pk) or group_thumbnail(members, images),
+            "hex": parameters.get(pk, {}).get("hex") or head_hex,
         }
         for pk in members
     ]
@@ -1062,11 +1121,210 @@ def group_detail(scope, head):
         "head": head,
         "name": index.parts[head]["name"],
         "thumbnail": group_thumbnail(members, images),
+        "hex": head_hex,
         "parts": parts,
         "stock": stock,
         "unavailable_reels": missing,
         "retirements": [retirement_payload(record) for record in history[:HISTORY_LIMIT]],
     }
+
+
+def _normalize_hex(value):
+    text = (value or "").strip()
+    if not text:
+        return ""
+    match = HEX_RE.match(text)
+    if not match:
+        raise ValidationError({"hex": "Enter a valid HEX colour like #01963A."})
+    return f"#{match.group(1).upper()}"
+
+
+def _parameter_template(key):
+    aliases = INFO_PARAMETERS[key]
+    part_type = ContentType.objects.get_for_model(Part)
+    for alias in aliases:
+        template = (
+            ParameterTemplate.objects.filter(name__iexact=alias, model_type=part_type).first()
+            or ParameterTemplate.objects.filter(name__iexact=alias, model_type__isnull=True).first()
+            or ParameterTemplate.objects.filter(name__iexact=alias).first()
+        )
+        if template is not None:
+            return template
+    template, _ = ParameterTemplate.objects.get_or_create(name=aliases[0], defaults={"model_type": part_type})
+    return template
+
+
+def _infer_parameters(parts_qs, head_part, info, known_brands, colour_hex_catalog):
+    suggestions = {}
+    member_list = list(parts_qs)
+    descriptions = [p.description.strip() for p in member_list if (p.description or "").strip()]
+    names = [p.name.strip() for p in member_list if (p.name or "").strip()]
+    ipns = [p.IPN.strip() for p in member_list if (p.IPN or "").strip()]
+    combined_text = " \n ".join(descriptions + names)
+    combined_with_ipn = " \n ".join(descriptions + names + ipns)
+
+    # Brand
+    if not info.get("brand"):
+        brand = ""
+        try:
+            from company.models import ManufacturerPart
+
+            mp = (
+                ManufacturerPart.objects.filter(part_id__in=[p.pk for p in member_list], manufacturer__isnull=False)
+                .select_related("manufacturer")
+                .first()
+            )
+            if mp and mp.manufacturer and (mp.manufacturer.name or "").strip():
+                brand = mp.manufacturer.name.strip()
+        except Exception:  # noqa: BLE001 - optional metadata lookup
+            brand = ""
+        if not brand:
+            for candidate in sorted(known_brands, key=len, reverse=True):
+                if candidate and re.search(rf"(?<![A-Za-z0-9]){re.escape(candidate)}(?![A-Za-z0-9])", combined_text, re.I):
+                    brand = candidate
+                    break
+        if not brand:
+            tokens = re.findall(r"[A-Za-z0-9]+", combined_with_ipn.lower())
+            for token in tokens:
+                if token in BRAND_ALIASES:
+                    brand = BRAND_ALIASES[token]
+                    break
+        if brand:
+            suggestions["brand"] = brand
+
+    # Colour
+    if not info.get("colour"):
+        colour = ""
+        catalog_names = [name for name, _ in colour_hex_catalog.values()]
+        for candidate in sorted(catalog_names, key=len, reverse=True):
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(candidate)}(?![A-Za-z0-9])", combined_text, re.I):
+                colour = candidate
+                break
+        if not colour:
+            for candidate in sorted(COLOUR_HEX_MAP.keys(), key=len, reverse=True):
+                if re.search(rf"(?<![A-Za-z0-9]){re.escape(candidate)}(?![A-Za-z0-9])", combined_text, re.I):
+                    colour = candidate
+                    break
+        if not colour and descriptions:
+            stripped = descriptions[0]
+            active_brand = info.get("brand") or suggestions.get("brand") or ""
+            if active_brand:
+                stripped = re.sub(rf"(?<![A-Za-z0-9]){re.escape(active_brand)}(?![A-Za-z0-9])", " ", stripped, flags=re.I)
+            cat_name = info.get("type") or ""
+            for token in re.findall(r"[A-Za-z0-9]+", cat_name):
+                if len(token) > 1:
+                    stripped = re.sub(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", " ", stripped, flags=re.I)
+            words = [
+                word for word in re.findall(r"[A-Za-z][A-Za-z'-]*", stripped)
+                if word.lower() not in NOISE_WORDS and word.lower() not in BRAND_ALIASES
+            ]
+            if 1 <= len(words) <= 3:
+                colour = " ".join(word.capitalize() for word in words)
+        if colour:
+            suggestions["colour"] = colour
+
+    # HEX
+    if not info.get("hex"):
+        target_colour = (info.get("colour") or suggestions.get("colour") or "").strip().lower()
+        if target_colour:
+            if target_colour in colour_hex_catalog and colour_hex_catalog[target_colour][1]:
+                suggestions["hex"] = colour_hex_catalog[target_colour][1]
+            else:
+                for name, hx in COLOUR_HEX_MAP.items():
+                    if name.lower() == target_colour:
+                        suggestions["hex"] = hx
+                        break
+
+    # Code (5-digit Bambu-style filament code in IPN)
+    if not info.get("code"):
+        for ipn in ipns:
+            match = re.search(r"-(\d{5})(?:-|$)", ipn)
+            if match:
+                suggestions["code"] = match.group(1)
+                break
+
+    return suggestions
+
+
+def group_parameters(scope, head):
+    index = PartIndex(scope)
+    if head not in index.parts or index.head(head) != head:
+        raise NotFound("That filament group is not in the filament category.")
+    members = index.members(head)
+    all_params = info_parameters(index.parts.keys())
+    categories = dict(PartCategory.objects.filter(pk__in=scope.category_ids).values_list("pk", "name"))
+    info = filament_info(head, members, index, all_params, categories)
+    images = thumbnails(members)
+
+    brand_set = set(KNOWN_BRANDS)
+    colour_counts = defaultdict(Counter)
+    colour_labels = {}
+    for params in all_params.values():
+        brand = (params.get("brand") or "").strip()
+        if brand:
+            brand_set.add(brand)
+        colour = (params.get("colour") or "").strip()
+        hx = (params.get("hex") or "").strip()
+        if colour:
+            key = colour.lower()
+            colour_labels.setdefault(key, colour)
+            if hx and HEX_RE.match(hx):
+                norm = f"#{HEX_RE.match(hx).group(1).upper()}"
+                colour_counts[key][norm] += 1
+            else:
+                colour_counts.setdefault(key, Counter())
+
+    colour_hex_catalog = {
+        key: (colour_labels[key], counts.most_common(1)[0][0] if counts else "")
+        for key, counts in colour_counts.items()
+    }
+    merged_colours = {name.lower(): (name, hx) for name, hx in COLOUR_HEX_MAP.items()}
+    for key, (label, hx) in colour_hex_catalog.items():
+        if hx or key not in merged_colours:
+            merged_colours[key] = (label, hx)
+
+    parts_qs = list(Part.objects.filter(pk__in=members).only("pk", "name", "IPN", "description", "category_id"))
+    head_part = next((p for p in parts_qs if p.pk == head), None)
+    suggestions = _infer_parameters(parts_qs, head_part, info, brand_set, colour_hex_catalog)
+
+    return {
+        "head": head,
+        "name": index.parts[head]["name"],
+        "description": (head_part.description or "") if head_part else "",
+        "type": info.get("type", ""),
+        "variants": len(members),
+        "thumbnail": group_thumbnail(members, images),
+        "values": {key: info.get(key, "") for key in ("brand", "colour", "hex", "code")},
+        "missing": info["missing"],
+        "suggestions": suggestions,
+        "known_brands": sorted(brand_set, key=str.casefold),
+        "known_colours": [
+            {"name": name, "hex": hx}
+            for name, hx in sorted(merged_colours.values(), key=lambda pair: pair[0].casefold())
+        ],
+    }
+
+
+def save_group_parameters(scope, head, data):
+    index = PartIndex(scope)
+    if head not in index.parts or index.head(head) != head:
+        raise NotFound("That filament group is not in the filament category.")
+    part_ct = ContentType.objects.get_for_model(Part)
+    for key in ("brand", "colour", "hex", "code"):
+        if key not in data:
+            continue
+        raw = str(data.get(key) or "").strip()
+        if len(raw) > 100:
+            raise ValidationError({key: "Use at most 100 characters."})
+        value = _normalize_hex(raw) if key == "hex" else raw
+        template = _parameter_template(key)
+        if value:
+            Parameter.objects.update_or_create(
+                model_type=part_ct, model_id=head, template=template, defaults={"data": value},
+            )
+        else:
+            Parameter.objects.filter(model_type=part_ct, model_id=head, template=template).delete()
+    return group_parameters(scope, head)
 
 
 def variant_retirements(scope, part, offset=0):

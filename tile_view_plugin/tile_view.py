@@ -223,6 +223,7 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/preferences/", DashboardPreferencesView.as_view(), name="filament-preferences"),
             path("filament/summary/", self.filament_view("summary"), name="filament-summary"),
             path("filament/groups/<int:head>/", self.filament_view("group"), name="filament-group"),
+            path("filament/groups/<int:head>/parameters/", self.filament_view("group-parameters"), name="filament-group-parameters"),
             path("filament/variants/<int:part>/retirements/", self.filament_view("variant-retirements"), name="filament-variant-retirements"),
             path("filament/attention/", self.filament_view("attention"), name="filament-attention"),
             path("filament/locations/", self.filament_view("locations"), name="filament-locations"),
