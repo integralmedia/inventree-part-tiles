@@ -21,9 +21,9 @@ from order.status_codes import PurchaseOrderStatus
 from part.models import Part, PartCategory
 from stock.models import StockItem, StockLocation
 
-from .models import FilamentReel, LowAlertDismissal, ReelRetirement, RemainingReading
+from .models import FilamentReel, LowAlertDismissal, ReelEvent, ReelRetirement, RemainingReading
 from . import printers
-from .locations import shelving
+from .locations import loose_stock_needs_shelving, shelf_parents, shelves, shelving
 from .opened_filament import with_opened_stock
 from .preferences import DASHBOARD_FILTERS, FILTER_KEYS, NEEDS_REVIEW_FILTER, OPENED_FILAMENT_FILTER
 from .reels import alert_state, holds_several, location_name, normalize_code, num, opened_from, reading_mode, reel_exceptions
@@ -747,6 +747,7 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
             retirement_payload(record)
             for record in reel.retirements.select_related("reel", "reversal").order_by("-retired_at", "-pk")
         ]
+        events = reel.events.exclude(action=ReelEvent.Action.REMAINING, source="printer")
         payload["events"] = [
             {
                 "action": event.action,
@@ -756,7 +757,7 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
                 "source": event.source,
                 "reason": event.reason,
             }
-            for event in reel.events.order_by("-created_at", "-pk")[:HISTORY_LIMIT]
+            for event in events.order_by("-created_at", "-pk")[:HISTORY_LIMIT]
         ]
     return payload
 
@@ -908,7 +909,7 @@ def stock_payload(snapshot, item):
     }
 
 
-INVENTORY_FILTERS = ("all", "opened", "sealed", "unidentified", "review")
+INVENTORY_FILTERS = ("all", "opened", "sealed", "unidentified", "review", "shelving")
 INVENTORY_SECTIONS = ("review", "unidentified", "opened", "sealed_labelled", "sealed")
 
 
@@ -958,9 +959,15 @@ def reel_inventory(scope, params):
             text = " ".join(field for field in fields if field).casefold()
             if not all(term in text for term in terms):
                 return
+        needs_shelving = False
+        if item:
+            needs_shelving = (
+                shelving(scope.layout, reel, item, snapshot.printer[reel.pk]["placement"], True)["needed"]
+                if reel else loose_stock_needs_shelving(scope.layout, item.location_id)
+            )
         rows.append({
             "sort": (name.casefold(), stock_pk or 0, reel.code if reel else ""), "type": type_pk, "head": head,
-            "part": part, "item": item, "reel": reel, "state": state, "review": review,
+            "part": part, "item": item, "reel": reel, "state": state, "review": review, "shelving": needs_shelving,
             "section": inventory_section(state, reel, review),
         })
 
@@ -979,6 +986,7 @@ def reel_inventory(scope, params):
 
     def matches(row, key):
         return key == "all" or key == row["state"] or (key == "review" and row["review"]) or (
+            key == "shelving" and row["shelving"]) or (
             key == "unidentified" and row["state"] == "opened" and not row["reel"])
 
     present = defaultdict(int)
@@ -995,12 +1003,15 @@ def reel_inventory(scope, params):
             "head": row["head"], "part": row["part"],
             "thumbnail": images.get(row["part"]) or images.get(row["head"]),
             "state": row["state"], "needs_review": row["review"],
+            "needs_shelving": row["shelving"],
             "stock": stock_payload(snapshot, row["item"]) if row["item"] else None,
             "unavailable_reel": snapshot_reel_payload(snapshot, row["reel"]) if not row["item"] else None,
         })
     return {
         "entries": len(rows),
         "counts": counts,
+        **({"shelving": {"shelves": shelves(scope.layout), "parents": shelf_parents(scope.layout)}}
+           if status == "shelving" else {}),
         "types": [{"pk": pk, "name": name, "entries": present[pk]} for pk, name in types.items() if present[pk]],
         "groups": [
             {
@@ -1089,15 +1100,22 @@ def attention(scope):
         return payloads[reel.pk]
 
     to_shelve = 0
+    attention_reels = set()
     for reel in snapshot.reels:
-        if shelving(scope.layout, reel, reel.stock_item, snapshot.printer[reel.pk]["placement"],
-                    reel.stock_item_id in snapshot.in_stock_ids)["needed"]:
+        location_status = shelving(scope.layout, reel, reel.stock_item, snapshot.printer[reel.pk]["placement"],
+                                   reel.stock_item_id in snapshot.in_stock_ids)
+        if location_status["needed"]:
             to_shelve += 1
+        if location_status["needed"] or location_status["slot_mismatch"]:
+            attention_reels.add(reel.code)
         if snapshot.exceptions[reel.pk]:
             exceptions.append(payload(reel))
+            attention_reels.add(reel.code)
         if snapshot.alert(reel) == "open":
             low.append(payload(reel))
+            attention_reels.add(reel.code)
     retire = [payload(reel) for reel in printers.retire_suggestions(scope.plugin, snapshot.reels, snapshot.readings)]
+    attention_reels.update(reel["code"] for reel in retire)
     unsplit = [
         {
             "pk": item.pk, "part": {"pk": item.part_id, "name": item.part.full_name}, "quantity": num(item.quantity),
@@ -1118,6 +1136,7 @@ def attention(scope):
         "low_percent": scope.low_percent,
         "printer_health": printers.health(scope.plugin),
         "to_shelve": to_shelve,
+        "reels_needing_attention": len(attention_reels),
     }
 
 

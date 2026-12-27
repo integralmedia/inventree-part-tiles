@@ -2,7 +2,7 @@
  * InvenTree Filament Dashboard Panel
  * One card per filament group: part image, stock lifecycle (used → opened → sealed → on order),
  * burn rate, days of cover, reorder status and the next step to take.
- * Reel IDs (4 characters) identify every opened spool or refill; all reel actions run in modals.
+ * Reel IDs (4 characters) identify every opened spool or refill.
  */
 
 const FD_API = '/plugin/tileview/filament/';
@@ -15,6 +15,7 @@ const FD_LAST_LOCATION_KEY = 'inventree_filament_open_location';
 const FD_TAB_KEY = 'inventree_filament_dashboard_tab';
 const FD_REEL_FILTERS = [
   ['all', 'All'], ['opened', 'Opened'], ['sealed', 'Sealed'], ['unidentified', 'Opened without ID'], ['review', 'Needs review'],
+  ['shelving', 'Needs shelving'],
 ];
 const FD_REEL_SECTIONS = {
   review: ['Needs review', 'No location, or the stock changed outside the dashboard'],
@@ -1303,7 +1304,10 @@ class FilamentDashboard {
       offset: 0,
     };
     this.variantModal = null;
-    this.reels = { status: 'all', search: '', type: '', collapsed: new Set(), request: 0, stale: true };
+    this.reels = {
+      status: 'all', search: '', type: '', collapsed: new Set(), picked: new Set(), focusCode: null, request: 0, stale: true,
+    };
+    this.attentionRequest = 0;
     this.details = new Map();
     this.locations = null;
     this.categories = null;
@@ -1740,14 +1744,24 @@ class FilamentDashboard {
   }
 
   async loadAttention() {
+    const request = ++this.attentionRequest;
     try {
       const data = await fdFetch(`${FD_API}attention/`);
-      if (this.disposed) return;
+      if (this.disposed || request !== this.attentionRequest) return;
       this.attention = data;
     } catch (error) {
-      if (this.disposed) return;
-      this.attention = null;
+      if (this.disposed || request !== this.attentionRequest) return;
       if (error.status !== 503) console.warn('[FilamentDashboard] Could not load reel alerts:', error);
+    }
+    const tab = this.tabButtons.reels;
+    const count = this.attention?.reels_needing_attention;
+    tab.textContent = 'Reels';
+    tab.removeAttribute('aria-label');
+    if (count > 0) {
+      const badge = fdEl('span', 'fd-reels-attention', String(count));
+      badge.setAttribute('aria-hidden', 'true');
+      tab.appendChild(badge);
+      tab.setAttribute('aria-label', `Reels, ${fdPlural(count, 'reel')} needing attention`);
     }
     this.renderOverview();
   }
@@ -1806,7 +1820,7 @@ class FilamentDashboard {
         review ? () => this.showAttention() : null, 'Reels whose InvenTree stock changed outside the dashboard, and opened stock holding several packages in one entry');
       const shelve = attention.to_shelve || 0;
       if (shelve) {
-        kpi(shelve, shelve === 1 ? 'reel to shelve' : 'reels to shelve', 'fd-tone-red', () => this.showShelving(),
+        kpi(shelve, shelve === 1 ? 'reel to shelve' : 'reels to shelve', 'fd-tone-red', () => this.showReelInventory('shelving'),
           'Reels that left a printer and wait in the Unloaded location (or still sit in a printer location)');
       }
       const empty = attention.retire_suggestions?.length || 0;
@@ -2349,28 +2363,46 @@ class FilamentDashboard {
 
   // ── Reels page ─────────────────────────────────────────────────────────────
 
-  showReelInventory(status = 'all') {
+  showReelInventory(status = 'all', code = null) {
     this.reels.status = status;
+    this.clearShelvingSelection();
+    if (status === 'shelving') {
+      this.reels.search = this.reelSearch.value = code || '';
+      this.reels.type = this.reelTypeSelect.value = '';
+      if (code) {
+        this.reels.picked.add(`r:${code}`);
+        this.reels.focusCode = code;
+      }
+    }
     this.reels.stale = true;
     this.renderReelChips(null);
     this.showTab('reels');
     this.reelsPage.scrollIntoView({ block: 'start', behavior: 'smooth' });
   }
 
+  clearShelvingSelection() {
+    this.reels.picked.clear();
+    this.reels.focusCode = null;
+  }
+
   buildReelsPage() {
     const page = this.reelsPage;
     const bar = fdEl('div', 'fd-toolbar');
-    const search = fdInput('search', { placeholder: 'Reel ID, filament, code, stock # or location\u2026' });
+    const search = this.reelSearch = fdInput('search', { placeholder: 'Reel ID, filament, code, stock # or location\u2026' });
     search.classList.add('fd-search');
     search.setAttribute('aria-label', 'Search reels and stock');
     search.addEventListener('input', fdDebounce(() => {
-      this.reels.search = search.value.trim();
+      const value = search.value.trim();
+      if (value === this.reels.search) return;
+      this.reels.search = value;
+      this.clearShelvingSelection();
       this.loadReels();
     }, FD_DEBOUNCE_MS));
     this.reelTypeSelect = fdSelect([['', 'All filament types']], '');
     this.reelTypeSelect.setAttribute('aria-label', 'Filament type');
     this.reelTypeSelect.addEventListener('change', () => {
       this.reels.type = this.reelTypeSelect.value;
+      this.clearShelvingSelection();
       this.loadReels();
     });
     const expand = open => {
@@ -2380,7 +2412,6 @@ class FilamentDashboard {
       search, this.reelTypeSelect, fdEl('div', 'fd-spacer'),
       fdButton('Expand all', () => expand(true), { variant: 'fd-btn-sm' }),
       fdButton('Collapse all', () => expand(false), { variant: 'fd-btn-sm' }),
-      fdButton('Reels to shelve', () => this.showShelving(), { variant: 'fd-btn-sm' }),
       fdButton('', () => this.showPrinters(), { icon: 'printer', variant: 'fd-btn-icon', aria: 'Printers', title: 'Printers, AMS slots and RFID tags' }),
       fdButton('', () => this.refresh(), { icon: 'refresh', variant: 'fd-btn-icon', aria: 'Refresh', title: 'Refresh' }),
     );
@@ -2393,8 +2424,10 @@ class FilamentDashboard {
     this.reelsList = fdEl('div', 'fd-reels');
     this.reelsList.setAttribute('aria-busy', 'false');
     this.reelsList.appendChild(fdEl('div', 'fd-empty', 'Loading reels\u2026'));
+    this.shelvingTools = fdEl('div');
+    this.shelvingTools.hidden = true;
     const body = fdEl('div', 'fd-reels-body');
-    body.append(this.reelChips, this.reelsError, this.reelsList);
+    body.append(this.reelChips, this.reelsError, this.shelvingTools, this.reelsList);
     page.append(bar, body);
     this.renderReelChips(null);
   }
@@ -2404,6 +2437,8 @@ class FilamentDashboard {
     for (const [key, label] of FD_REEL_FILTERS) {
       const on = this.reels.status === key;
       const chip = fdButton(label, () => {
+        if (on) return;
+        this.clearShelvingSelection();
         this.reels.status = key;
         this.renderReelChips(counts);
         this.loadReels();
@@ -2419,6 +2454,7 @@ class FilamentDashboard {
     this.reels.stale = false;
     this.reelsList.setAttribute('aria-busy', 'true');
     this.reelsList.classList.add('fd-loading');
+    this.reelsList.inert = this.shelvingTools.inert = true;
     try {
       const { status, search, type } = this.reels;
       const params = new URLSearchParams({ status, search });
@@ -2432,10 +2468,13 @@ class FilamentDashboard {
       this.reels.stale = true;
       this.reelsError.hidden = false;
       this.reelsError.textContent = `Could not load reels: ${error.message}`;
+      this.shelvingTools.hidden = true;
+      this.reelsList.replaceChildren();
     } finally {
       if (request === this.reels.request) {
         this.reelsList.setAttribute('aria-busy', 'false');
         this.reelsList.classList.remove('fd-loading');
+        this.reelsList.inert = this.shelvingTools.inert = false;
       }
     }
   }
@@ -2454,15 +2493,39 @@ class FilamentDashboard {
 
     const list = this.reelsList;
     list.replaceChildren();
+    this.shelvingTools.replaceChildren();
+    this.shelvingTools.hidden = !data.shelving || !data.groups.length;
     if (!data.groups.length) {
       const filtered = this.reels.status !== 'all' || this.reels.search || this.reels.type;
-      list.appendChild(fdEl('div', 'fd-empty', filtered ? 'No stock matches these filters.' : 'No filament stock yet.'));
+      const message = this.reels.status === 'shelving' && !this.reels.search && !this.reels.type
+        ? 'Nothing waits to be shelved.' : filtered ? 'No stock matches these filters.' : 'No filament stock yet.';
+      list.appendChild(fdEl('div', 'fd-empty', message));
+      this.clearShelvingSelection();
       return;
     }
-    for (const group of data.groups) list.appendChild(this.reelTypeGroup(group));
+    let updateShelving;
+    if (data.shelving) {
+      const visible = new Set();
+      for (const group of data.groups) {
+        for (const section of group.sections) {
+          for (const { stock } of section.rows) {
+            visible.add(stock.reel ? `r:${stock.reel.code}` : `s:${stock.pk}`);
+            if (this.reels.focusCode && stock.reel?.code === this.reels.focusCode) this.reels.collapsed.delete(group.type.pk);
+          }
+        }
+      }
+      for (const key of this.reels.picked) if (!visible.has(key)) this.reels.picked.delete(key);
+      updateShelving = this.renderShelvingTools(data.shelving);
+    }
+    for (const group of data.groups) list.appendChild(this.reelTypeGroup(group, updateShelving));
+    if (this.reels.focusCode) {
+      const code = this.reels.focusCode;
+      this.reels.focusCode = null;
+      requestAnimationFrame(() => list.querySelector(`[data-shelving-reel="${code}"]`)?.focus());
+    }
   }
 
-  reelTypeGroup(group) {
+  reelTypeGroup(group, updateShelving) {
     const details = fdEl('details', 'fd-reel-type');
     const key = group.type.pk;
     details.open = !this.reels.collapsed.has(key);
@@ -2480,12 +2543,12 @@ class FilamentDashboard {
     summary.appendChild(badges);
     details.appendChild(summary);
     const body = fdEl('div', 'fd-reel-type-body');
-    for (const section of group.sections) body.appendChild(this.reelSection(section));
+    for (const section of group.sections) body.appendChild(this.reelSection(section, updateShelving));
     details.appendChild(body);
     return details;
   }
 
-  reelSection({ status, rows }) {
+  reelSection({ status, rows }, updateShelving) {
     const [title, help] = FD_REEL_SECTIONS[status];
     const box = fdEl('section', 'fd-section');
     const head = fdEl('div', 'fd-section-head');
@@ -2498,11 +2561,26 @@ class FilamentDashboard {
     if (totals.size) head.appendChild(fdEl('span', 'fd-dim fd-reel-total', [...totals].map(([unit, total]) => fdQty(total, unit)).join(' \u00b7 ')));
     head.appendChild(fdEl('span', 'fd-section-help', help));
     box.appendChild(head);
-    for (const { head: group, part, thumbnail, state, stock, unavailable_reel: missing } of rows) {
+    for (const { head: group, part, thumbnail, state, stock, unavailable_reel: missing, needs_shelving: needsShelving } of rows) {
       const reel = stock?.reel || missing;
-      box.appendChild(reel
-        ? this.reelRow(reel, { inventoryState: state })
-        : this.stockRow(stock, { head: group, parts: [{ pk: part, thumbnail }] }, { inventory: true }));
+      const shelving = Boolean(updateShelving && needsShelving);
+      const row = reel
+        ? this.reelRow(reel, { inventoryState: state, shelving })
+        : this.stockRow(stock, { head: group, parts: [{ pk: part, thumbnail }] }, { inventory: true });
+      if (shelving) {
+        const key = reel ? `r:${reel.code}` : `s:${stock.pk}`;
+        const pick = fdInput('checkbox');
+        pick.className = 'fd-check';
+        pick.checked = this.reels.picked.has(key);
+        pick.setAttribute('aria-label', reel ? `Select reel ${reel.code} for shelving` : `Select stock ${stock.pk} for shelving`);
+        if (reel) pick.dataset.shelvingReel = reel.code;
+        pick.addEventListener('change', () => {
+          if (pick.checked) this.reels.picked.add(key); else this.reels.picked.delete(key);
+          updateShelving();
+        });
+        row.prepend(pick);
+      }
+      box.appendChild(row);
     }
     return box;
   }
@@ -2550,7 +2628,7 @@ class FilamentDashboard {
     return row;
   }
 
-  reelRow(reel, { inventoryState, needsReview = false } = {}) {
+  reelRow(reel, { inventoryState, needsReview = false, shelving = false } = {}) {
     const row = fdEl('div', `fd-item fd-item-reel${reel.exceptions.length ? ' fd-item-warn' : ''}`);
     row.appendChild(fdReelPill(reel, { onClick: () => this.showReel(reel.code) }));
     const info = fdEl('div', 'fd-item-info');
@@ -2572,6 +2650,10 @@ class FilamentDashboard {
       ? this.slotLink(placement, { className: 'fd-rfid' })
       : fdEl('span', 'fd-rfid', reel.rfid_uuid ? `RFID ${fdTagShort(reel.rfid_uuid)}` : 'RFID not linked'));
     info.appendChild(meta);
+    if (shelving) {
+      const home = reel.shelving.home;
+      info.appendChild(fdEl('div', 'fd-shelve-note', `${fdShelvingText(reel.shelving)} \u00b7 ${home ? `Home: ${home.name}` : 'No home shelf yet'}`));
+    }
     if (reel.exceptions.length) {
       info.appendChild(fdEl('div', 'fd-item-warning', reel.exceptions.map(problem => problem.label).join(' \u00b7 ')));
     }
@@ -2584,6 +2666,12 @@ class FilamentDashboard {
     row.appendChild(remaining);
 
     const actions = fdEl('div', 'fd-item-actions');
+    if (shelving && reel.shelving.home) {
+      const home = reel.shelving.home;
+      actions.appendChild(fdAction('Shelve to home', () => this.shelve([reel.code], [], home.pk), {
+        variant: 'fd-btn-sm fd-btn-primary', title: home.name,
+      }));
+    }
     if (reel.status === 'active' && reel.sealed && !reel.exceptions.length) {
       actions.appendChild(fdButton(`Open ${fdKindLabel(reel.kind).toLowerCase()}`, () => this.openSealed(reel), {
         variant: 'fd-btn-primary fd-btn-sm', title: 'Move this sealed package to opened filament',
@@ -3398,7 +3486,7 @@ class FilamentDashboard {
       alert.appendChild(fdEl('div', '', fixes.join(' ')));
       body.appendChild(alert);
     }
-    const shelvingAlert = this.shelvingAlert(reel, async () => { modal.close(); await this.showReel(reel.code); });
+    const shelvingAlert = this.shelvingAlert(reel, modal);
     if (shelvingAlert) body.appendChild(shelvingAlert);
 
     const facts = fdEl('dl', 'fd-facts');
@@ -3810,7 +3898,7 @@ class FilamentDashboard {
     if (slot.foreign_stock?.length) {
       const names = slot.foreign_stock.map(item => `${item.reel || `Stock #${item.pk}`} ${item.part_name}`).join('\n');
       card.appendChild(fdBadge(`${slot.foreign_stock.length} other stock here`, 'fd-badge-orange',
-        `This slot's location also holds stock the printer does not report here:\n${names}\nShelve it from "Reels to shelve".`));
+        `This slot's location also holds stock the printer does not report here:\n${names}\nUse the Needs shelving filter on the Reels tab for eligible stock.`));
     }
     const actions = fdEl('div', 'fd-slot-actions');
     if (slot.state === 'unlinked') {
@@ -4466,9 +4554,10 @@ class FilamentDashboard {
   // ── Shelving ───────────────────────────────────────────────────────────────
 
   /** Reel dialog alert: shelve a reel that left its printer, or move stock back into its slot. */
-  shelvingAlert(reel, reopen) {
+  shelvingAlert(reel, modal) {
     const shelving = reel.shelving;
     if (!shelving || reel.status !== 'active') return null;
+    const reopen = async () => { modal.close(); await this.showReel(reel.code); };
     if (shelving.slot_mismatch) {
       const alert = fdEl('div', 'fd-alert fd-alert-orange');
       alert.appendChild(fdEl('strong', '', 'Stock is not in its printer slot'));
@@ -4490,7 +4579,10 @@ class FilamentDashboard {
       buttons.appendChild(fdAction(`Shelve to ${shelving.home.name}`, () => this.shelve([reel.code], [], shelving.home.pk, reopen),
         { variant: 'fd-btn-sm fd-btn-primary' }));
     }
-    buttons.appendChild(fdButton('Choose shelf\u2026', () => this.showShelving({ only: reel.code, onDone: reopen }), { variant: 'fd-btn-sm' }));
+    buttons.appendChild(fdButton('Choose shelf\u2026', () => {
+      for (const dialog of [...document.querySelectorAll('dialog.fd-modal[open]')].reverse()) dialog.close();
+      this.showReelInventory('shelving', reel.code);
+    }, { variant: 'fd-btn-sm' }));
     alert.appendChild(buttons);
     return alert;
   }
@@ -4499,134 +4591,79 @@ class FilamentDashboard {
     const result = await fdSend(`${FD_API}shelving/shelve/`, 'POST', { reels: codes, stock_items: stockItems, location });
     fdToast(`Shelved ${fdPlural(result.moved.length + result.unchanged.length, 'item')} in ${result.location.name}`);
     await this.afterChange();
-    this.loadAttention();
     await onDone?.();
-    return result;
   }
 
-  /** The Unloaded queue: reels and loose opened stock waiting for a shelf, with bulk shelving. */
-  async showShelving({ only = null, onDone = null } = {}) {
-    const modal = fdModal({ title: 'Reels to shelve', subtitle: 'Reels that left a printer and opened stock without a shelf', width: 720 });
-    modal.setFooter(fdButton('Close', () => modal.close(), { variant: 'fd-btn-subtle' }));
-    modal.body.appendChild(fdEl('div', 'fd-dim fd-detail-loading', 'Loading\u2026'));
-    let data;
-    try {
-      data = await fdFetch(`${FD_API}shelving/`);
-    } catch (error) {
-      modal.body.replaceChildren(fdInlineError(`Could not load the shelving queue: ${error.message}`));
-      return;
+  renderShelvingTools({ shelves, parents }) {
+    const tools = this.shelvingTools;
+    const picked = this.reels.picked;
+    if (!shelves.length) {
+      tools.appendChild(fdEl('div', 'fd-alert fd-alert-yellow', 'No shelves yet. Create a shelf inside the opened filament location, outside Printers and Unloaded.'));
     }
-    const render = () => {
-      modal.body.replaceChildren();
-      const reelsToShow = only ? data.reels.filter(row => row.code === only) : data.reels;
-      if (only && !reelsToShow.length) reelsToShow.push({ code: only, part: { name: '' }, home: null, location: '' });
-      if (!reelsToShow.length && !data.stock.length) {
-        modal.body.appendChild(fdEl('div', 'fd-alert', 'Nothing waits to be shelved.'));
-        return;
-      }
-      if (!data.shelves.length) {
-        modal.body.appendChild(fdEl('div', 'fd-alert fd-alert-yellow', 'No shelves yet. Create one below; any non-structural location inside the opened filament location (outside Printers and Unloaded) counts as a shelf.'));
-      }
-      const picked = new Set(only ? [`r:${only}`] : []);
-      const box = fdEl('div', 'fd-section');
-      const pickBox = key => {
-        const box = fdInput('checkbox');
-        box.className = 'fd-check';
-        box.checked = picked.has(key);
-        box.addEventListener('change', () => { if (box.checked) picked.add(key); else picked.delete(key); update(); });
-        return box;
-      };
-      for (const row of reelsToShow) {
-        const item = fdEl('div', 'fd-item');
-        const pick = pickBox(`r:${row.code}`);
-        pick.setAttribute('aria-label', `Select ${row.code}`);
-        item.appendChild(pick);
-        const pill = fdButton(row.code, () => { modal.close(); this.showReel(row.code); }, { variant: 'fd-code fd-code-shelve', aria: `Show reel ${row.code}` });
-        item.appendChild(pill);
-        const info = fdEl('div', 'fd-item-info');
-        info.appendChild(fdEl('div', 'fd-item-title', row.part.name));
-        info.appendChild(fdEl('div', 'fd-item-meta', [
-          row.location,
-          row.unloaded_since ? `unloaded ${fdAgo(row.unloaded_since)}` : null,
-          row.home ? `home ${row.home.name}` : 'no home shelf yet',
-        ].filter(Boolean).join(' \u00b7 ')));
-        item.appendChild(info);
-        const actions = fdEl('div', 'fd-item-actions');
-        if (row.home) {
-          actions.appendChild(fdAction('Shelve to home', async () => {
-            await this.shelve([row.code], [], row.home.pk, onDone);
-            if (only) modal.close(); else await reload();
-          }, { variant: 'fd-btn-sm fd-btn-primary', title: row.home.name }));
-        }
-        item.appendChild(actions);
-        box.appendChild(item);
-      }
-      for (const row of only ? [] : data.stock) {
-        const item = fdEl('div', 'fd-item');
-        const pick = pickBox(`s:${row.pk}`);
-        pick.setAttribute('aria-label', `Select stock ${row.pk}`);
-        item.appendChild(pick);
-        const info = fdEl('div', 'fd-item-info');
-        info.appendChild(fdEl('div', 'fd-item-title', row.part.name));
-        const meta = fdEl('div', 'fd-item-meta');
-        meta.appendChild(fdEl('span', '', `${row.location} \u00b7 no reel ID \u00b7 `));
-        meta.appendChild(fdLink(`Stock #${row.pk}`, fdStockUrl(row.pk), 'fd-link fd-dim'));
-        info.appendChild(meta);
-        item.appendChild(info);
-        box.appendChild(item);
-      }
-      modal.body.appendChild(box);
-
-      const form = fdEl('form', 'fd-form');
-      const shelf = fdSelect([['', 'Choose a shelf\u2026'], ...data.shelves.map(row => [String(row.pk), row.path])], '');
-      form.appendChild(fdField('Shelve selected in', shelf));
-      const error = fdErrorBox();
-      form.appendChild(error);
-      const submit = fdSubmit('Shelve selected', modal, error, async () => {
-        if (!shelf.value) throw new Error('Choose a shelf.');
+    const form = fdEl('form', 'fd-form');
+    const shelf = fdSelect([['', 'Choose a shelf\u2026'], ...shelves.map(row => [String(row.pk), row.path])], '');
+    const error = fdErrorBox();
+    const submit = fdEl('button', 'fd-btn fd-btn-primary', 'Shelve selected');
+    let saving = false;
+    const update = () => {
+      submit.disabled = saving || !picked.size || !shelf.value;
+      submit.textContent = picked.size ? `Shelve ${fdPlural(picked.size, 'item')}` : 'Shelve selected';
+    };
+    shelf.addEventListener('change', update);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      saving = true;
+      update();
+      error.hidden = true;
+      try {
         const codes = [...picked].filter(key => key.startsWith('r:')).map(key => key.slice(2));
         const items = [...picked].filter(key => key.startsWith('s:')).map(key => Number(key.slice(2)));
-        await this.shelve(codes, items, Number(shelf.value), onDone);
-        if (only) modal.close(); else await reload();
-      });
-      const update = () => {
-        submit.disabled = !picked.size;
-        submit.textContent = picked.size ? `Shelve ${fdPlural(picked.size, 'item')}` : 'Shelve selected';
-      };
-      form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
-      modal.body.appendChild(form);
-
+        await this.shelve(codes, items, Number(shelf.value));
+      } catch (failure) {
+        error.textContent = failure.message;
+        error.hidden = false;
+      } finally {
+        saving = false;
+        update();
+      }
+    });
+    form.append(fdField('Shelve selected in', shelf), error, submit);
+    tools.appendChild(form);
+    if (parents.length) {
       const create = fdEl('details', 'fd-new-shelf');
       create.appendChild(fdEl('summary', '', 'New shelf\u2026'));
       const createForm = fdEl('form', 'fd-form');
       const name = fdInput('text', { required: true, maxLength: 100, placeholder: 'e.g. Rack A \u2013 shelf 2' });
       createForm.appendChild(fdField('Name', name));
-      const parent = fdSelect(data.parents.map(row => [String(row.pk), row.path]), data.parents[0] ? String(data.parents[0].pk) : '');
+      const parent = fdSelect(parents.map(row => [String(row.pk), row.path]), String(parents[0].pk));
       createForm.appendChild(fdField('Inside', parent));
       const createError = fdErrorBox();
       createForm.appendChild(createError);
-      const createButton = fdSubmit('Create shelf', modal, createError, async () => {
+      const createButton = fdSubmit('Create shelf', null, createError, async () => {
         if (!createForm.reportValidity()) return;
         const made = await fdSend(`${FD_API}shelving/shelves/`, 'POST', { name: name.value.trim(), parent: Number(parent.value) });
         this.locations = null;
         fdToast(`Created ${made.path}`);
-        data.shelves.push({ pk: made.pk, name: made.name, path: made.path, typed: true });
-        data.parents.push({ pk: made.pk, path: made.path });
-        render();
-        modal.body.querySelector('select').value = String(made.pk);
+        if (!shelf.isConnected) {
+          if (this.tab === 'reels' && this.reels.status === 'shelving') await this.loadReels();
+          return;
+        }
+        shelf.add(new Option(made.path, String(made.pk)));
+        parent.add(new Option(made.path, String(made.pk)));
+        shelf.value = String(made.pk);
+        name.value = '';
+        create.open = false;
+        tools.querySelector('.fd-alert-yellow')?.remove();
+        update();
       }, 'fd-btn-sm');
       createForm.appendChild(createButton);
       createForm.addEventListener('submit', event => { event.preventDefault(); createButton.click(); });
       create.appendChild(createForm);
-      modal.body.appendChild(create);
-      modal.setFooter(fdButton('Close', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
-      update();
-    };
-    const reload = async () => {
-      data = await fdFetch(`${FD_API}shelving/`);
-      if (modal.dialog.open) render();
-    };
-    render();
+      tools.appendChild(create);
+    }
+    update();
+    return update;
   }
 
   async setReelAuto(reel, enabled, onDone) {
@@ -4728,7 +4765,7 @@ class FilamentDashboard {
     step('Update remaining (optional)', 'Record roughly how much is left. Reels at or below the low threshold are flagged as almost empty.');
     step('Retire', 'When a reel is empty, retire it. Its stock is removed and it counts as used, which drives the burn rate.');
     step('Printers (optional)', 'With the Bambu collector running, AMS RFID tags are linked to reel IDs once (Printers \u203a Unlinked tags). After that the dashboard shows which slot each reel is in and saves the printer\u2019s remaining estimate. Untagged spools can be assigned to a slot by hand.');
-    step('Stock follows the reel', 'Each printer, AMS and slot gets a stock location under the opened filament location. Loading a reel moves its stock into the slot; unloading moves it to \u201cUnloaded \u2013 needs shelving\u201d and its ID glows red. Put the spool on a shelf and record it under Reels to shelve. Each reel remembers its home shelf.');
+    step('Stock follows the reel', 'Each printer, AMS and slot gets a stock location under the opened filament location. Loading a reel moves its stock into the slot; unloading moves it to \u201cUnloaded \u2013 needs shelving\u201d and its ID glows red. Use Needs shelving on the Reels tab to record where you put the spool. Each reel remembers its home shelf.');
     modal.body.appendChild(steps);
     modal.body.appendChild(fdEl('div', 'fd-step', 'Reading a row'));
     const legend = fdEl('div', 'fd-help-legend');
@@ -5077,13 +5114,15 @@ function fdInjectStyles() {
       box-shadow: 0 0 0 2px var(--mantine-color-green-light); }
     .fd-code-sealed .fd-icon { display: inline-flex; }
     .fd-code-sealed .fd-icon svg { width: 0.85em; height: 0.85em; }
-    .fd-code.fd-code-shelve, .fd-btn.fd-code.fd-code-shelve { border-color: var(--mantine-color-red-filled);
+    .fd-reels-attention { margin-left: 8px; padding: 1px 6px; border-radius: 10px; font-size: 0.75rem; font-weight: 700;
+      color: var(--mantine-color-red-text); background: var(--mantine-color-red-light); }
+    .fd-code.fd-code-shelve, .fd-btn.fd-code.fd-code-shelve, .fd-reels-attention { border-color: var(--mantine-color-red-filled);
       animation: fd-shelve-glow 1.6s ease-in-out infinite; }
     @keyframes fd-shelve-glow {
       0%, 100% { box-shadow: 0 0 0 1px var(--mantine-color-red-filled), 0 0 2px 0 var(--mantine-color-red-filled); }
       50% { box-shadow: 0 0 0 1px var(--mantine-color-red-filled), 0 0 10px 3px var(--mantine-color-red-filled); } }
     @media (prefers-reduced-motion: reduce) {
-      .fd-code.fd-code-shelve, .fd-btn.fd-code.fd-code-shelve { animation: none; box-shadow: 0 0 0 2px var(--mantine-color-red-filled); }
+      .fd-code.fd-code-shelve, .fd-btn.fd-code.fd-code-shelve, .fd-reels-attention { animation: none; box-shadow: 0 0 0 2px var(--mantine-color-red-filled); }
     }
     .fd-shelve-note { color: var(--mantine-color-red-text); font-weight: 600; }
     .fd-new-shelf { margin-top: 12px; }

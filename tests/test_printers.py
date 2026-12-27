@@ -9,6 +9,7 @@ from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.test import APIRequestFactory, force_authenticate
 
+from part.models import PartCategory
 from stock.models import StockItem, StockLocation
 
 from tile_view_plugin import dashboard, locations, printers, reels
@@ -23,6 +24,7 @@ from tile_view_plugin.models import (
     CollectorKey,
     FilamentReel,
     Printer,
+    ReelEvent,
     ReelTag,
     RemainingReading,
     Slot,
@@ -273,6 +275,24 @@ class IngestTests(PrinterBase):
         with self.assertRaises(ValidationError):
             self.clock = timezone.now() + timedelta(minutes=10)
             self.ingest(slots=[self.tray()])
+
+    def test_reel_history_excludes_automatic_estimates_before_applying_limit(self):
+        reel = self.reel()
+        self.link(reel)
+        reels.record_remaining(self.scope, self.user, code=reel.code, value="0.5")
+        self.ingest(slots=[self.tray(remain=40)])
+        reel.events.bulk_create([
+            ReelEvent(reel=reel, action=ReelEvent.Action.REMAINING, source="printer")
+            for _ in range(dashboard.HISTORY_LIMIT)
+        ])
+
+        payload = dashboard.reel_payload(reel, self.scope, history=True)
+
+        self.assertEqual(payload["latest_reading"]["source"], "printer")
+        self.assertEqual(
+            [(event["action"], event["source"]) for event in payload["events"]],
+            [("moved", "printers"), ("remaining", "dashboard"), ("tagged", "printers"), ("opened", "dashboard")],
+        )
 
     def test_manual_estimate_holds_until_the_reel_is_reinserted(self):
         reel = self.reel()
@@ -579,6 +599,53 @@ class SlotLocationTests(PrinterBase):
         self.assertTrue(payload["shelving"]["needed"])
         self.assertEqual(payload["shelving"]["home"], {"pk": self.drawer.pk, "name": "Opened/Drawer"})
 
+    def test_shelving_inventory_filters_and_moves_numbered_reels_and_loose_stock(self):
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray()])
+        self.stock(self.refill, self.item_location(reel), 1)
+        loose = self.stock(self.refill, self.opened, 1)
+        self.stock(self.refill, self.drawer, 1)
+        self.stock(self.refill, self.sealed, 1)
+        other_type = PartCategory.objects.create(name="PETG", parent=self.filament)
+
+        def results(**params):
+            data = dashboard.reel_inventory(self.scope, {"status": "shelving", **params})
+            rows = [row for group in data["groups"] for section in group["sections"] for row in section["rows"]]
+            self.assertTrue(all(row["needs_shelving"] for row in rows))
+            self.assertEqual(data["counts"]["shelving"], len(rows))
+            self.assertIn(self.drawer.pk, [shelf["pk"] for shelf in data["shelving"]["shelves"]])
+            return {row["stock"]["pk"] for row in rows}
+
+        self.assertEqual(results(), {loose.pk})
+        self.ingest(slots=[self.tray(present=False, uuid="", remain=None)])
+        self.assertEqual(results(), {reel.stock_item_id, loose.pk})
+        self.assertEqual(results(search=reel.code, type=self.pla.pk), {reel.stock_item_id})
+        self.assertEqual(results(search="refill"), {loose.pk})
+        self.assertEqual(results(type=other_type.pk), set())
+        self.assertEqual(dashboard.attention(self.scope)["reels_needing_attention"], 1)
+
+        locations.shelve(self.plugin, self.scope, self.user, reels=[reel.code],
+                         stock_items=[loose.pk], location=self.drawer.pk)
+        self.assertEqual(results(), set())
+        self.assertEqual(dashboard.attention(self.scope)["reels_needing_attention"], 0)
+
+    def test_attention_count_deduplicates_low_remaining_retirement_and_shelving(self):
+        self.use_settings(BAMBU_RETIRE_PERCENT=5)
+        reel = self.reel()
+        self.link(reel)
+        self.ingest(slots=[self.tray(remain=None)])
+        printers.write_printer_reading(self.plugin, self.slot(), reel, 4, self.clock)
+        self.ingest(slots=[self.tray(present=False, uuid="", remain=None)])
+        missing = self.reel()
+        StockItem.objects.filter(pk=missing.stock_item_id).update(quantity=0)
+
+        alerts = dashboard.attention(self.scope)
+        self.assertEqual([row["code"] for row in alerts["low_alerts"]], [reel.code])
+        self.assertEqual([row["code"] for row in alerts["retire_suggestions"]], [reel.code])
+        self.assertEqual([row["code"] for row in alerts["exceptions"]], [missing.code])
+        self.assertEqual((alerts["to_shelve"], alerts["reels_needing_attention"]), (1, 2))
+
     def test_loading_a_sealed_reel_opens_it(self):
         item = self.stock(self.spool, self.sealed, 1)
         reel = reels.register_reels(self.scope, self.user, stock_item=item.pk, expected_quantity="1", confirm_single=True,
@@ -651,8 +718,10 @@ class SlotLocationTests(PrinterBase):
         self.assertEqual(self.slot().reel_id, tagged.pk)
         tagged.refresh_from_db()
         self.assertTrue(dashboard.reel_payload(tagged, self.scope)["shelving"]["slot_mismatch"])
+        self.assertEqual(dashboard.attention(self.scope)["reels_needing_attention"], 1)
         locations.return_to_slot(self.plugin, self.user, tagged.code)
         self.assertEqual(self.item_location(tagged).pk, self.slot().location_id)
+        self.assertEqual(dashboard.attention(self.scope)["reels_needing_attention"], 0)
 
     def test_shelving_refuses_loaded_reels_and_non_shelves(self):
         reel = self.reel()

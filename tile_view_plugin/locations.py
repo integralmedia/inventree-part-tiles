@@ -559,6 +559,10 @@ def create_shelf(plugin, user, data):
 
 # ── Unloaded queue ──────────────────────────────────────────────────────────
 
+def loose_stock_needs_shelving(layout, location_id):
+    return location_id in layout.opened_ids and layout.role(location_id) in ("root", "unloaded")
+
+
 def queue(plugin, scope):
     """Reels and reel-less opened stock waiting to be shelved, oldest first."""
     from .printers import reel_placements
@@ -578,7 +582,7 @@ def queue(plugin, scope):
     for item in items:
         reel = reels.get(item.pk)
         if reel is None:
-            if scope.part_in_scope(item.part) and layout.role(item.location_id) != "printer":
+            if scope.part_in_scope(item.part) and loose_stock_needs_shelving(layout, item.location_id):
                 stock.append({"pk": item.pk, "part": {"pk": item.part_id, "name": item.part.full_name},
                               "quantity": str(item.quantity.normalize()), "location": location_name(item.location),
                               "location_pk": item.location_id})

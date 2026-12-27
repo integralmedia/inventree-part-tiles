@@ -120,7 +120,7 @@ class ReelInventoryTests(FilamentBase):
         }
         data = self.inventory()
         self.assertEqual(data["entries"], 4)
-        self.assertEqual(data["counts"], {"all": 4, "opened": 2, "sealed": 2, "unidentified": 1, "review": 0})
+        self.assertEqual(data["counts"], {"all": 4, "opened": 2, "sealed": 2, "unidentified": 1, "review": 0, "shelving": 0})
         self.assertEqual(rows(), expected)
         self.assertEqual(set(rows(status="sealed")), {bulk.pk, sealed.stock_item_id})
         self.assertEqual(set(rows(status="opened")), {unidentified.pk, opened.stock_item_id})
