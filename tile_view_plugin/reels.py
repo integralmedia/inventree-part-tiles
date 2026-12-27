@@ -9,6 +9,7 @@ import secrets
 from decimal import Decimal, InvalidOperation
 
 from django.db import IntegrityError, transaction
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import APIException, NotFound, ValidationError
 
@@ -132,6 +133,7 @@ def reel_snapshot(reel):
         "registered_quantity": num(reel.registered_quantity),
         "location": reel.location_pk,
         "single_package": reel.single_package,
+        "sealed": reel.sealed,
     }
 
 
@@ -165,7 +167,10 @@ def reel_exceptions(reel, item, opened_ids, available):
         problems.append({"code": "multiple", "label": label, "recorded": None, "live": num(item.quantity)})
     if item.quantity > 0 and item.quantity != reel.registered_quantity:
         problems.append({"code": "quantity_changed", "label": "Stock quantity changed", "recorded": num(reel.registered_quantity), "live": num(item.quantity)})
-    if item.location_id not in opened_ids:
+    if reel.sealed:
+        if item.location_id in opened_ids:
+            problems.append({"code": "sealed_opened", "label": "Marked sealed but stored in the opened location", "recorded": reel.location_name, "live": location_name(item.location)})
+    elif item.location_id not in opened_ids:
         problems.append({"code": "moved", "label": "Moved outside the opened location", "recorded": reel.location_name, "live": location_name(item.location) or "No location"})
     return problems
 
@@ -203,6 +208,15 @@ def _opened_destination(scope, location):
     destination = StockLocation.objects.filter(pk=location).first()
     if destination is None or not scope.is_opened(destination.pk):
         raise ValidationError({"location": "Choose a location inside the opened filament location."})
+    if destination.structural:
+        raise ValidationError({"location": "Structural locations cannot hold stock. Choose another location."})
+    return destination
+
+
+def _sealed_destination(scope, location):
+    destination = StockLocation.objects.filter(pk=location).first()
+    if destination is None or scope.is_opened(destination.pk):
+        raise ValidationError({"location": "Sealed reels are stored outside the opened filament location. Choose another location."})
     if destination.structural:
         raise ValidationError({"location": "Structural locations cannot hold stock. Choose another location."})
     return destination
@@ -261,6 +275,7 @@ def _add_reading(reel, user, value, field="remaining"):
 
 def _create_reel(item, user, origin, code, source, single=False):
     fields = {
+        "opened_at": None if origin == FilamentReel.Origin.SEALED else timezone.now(),
         "single_package": single,
         "stock_item": item,
         "stock_item_pk": item.pk,
@@ -347,14 +362,15 @@ def open_reel(scope, user, *, stock_item, location, expected_quantity, confirm_s
 
 @transaction.atomic
 def register_reels(scope, user, *, stock_item, expected_quantity, confirm_single, packages, quantity=None,
-                   location=None, source="dashboard"):
+                   location=None, source="dashboard", sealed=False):
     """Give already-opened packages reel IDs without consuming stock.
 
     Each package is split off the stock entry (InvenTree splitStock) so every reel has its own
     stock item and can be moved and retired independently. When the packages take the whole
     entry, the last one keeps the original stock item. ``packages`` is a list of
     ``{"code": optional, "remaining": optional}``; ``quantity`` is the per-package amount for
-    kg/g stock (omitted means one package that is the whole entry).
+    kg/g stock (omitted means one package that is the whole entry). With ``sealed`` the packages are
+    unopened stock outside the opened location: they keep their location and are labelled as sealed.
     """
     if confirm_single is not True:
         raise ValidationError({"confirm_single": "Confirm that each reel ID is for one physical spool or refill."})
@@ -362,11 +378,17 @@ def register_reels(scope, user, *, stock_item, expected_quantity, confirm_single
         raise ValidationError({"packages": "List at least one package."})
     item = lock_item(stock_item)
     _check_filament_item(scope, item)
-    if not scope.is_opened(item.location_id):
+    if sealed:
+        if item.location_id is None or scope.is_opened(item.location_id):
+            raise ValidationError({"stock_item": "Only sealed stock with a location outside the opened location can be labelled as sealed."})
+    elif not scope.is_opened(item.location_id):
         raise ValidationError({"stock_item": "Only stock inside the opened filament location can be registered."})
     _check_no_active_reel(item)
     _check_expected(item, expected_quantity)
-    destination = item.location if location in (None, "") else _opened_destination(scope, location)
+    if location in (None, ""):
+        destination = item.location
+    else:
+        destination = _sealed_destination(scope, location) if sealed else _opened_destination(scope, location)
 
     amount = _package_amount(item, quantity)
     single = amount is not None and _single(item, amount)
@@ -399,15 +421,108 @@ def register_reels(scope, user, *, stock_item, expected_quantity, confirm_single
         target = lock_item(target.pk)
         if target is None or target.location_id != destination.pk or target.quantity != amount:
             raise ReelConflict("The split stock did not match the request. Nothing was changed.")
-        reel = _create_reel(target, user, FilamentReel.Origin.REGISTERED, package.get("code"), source, single=single)
+        origin = FilamentReel.Origin.SEALED if sealed else FilamentReel.Origin.REGISTERED
+        reel = _create_reel(target, user, origin, package.get("code"), source, single=single)
         after = reel_snapshot(reel)
         if not whole:
             after["split_from"] = item.pk
         record_event(reel, ReelEvent.Action.REGISTERED, user, source=source, before=before, after=after)
-        if package.get("remaining") not in (None, ""):
+        if package.get("remaining") not in (None, "") and not sealed:
             _add_reading(reel, user, package["remaining"], field=f"packages.{index}.remaining")
         created.append(reel)
     return created
+
+
+def _locked_sealed(code):
+    reel = lock_reel(code)
+    if reel.status != FilamentReel.Status.ACTIVE:
+        raise ReelConflict(f"Reel {reel.code} is {reel.get_status_display().lower()}.")
+    item = lock_item(reel.stock_item_id)
+    if item is None or not in_stock(item):
+        raise ReelConflict(f"{reel.code}'s stock is not available. Relink or retire it first.")
+    return reel, item
+
+
+def opened_now(reel, user=None, *, actor="", source="dashboard", reason="", before_location=None):
+    """Record that a sealed reel was opened. The caller moves (or already moved) its stock."""
+    if not reel.sealed:
+        return False
+    reel.opened_at = timezone.now()
+    reel.save(update_fields=["opened_at"])
+    before = {"sealed": True}
+    if before_location is not None:
+        before.update(before_location)
+    ReelEvent.objects.create(
+        reel_id=reel.pk, action=ReelEvent.Action.OPENED, user=user, user_name=user_name(user) or actor[:150],
+        source=source, reason=reason, before=before, after={"sealed": False, "location": reel.location_pk, "location_name": reel.location_name},
+    )
+    return True
+
+
+@transaction.atomic
+def open_sealed_reel(scope, user, *, code, location, remaining=None, source="dashboard"):
+    """Open a reel that was labelled while sealed: move its stock into the opened location."""
+    from .locations import note_location
+
+    reel, item = _locked_sealed(code)
+    if not reel.sealed:
+        raise ReelConflict(f"{reel.code} is already opened.")
+    _check_filament_item(scope, item)
+    destination = _opened_destination(scope, location)
+    before = {"location": item.location_id, "location_name": location_name(item.location)}
+    if item.location_id != destination.pk:
+        with plugin_operation():
+            if not item.move(destination, f"Filament reel {reel.code}: opened", user):
+                raise ReelConflict("InvenTree could not move this stock item.")
+    note_location(scope.layout, reel, destination)
+    reel.save()
+    opened_now(reel, user, source=source, reason="Opened", before_location=before)
+    if remaining not in (None, ""):
+        _add_reading(reel, user, remaining)
+    return reel
+
+
+def opened_from(reel):
+    """Where an opened reel's stock was before it was opened, when that is known and still usable."""
+    event = reel.events.filter(action=ReelEvent.Action.OPENED).order_by("-created_at", "-pk").first()
+    if event is None:
+        return None
+    pk = (event.before or {}).get("location")
+    return StockLocation.objects.filter(pk=pk, structural=False).first() if pk else None
+
+
+@transaction.atomic
+def mark_sealed(scope, user, *, code, location=None, reason="", source="dashboard"):
+    """Correction: a reel recorded as opened is still sealed. Its stock goes back outside the opened location."""
+    from .models import Slot
+
+    reel, item = _locked_sealed(code)
+    if reel.sealed:
+        raise ReelConflict(f"{reel.code} is already sealed.")
+    if Slot.objects.filter(reel_id=reel.pk).exists():
+        raise ReelConflict(f"{reel.code} is in a printer slot. Unload it first.")
+    if location in (None, ""):
+        destination = opened_from(reel)
+        if destination is None or scope.is_opened(destination.pk):
+            raise ValidationError({"location": "Choose where the sealed package is stored."})
+    else:
+        destination = _sealed_destination(scope, location)
+    before = reel_snapshot(reel) | {"location_name": reel.location_name}
+    if item.location_id != destination.pk:
+        with plugin_operation():
+            if not item.move(destination, f"Filament reel {reel.code}: still sealed", user):
+                raise ReelConflict("InvenTree could not move this stock item.")
+    reel.opened_at = None
+    reel.location_pk = destination.pk
+    reel.location_name = location_name(destination)
+    reel.unloaded_at = None
+    reel.unloaded_notified_at = None
+    reel.home_location = None
+    reel.home_location_name = ""
+    reel.save()
+    record_event(reel, ReelEvent.Action.SEALED, user, source=source, reason=(reason or "").strip() if isinstance(reason, str) else "",
+                 before=before, after=reel_snapshot(reel) | {"location_name": reel.location_name})
+    return reel
 
 
 def register_reel(scope, user, *, stock_item, expected_quantity, confirm_single, code=None, quantity=None,
@@ -574,7 +689,9 @@ def relink_reel(scope, user, *, code, stock_item, reason):
     _check_filament_item(scope, item)
     if item.pk == reel.stock_item_id:
         raise ValidationError({"stock_item": "The reel is already linked to that stock item."})
-    if not scope.is_opened(item.location_id):
+    if reel.sealed and (item.location_id is None or scope.is_opened(item.location_id)):
+        raise ValidationError({"stock_item": "This reel is sealed. Choose stock outside the opened filament location."})
+    if not reel.sealed and not scope.is_opened(item.location_id):
         raise ValidationError({"stock_item": "Choose stock inside the opened filament location."})
     _check_no_active_reel(item, exclude=reel)
 
@@ -631,8 +748,9 @@ def reverse_retirement(scope, user, *, retirement, reason, location=None):
             raise ReelConflict("The original stock item changed part or unit. Restore it manually instead.")
         if item.quantity != 0:
             raise ReelConflict("The original stock item already has stock. It may have been restored separately.")
-        if item.serialized or not scope.is_opened(item.location_id):
-            raise ReelConflict("The original stock item is no longer in the opened filament location.")
+        if item.serialized or item.location_id is None or scope.is_opened(item.location_id) == reel.sealed:
+            raise ReelConflict("The original stock item is no longer in a location that fits this reel." if reel.sealed
+                               else "The original stock item is no longer in the opened filament location.")
         _check_no_active_reel(item)
         if not item.add_stock(record.quantity, user, notes=notes):
             raise ReelConflict("InvenTree did not restore the stock.")
@@ -644,8 +762,9 @@ def reverse_retirement(scope, user, *, retirement, reason, location=None):
         if (part.units or "") != record.unit:
             raise ReelConflict("The part's unit changed since retirement. Restore it manually instead.")
         destination = StockLocation.objects.filter(pk=location or record.location_pk).first()
-        if destination is None or not scope.is_opened(destination.pk) or destination.structural:
-            raise ValidationError({"location": "Choose a non-structural location inside the opened filament location."})
+        if destination is None or destination.structural or scope.is_opened(destination.pk) == reel.sealed:
+            raise ValidationError({"location": "Choose a non-structural location outside the opened filament location." if reel.sealed
+                                   else "Choose a non-structural location inside the opened filament location."})
         item = StockItem(part=part, location=destination, quantity=record.quantity)
         item.save(user=user, notes=notes)
         replacement = True

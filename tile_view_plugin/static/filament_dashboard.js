@@ -69,6 +69,7 @@ const FD_ICONS = {
   chevron: '<path d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/>',
   check: '<path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>',
   printer: '<path d="M19 8H5c-1.66 0-3 1.34-3 3v6h4v4h12v-4h4v-6c0-1.66-1.34-3-3-3zm-3 11H8v-5h8v5zm3-7c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1zm-1-9H6v4h12V3z"/>',
+  lock: '<path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/>',
   spool: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm0-11a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm0 4.5a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/>',
 };
 const fdPanels = new WeakMap();
@@ -268,6 +269,11 @@ function fdReelPill(reel, { size = '', onClick, action = 'Show', within } = {}) 
   const pill = within
     ? fdEl('span', `fd-code ${size}`.trim(), code)
     : fdButton(code, null, { variant: `fd-code ${size}`.trim(), aria: `${onClick ? action : 'Summarize'} reel ${code}` });
+  if (reel.sealed && reel.status !== 'retired' && reel.status !== 'voided') {
+    pill.classList.add('fd-code-sealed');
+    pill.prepend(fdIcon('lock', 12));
+    if (!within) pill.setAttribute('aria-label', `${pill.getAttribute('aria-label')} (sealed)`);
+  }
   if (reel.shelving?.needed) {
     pill.classList.add('fd-code-shelve');
     if (!within) pill.setAttribute('aria-label', `${pill.getAttribute('aria-label')} (needs shelving)`);
@@ -289,6 +295,12 @@ function fdReelPill(reel, { size = '', onClick, action = 'Show', within } = {}) 
     }
   });
   return pill;
+}
+
+/** "Sealed" or "Opened 12 Mar 2026" for a reel payload. */
+function fdPackageText(reel) {
+  if (reel.sealed) return 'Sealed (not opened yet)';
+  return reel.opened_at ? `Opened ${fdDate(reel.opened_at)}` : 'Opened';
 }
 
 /** "Needs shelving · unloaded 3 h ago" for a reel's shelving payload. */
@@ -510,6 +522,7 @@ function fdReelSummary(reel) {
   detail('Colour', colour || hex || 'Not recorded', fdColourSwatch(hex));
   if (brand) detail('Brand', brand);
   detail('Reel', `${fdKindLabel(reel.kind)} \u00b7 ${reel.status_label}`);
+  if (reel.sealed != null) detail('Package', fdPackageText(reel));
   const location = reel.stock?.location || reel.location;
   if (location) detail('Location', location);
   if (reel.shelving?.home) detail('Home shelf', reel.shelving.home.name);
@@ -2064,7 +2077,7 @@ class FilamentDashboard {
     for (const stock of inUse) activeBox.appendChild(this.reelRow(stock.reel));
     if (!inUse.length) activeBox.appendChild(fdEl('div', 'fd-dim fd-section-empty', 'No loads in use.'));
     const sealedBox = section('Sealed', sealed.length, 'Stock entries');
-    for (const stock of sealed) sealedBox.appendChild(this.stockRow(stock, detail));
+    for (const stock of sealed) sealedBox.appendChild(stock.reel ? this.reelRow(stock.reel) : this.stockRow(stock, detail));
     if (!sealed.length) sealedBox.appendChild(fdEl('div', 'fd-dim fd-section-empty', 'No sealed stock.'));
     if (review.length || unavailable.length) {
       const box = section('Needs review', review.length + unavailable.length, 'Stock changed outside the dashboard');
@@ -2101,6 +2114,10 @@ class FilamentDashboard {
     const actions = fdEl('div', 'fd-item-actions');
     if (stock.state === 'sealed') {
       const noun = fdKindLabel(stock.kind).toLowerCase();
+      actions.appendChild(fdButton('Assign ID', () => this.registerReel(stock, detail, { sealed: true }), {
+        variant: 'fd-btn-sm', disabled: stock.serialized,
+        title: stock.serialized ? 'Serialized stock cannot get a reel ID here' : 'Label sealed packages with reel IDs; they stay where they are',
+      }));
       actions.appendChild(fdButton(`Open ${noun}`, () => this.openReel(detail.head, stock.pk, stock.part), {
         variant: 'fd-btn-primary fd-btn-sm', disabled: stock.serialized,
         title: stock.serialized ? 'Serialized stock cannot be opened here' : 'Open one package from this stock',
@@ -2124,7 +2141,8 @@ class FilamentDashboard {
     const meta = fdEl('div', 'fd-item-meta');
     meta.appendChild(fdBadge(fdKindLabel(reel.kind), reel.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
     meta.appendChild(fdEl('span', '', reel.stock?.location || reel.location || 'No location'));
-    meta.appendChild(fdEl('span', 'fd-dim', `opened ${fdDate(reel.registered_at)}`));
+    if (reel.sealed) meta.appendChild(fdBadge('Sealed', 'fd-badge-green', 'Labelled while sealed; not opened yet'));
+    else meta.appendChild(fdEl('span', 'fd-dim', `opened ${fdDate(reel.opened_at || reel.registered_at)}`));
     const placement = reel.printer?.placement;
     meta.appendChild(placement
       ? this.slotLink(placement, { className: 'fd-rfid' })
@@ -2142,7 +2160,11 @@ class FilamentDashboard {
     row.appendChild(remaining);
 
     const actions = fdEl('div', 'fd-item-actions');
-    if (reel.status === 'active' && !reel.exceptions.length) {
+    if (reel.status === 'active' && reel.sealed && !reel.exceptions.length) {
+      actions.appendChild(fdButton(`Open ${fdKindLabel(reel.kind).toLowerCase()}`, () => this.openSealed(reel), {
+        variant: 'fd-btn-primary fd-btn-sm', title: 'Move this sealed package to opened filament',
+      }));
+    } else if (reel.status === 'active' && !reel.exceptions.length) {
       actions.appendChild(fdButton('Remaining', () => this.updateRemaining(reel), { variant: 'fd-btn-sm', title: 'Record how much is left' }));
       actions.appendChild(fdButton('Retire', () => this.retireReel(reel), { variant: 'fd-btn-sm fd-btn-danger-subtle', disabled: !reel.stock, title: 'The reel is finished or no longer usable' }));
     } else if (fdCanSplit(reel)) {
@@ -2172,6 +2194,8 @@ class FilamentDashboard {
     if (reel.alert === 'open') item('Dismiss almost-empty alert', () => this.dismissAlert(reel));
     if (fdCanSplit(reel)) item('Split reel\u2026', () => this.splitReel(reel));
     if (fdCanConfirmSingle(reel)) item('Confirm one reel\u2026', () => this.confirmSingle(reel));
+    if (reel.status === 'active' && reel.sealed) item('Open\u2026', () => this.openSealed(reel));
+    if (reel.status === 'active' && reel.sealed === false && !reel.printer?.placement) item('Mark as still sealed\u2026', () => this.markSealed(reel));
     if (this.isStaff && reel.status === 'active') {
       item('Relink to other stock\u2026', () => this.relinkReel(reel));
       item('Void reel ID\u2026', () => this.voidReel(reel), true);
@@ -2271,7 +2295,7 @@ class FilamentDashboard {
     if (!modal.dialog.isConnected) return;
     modal.dialog.querySelector('.fd-modal-header .fd-thumb')?.replaceWith(fdThumb(detail.thumbnail, detail.name, 'fd-thumb-sm'));
     const variant = partPk ? detail.parts.find(part => part.pk === partPk) : null;
-    const sealed = detail.stock.filter(stock => stock.state === 'sealed' && !stock.serialized && (!variant || stock.part === variant.pk));
+    const sealed = detail.stock.filter(stock => stock.state === 'sealed' && !stock.reel && !stock.serialized && (!variant || stock.part === variant.pk));
     const noun = variant ? fdKindLabel(variant.kind).toLowerCase() : 'reel';
     modal.setTitle(`Open a ${noun}`, variant ? variant.name : detail.name);
     if (variant) modal.dialog.querySelector('.fd-modal-header .fd-thumb')?.replaceWith(fdThumb(variant.thumbnail, variant.name, 'fd-thumb-sm'));
@@ -2390,12 +2414,13 @@ class FilamentDashboard {
   // request; options.onDone runs after success.
   async registerReel(stock, detail, options = {}) {
     const slot = options.slot || null;
+    const sealed = Boolean(options.sealed);
     const part = detail.parts.find(p => p.pk === stock.part);
-    const modal = fdModal({ title: 'Assign a reel ID', subtitle: stock.part_name, thumbnail: part?.thumbnail ?? detail.thumbnail, width: 600 });
+    const modal = fdModal({ title: sealed ? 'Label sealed packages' : 'Assign a reel ID', subtitle: stock.part_name, thumbnail: part?.thumbnail ?? detail.thumbnail, width: 600 });
     modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }));
     let locations = [];
     try {
-      locations = await this.loadLocations();
+      locations = sealed ? [] : await this.loadLocations();
     } catch (error) {
       modal.body.replaceChildren(fdInlineError(error.message));
       return;
@@ -2408,7 +2433,9 @@ class FilamentDashboard {
     const noun = fdKindLabel(stock.kind).toLowerCase();
 
     const form = fdEl('form', 'fd-form');
-    form.appendChild(fdEl('p', 'fd-intro', 'For packages that were opened before reel tracking. Each reel ID gets its own stock entry, so reels can be moved and retired independently. No stock is used up.'));
+    form.appendChild(fdEl('p', 'fd-intro', sealed
+      ? 'Give unopened packages reel IDs so you can find and move them anywhere. They stay sealed where they are; each reel ID gets its own stock entry. Open them later from the dashboard, or load them in a printer.'
+      : 'For packages that were opened before reel tracking. Each reel ID gets its own stock entry, so reels can be moved and retired independently. No stock is used up.'));
     const card = fdEl('div', 'fd-recap');
     card.appendChild(fdBadge(fdKindLabel(stock.kind), stock.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
     card.appendChild(fdEl('strong', '', counted ? fdPlural(total, noun) : fdQty(stock.quantity, stock.unit_bucket)));
@@ -2431,7 +2458,9 @@ class FilamentDashboard {
     const locationOptions = locations.map(loc => [String(loc.pk), loc.name]);
     if (stock.location_pk && !locations.some(loc => loc.pk === stock.location_pk)) locationOptions.unshift([String(stock.location_pk), stock.location || 'Current location']);
     const location = fdSelect(locationOptions, stock.location_pk ?? locationOptions[0]?.[0]);
-    grid.appendChild(fdField('Location', location, 'Defaults to where this opened stock is now.'));
+    const locationField = fdField('Location', location, 'Defaults to where this opened stock is now.');
+    locationField.hidden = sealed;
+    grid.appendChild(locationField);
     form.appendChild(grid);
 
     form.appendChild(fdEl('div', 'fd-step', 'Reel ID'));
@@ -2440,9 +2469,11 @@ class FilamentDashboard {
     const autoNote = fdEl('div', 'fd-field-help', 'A new ID is generated for each reel.');
     form.appendChild(autoNote);
 
-    form.appendChild(fdEl('div', 'fd-step', 'How much is left?'));
+    const leftStep = form.appendChild(fdEl('div', 'fd-step', 'How much is left?'));
     const leftBox = fdEl('div', 'fd-left-list');
     form.appendChild(leftBox);
+    leftStep.hidden = sealed;
+    leftBox.hidden = sealed;
     let lefts = [];
 
     const per = () => (counted ? 1 : Number(amount.value) || 0);
@@ -2493,9 +2524,10 @@ class FilamentDashboard {
         stock_item: stock.pk,
         expected_quantity: stock.quantity,
         confirm_single: true,
-        location: Number(location.value),
-        packages: lefts.map((entry, i) => ({ remaining: entry.input.value, ...(n === 1 && i === 0 ? { code: picker.value() } : {}) })),
+        packages: lefts.map((entry, i) => ({ remaining: sealed ? '' : entry.input.value, ...(n === 1 && i === 0 ? { code: picker.value() } : {}) })),
       };
+      if (sealed) payload.sealed = true;
+      else payload.location = Number(location.value);
       if (!counted) payload.quantity = amount.value;
       if (slot) payload.slot = slot.pk;
       const result = await fdSend(`${FD_API}reels/register/`, 'POST', payload);
@@ -2512,7 +2544,7 @@ class FilamentDashboard {
         modal.setTitle('Reel ID assigned', `${reel.part.name} \u00b7 ${fdKindLabel(reel.kind)}`);
         fdShowCode(modal, reel, slot
           ? `Write ${reel.code} on the spool or its label. It is assigned to ${slot.label}.`
-          : `Write ${reel.code} on the spool or its label.${reel.stock && reel.stock.pk !== stock.pk ? ` It is now stock #${reel.stock.pk}.` : ''}`, again);
+          : `Write ${reel.code} on the ${sealed ? 'package' : 'spool or its label'}.${sealed ? ' It stays sealed until you open it or load it in a printer.' : ''}${reel.stock && reel.stock.pk !== stock.pk ? ` It is now stock #${reel.stock.pk}.` : ''}`, again);
       } else {
         modal.setTitle(`${created.length} reel IDs assigned`, stock.part_name);
         const success = fdEl('div', 'fd-success');
@@ -2739,6 +2771,86 @@ class FilamentDashboard {
     });
   }
 
+  async openSealed(reel, onDone) {
+    const modal = this.reelModal(reel, `Open ${fdKindLabel(reel.kind).toLowerCase()}`);
+    let locations;
+    try {
+      locations = await this.loadLocations();
+    } catch (error) {
+      modal.body.appendChild(fdInlineError(error.message));
+      return;
+    }
+    if (!modal.dialog.isConnected) return;
+    if (!locations.length) {
+      modal.body.appendChild(fdInlineError('No opened-filament location is set up. Ask an administrator to choose one in the Tile View plugin settings.'));
+      return;
+    }
+    const form = fdEl('form', 'fd-form');
+    form.appendChild(fdEl('p', 'fd-intro', `Opening moves ${reel.code} into your opened location. It keeps its reel ID.`));
+    const remembered = localStorage.getItem(FD_LAST_LOCATION_KEY);
+    const current = reel.stock?.location_pk;
+    const initial = locations.some(loc => loc.pk === current) ? String(current)
+      : (locations.some(loc => String(loc.pk) === remembered) ? remembered : String(locations[0].pk));
+    const location = fdSelect(locations.map(loc => [String(loc.pk), loc.name]), initial);
+    form.appendChild(fdField('Move to', location, 'Where you keep opened filament.'));
+    const left = fdRemainingInput({ kg: false, max: 100, label: 'How much is left? (optional)', required: false });
+    form.appendChild(left.element);
+    form.appendChild(fdEl('div', 'fd-field-help', 'Leave empty for a full, unused package.'));
+    const error = fdErrorBox();
+    form.appendChild(error);
+    modal.body.appendChild(form);
+    const submit = fdSubmit('Open', modal, error, async () => {
+      if (!form.reportValidity()) return;
+      const payload = { location: Number(location.value) };
+      if (left.input.value !== '') {
+        payload.remaining = reel.reading_mode === 'kg'
+          ? Math.round(Number(reel.registered_quantity) * Number(left.input.value) * 10) / 1000 : left.input.value;
+      }
+      await fdSend(`${FD_API}reels/${reel.code}/open/`, 'POST', payload);
+      localStorage.setItem(FD_LAST_LOCATION_KEY, location.value);
+      await this.done(modal, `Opened ${reel.code}`, onDone);
+    });
+    form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
+  }
+
+  async loadSealedLocations() {
+    if (!this.sealedLocations) this.sealedLocations = await fdFetch(`${FD_API}locations/?sealed=1`);
+    return this.sealedLocations;
+  }
+
+  async markSealed(reel, onDone) {
+    const modal = this.reelModal(reel, 'Mark as still sealed');
+    let locations;
+    let full = reel;
+    try {
+      [locations, full] = await Promise.all([this.loadSealedLocations(), reel.events ? reel : fdFetchReel(reel.code)]);
+    } catch (error) {
+      modal.body.appendChild(fdInlineError(error.message));
+      return;
+    }
+    if (!modal.dialog.isConnected) return;
+    const form = fdEl('form', 'fd-form');
+    form.appendChild(fdEl('p', 'fd-intro', `For a package that was recorded as opened but is still sealed. ${reel.code} keeps its ID and its stock moves out of the opened location, back to where sealed filament is stored.`));
+    const suggested = full.sealed_from?.pk;
+    const options = locations.map(loc => [String(loc.pk), loc.name]);
+    const location = fdSelect([['', 'Choose a location\u2026'], ...options], suggested && locations.some(loc => loc.pk === suggested) ? String(suggested) : '');
+    location.required = true;
+    form.appendChild(fdField('Store at', location, full.sealed_from ? `It came from ${full.sealed_from.name} when it was opened.` : 'Any location outside the opened filament location.'));
+    const reason = fdInput('textarea', { placeholder: 'Optional; recorded in the reel history' });
+    form.appendChild(fdField('Note', reason));
+    const error = fdErrorBox();
+    form.appendChild(error);
+    modal.body.appendChild(form);
+    const submit = fdSubmit('Mark sealed', modal, error, async () => {
+      if (!form.reportValidity()) return;
+      await fdSend(`${FD_API}reels/${reel.code}/mark-sealed/`, 'POST', { location: Number(location.value), reason: reason.value.trim() });
+      await this.done(modal, `${reel.code} is marked sealed`, onDone);
+    });
+    form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
+  }
+
   voidReel(reel, onDone) {
     this.reasonModal(reel, {
       title: 'Void reel ID',
@@ -2822,6 +2934,7 @@ class FilamentDashboard {
     const statusTone = { active: 'fd-badge-green', retired: 'fd-badge-variant', voided: 'fd-badge-red' }[reel.status] || 'fd-badge-variant';
     status.appendChild(fdBadge(reel.status_label, statusTone));
     status.appendChild(fdBadge(fdKindLabel(reel.kind), reel.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
+    if (reel.status === 'active') status.appendChild(fdBadge(reel.sealed ? 'Sealed' : 'Opened', reel.sealed ? 'fd-badge-green' : 'fd-badge-variant', fdPackageText(reel)));
     if (reel.alert === 'open') status.appendChild(fdBadge('Almost empty', 'fd-badge-yellow'));
     if (reel.exceptions.length) status.appendChild(fdBadge('Needs review', 'fd-badge-orange'));
     heroInfo.appendChild(status);
@@ -2844,6 +2957,11 @@ class FilamentDashboard {
         fixes.push(`Split the reel so each package gets its own ID${fdCanConfirmSingle(reel) ? ', or confirm it is one reel' : ''}; this accepts the current stock quantity.`);
       } else if (fdCanRetire(reel)) {
         fixes.push('Retire the reel if it is finished.');
+      }
+      if (reel.exceptions.some(problem => problem.code === 'sealed_opened')) {
+        fixes.push('If the package was opened, open it here; otherwise move it back to where sealed filament is stored.');
+      } else if (reel.exceptions.some(problem => problem.code === 'moved') && !reel.printer?.placement) {
+        fixes.push('If the package is still sealed, mark it as sealed.');
       }
       fixes.push(this.isStaff
         ? 'Otherwise fix the stock in InvenTree, or relink the reel to the correct stock entry.'
@@ -2870,7 +2988,8 @@ class FilamentDashboard {
       span.appendChild(fdLink(`Stock #${reel.stock.pk}`, fdStockUrl(reel.stock.pk)));
       return span;
     })() : 'Not linked to stock');
-    fact('Opened', `${fdDate(reel.registered_at)}${reel.registered_by ? ` by ${reel.registered_by}` : ''} \u00b7 ${reel.origin}`);
+    fact('Package', fdPackageText(reel));
+    fact('ID assigned', `${fdDate(reel.registered_at)}${reel.registered_by ? ` by ${reel.registered_by}` : ''} \u00b7 ${reel.origin}`);
     fact('Started with', fdQty(reel.registered_quantity, reel.unit_bucket));
     const printerInfo = reel.printer || { tags: [], placement: null, auto_remaining: {} };
     const reopen = async () => { modal.close(); await this.showReel(reel.code); };
@@ -2920,7 +3039,12 @@ class FilamentDashboard {
     const refresh = async () => { modal.close(); await this.showReel(reel.code); };
     if (reel.status === 'active') {
       const actions = fdEl('div', 'fd-modal-actions');
-      if (!reel.exceptions.length) {
+      if (reel.sealed && (!reel.exceptions.length || reel.exceptions.some(problem => problem.code === 'sealed_opened'))) {
+        actions.appendChild(fdButton(`Open ${fdKindLabel(reel.kind).toLowerCase()}\u2026`, () => { modal.close(); this.openSealed(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-primary' }));
+      } else if (!reel.sealed && !reel.printer?.placement) {
+        actions.appendChild(fdButton('Mark as still sealed\u2026', () => { modal.close(); this.markSealed(reel, () => this.showReel(reel.code)); }, { variant: reel.exceptions.some(problem => problem.code === 'moved') ? 'fd-btn-warn' : 'fd-btn-subtle' }));
+      }
+      if (!reel.exceptions.length && !reel.sealed) {
         actions.appendChild(fdButton('Update remaining', () => { modal.close(); this.updateRemaining(reel, () => this.showReel(reel.code)); }));
       }
       if (fdCanRetire(reel)) {
@@ -4076,6 +4200,7 @@ class FilamentDashboard {
       steps.appendChild(item);
     };
     step('Sealed stock', 'Spools and refills in any location other than your opened location count as sealed.');
+    step('Label sealed packages (optional)', 'Choose Assign ID on sealed stock to give unopened packages a reel ID without opening them. Sealed reels can stay in any location; their ID shows a lock and a dashed green outline. Opening one (or loading it in a printer) moves it to the opened location. If an opened reel is really still sealed, use Mark as still sealed.');
     step('Open a spool or refill', 'Select its variant, then choose Open spool or Open refill. One package moves to the opened location and gets a new 4-character reel ID such as M2SX. Write it on the spool.');
     step('Update remaining (optional)', 'Record roughly how much is left. Reels at or below the low threshold are flagged as almost empty.');
     step('Retire', 'When a reel is empty, retire it. Its stock is removed and it counts as used, which drives the burn rate.');
@@ -4420,6 +4545,12 @@ function fdInjectStyles() {
     .fd-code-line .fd-dim { flex: 1; text-align: left; }
     .fd-btn.fd-code-lg { font-size: 1.5rem; padding: 8px 14px 8px 18px; }
     .fd-btn.fd-code-xl { font-size: 2.6rem; padding: 12px 22px 12px 30px; letter-spacing: 0.22em; }
+    .fd-code.fd-code-sealed, .fd-btn.fd-code.fd-code-sealed { background: var(--mantine-color-green-light); color: var(--mantine-color-green-light-color);
+      border: 1px dashed var(--mantine-color-green-outline); gap: 4px; padding-left: 8px; }
+    .fd-btn.fd-code.fd-code-sealed:hover, .fd-btn.fd-code.fd-code-sealed:focus-visible, .fd-code.fd-code-sealed[aria-describedby] {
+      box-shadow: 0 0 0 2px var(--mantine-color-green-light); }
+    .fd-code-sealed .fd-icon { display: inline-flex; }
+    .fd-code-sealed .fd-icon svg { width: 0.85em; height: 0.85em; }
     .fd-code.fd-code-shelve, .fd-btn.fd-code.fd-code-shelve { border-color: var(--mantine-color-red-filled);
       animation: fd-shelve-glow 1.6s ease-in-out infinite; }
     @keyframes fd-shelve-glow {

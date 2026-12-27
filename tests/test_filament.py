@@ -254,6 +254,85 @@ class ReelIdentityTests(FilamentBase):
         self.assertEqual(reel.readings.get().fraction, Decimal("0.9"))
 
 
+class SealedReelTests(FilamentBase):
+    def label_sealed(self, item, count=1, quantity="1"):
+        return reels.register_reels(
+            self.scope, self.user, stock_item=item.pk, expected_quantity=str(item.quantity), confirm_single=True,
+            packages=[{} for _ in range(count)], quantity=quantity, sealed=True,
+        )
+
+    def test_sealed_packages_get_ids_in_place_and_count_as_sealed(self):
+        bulk = self.stock(self.spool, self.sealed, 3)
+        first, second = self.label_sealed(bulk, count=2)
+        for reel in (first, second):
+            reel.refresh_from_db()
+            self.assertTrue(reel.sealed)
+            self.assertEqual((reel.origin, reel.stock_item.location_id, reel.stock_item.quantity), ("sealed", self.sealed.pk, 1))
+            self.assertEqual(reels.reel_exceptions(reel, reel.stock_item, self.scope.opened_ids, True), [])
+        self.assertEqual(StockItem.objects.get(pk=bulk.pk).quantity, 1)
+        detail = dashboard.group_detail(self.scope, self.template.pk)
+        labelled = [row for row in detail["stock"] if row["reel"]]
+        self.assertEqual({row["state"] for row in labelled}, {"sealed"})
+        self.assertTrue(all(row["reel"]["sealed"] and row["reel"]["opened_at"] is None for row in labelled))
+        with self.assertRaises(ValidationError):
+            self.label_sealed(self.stock(self.spool, self.drawer, 1))
+        with self.assertRaises(reels.ReelConflict):
+            reels.open_reel(self.scope, self.user, stock_item=first.stock_item_id, location=self.drawer.pk, quantity="1",
+                            expected_quantity="1", confirm_single=True)
+
+    def test_open_sealed_reel_then_mark_it_sealed_again(self):
+        reel = self.label_sealed(self.stock(self.refill, self.sealed, 1))[0]
+        reel = reels.open_sealed_reel(self.scope, self.user, code=reel.code, location=self.drawer.pk, remaining="0.8")
+        reel.refresh_from_db()
+        self.assertFalse(reel.sealed)
+        self.assertEqual((reel.code, reel.stock_item.location_id, reel.location_pk), (reel.code, self.drawer.pk, self.drawer.pk))
+        self.assertEqual(reel.events.get(action="opened").before["location"], self.sealed.pk)
+        self.assertEqual(reel.readings.get().fraction, Decimal("0.8"))
+        with self.assertRaises(reels.ReelConflict):
+            reels.open_sealed_reel(self.scope, self.user, code=reel.code, location=self.drawer.pk)
+
+        with self.assertRaises(ValidationError):
+            reels.mark_sealed(self.scope, self.user, code=reel.code, location=self.drawer.pk)
+        reels.mark_sealed(self.scope, self.user, code=reel.code, reason="Never opened")
+        reel.refresh_from_db()
+        self.assertTrue(reel.sealed)
+        self.assertEqual((reel.stock_item.location_id, reel.location_pk), (self.sealed.pk, self.sealed.pk))
+        self.assertTrue(reel.events.filter(action="sealed", reason="Never opened").exists())
+        self.assertEqual(reels.reel_exceptions(reel, reel.stock_item, self.scope.opened_ids, True), [])
+
+    def test_mark_sealed_returns_an_opened_reel_to_where_it_came_from(self):
+        reel = self.open(self.stock(self.spool, self.sealed, 2), quantity="1")
+        payload = dashboard.reel_payload(reel, self.scope, history=True)
+        self.assertEqual(payload["sealed_from"], {"pk": self.sealed.pk, "name": "Sealed"})
+        self.assertFalse(payload["sealed"])
+        reels.mark_sealed(self.scope, self.user, code=reel.code)
+        reel.refresh_from_db()
+        self.assertEqual((reel.sealed, reel.stock_item.location_id), (True, self.sealed.pk))
+
+    def test_sealed_reel_stored_in_the_opened_location_needs_review(self):
+        reel = self.label_sealed(self.stock(self.spool, self.sealed, 1))[0]
+        FilamentReel.objects.filter(pk=reel.pk).update(location_pk=self.drawer.pk)
+        StockItem.objects.filter(pk=reel.stock_item_id).update(location=self.drawer)
+        reel.refresh_from_db()
+        codes = [p["code"] for p in reels.reel_exceptions(reel, reel.stock_item, self.scope.opened_ids, True)]
+        self.assertEqual(codes, ["sealed_opened"])
+
+    def test_native_move_into_the_opened_location_opens_a_sealed_reel(self):
+        from plugin.registry import registry
+
+        # The stock hook may run a reloaded copy of the locations module, so patch the registry it asks.
+        self.enterContext(mock.patch.object(registry, "get_plugin", return_value=self.plugin))
+        reel = self.label_sealed(self.stock(self.spool, self.sealed, 1))[0]
+        other = StockLocation.objects.create(name="Garage")
+        StockItem.objects.get(pk=reel.stock_item_id).move(other, "Reorganised", self.user)
+        reel.refresh_from_db()
+        self.assertTrue(reel.sealed)
+        StockItem.objects.get(pk=reel.stock_item_id).move(self.drawer, "Opened it", self.user)
+        reel.refresh_from_db()
+        self.assertFalse(reel.sealed)
+        self.assertTrue(reel.events.filter(action="opened", source="inventree").exists())
+
+
 class RetirementTests(FilamentBase):
     def test_reel_lookup_prefers_variant_colour_and_inherits_template_descriptors(self):
         part_type = ContentType.objects.get_for_model(Part)

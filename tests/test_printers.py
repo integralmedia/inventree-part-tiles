@@ -511,6 +511,19 @@ class SlotLocationTests(PrinterBase):
         self.assertTrue(payload["shelving"]["needed"])
         self.assertEqual(payload["shelving"]["home"], {"pk": self.drawer.pk, "name": "Opened/Drawer"})
 
+    def test_loading_a_sealed_reel_opens_it(self):
+        item = self.stock(self.spool, self.sealed, 1)
+        reel = reels.register_reels(self.scope, self.user, stock_item=item.pk, expected_quantity="1", confirm_single=True,
+                                    packages=[{}], sealed=True)[0]
+        self.link(reel)
+        reel.refresh_from_db()
+        self.assertTrue(reel.sealed)
+        self.ingest(slots=[self.tray()])
+        reel.refresh_from_db()
+        self.assertFalse(reel.sealed)
+        self.assertEqual(self.item_location(reel).pk, self.slot().location_id)
+        self.assertIn("slot 1", reel.events.get(action="opened").reason)
+
     def test_turned_off_moves_nothing(self):
         self.use_settings(AUTO_SLOT_LOCATIONS=False)
         reel = self.reel()

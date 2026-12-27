@@ -317,11 +317,14 @@ def move_reel(layout, reel, location, *, user=None, actor="", source="printers",
 
 
 def to_slot(layout, reel, slot, *, user=None, actor=""):
+    from .printers import slot_label
+    from .reels import opened_now
+
+    if reel.status == FilamentReel.Status.ACTIVE and reel.sealed:
+        opened_now(reel, user, actor=actor, source="printers", reason=f"Loaded in {slot_label(slot)}")
     if not layout.enabled:
         return False
     location = slot_location(layout, slot)
-    from .printers import slot_label
-
     return move_reel(layout, reel, location, user=user, actor=actor, reason=f"Loaded in {slot_label(slot)}")
 
 
@@ -421,6 +424,14 @@ def after_native_move(item, location, user):
         reel_id=reel.pk, action=Event.Action.MOVED, user=user, user_name=user_name(user), source="inventree",
         reason="Moved in InvenTree", before=before, after={"location": location.pk, "location_name": location_name(location)},
     )
+    if reel.opened_at is None and layout is not None and location.pk in layout.opened_ids:
+        reel.opened_at = timezone.now()
+        reel.save(update_fields=["opened_at"])
+        Event.objects.create(
+            reel_id=reel.pk, action=Event.Action.OPENED, user=user, user_name=user_name(user), source="inventree",
+            reason="Moved into the opened location in InvenTree", before={"sealed": True} | before,
+            after={"sealed": False, "location": location.pk, "location_name": location_name(location)},
+        )
     for slot in SlotModel.objects.select_for_update().filter(reel_id=reel.pk, reel_source=SlotModel.Source.MANUAL):
         if slot.location_id == location.pk:
             continue
@@ -572,7 +583,7 @@ def queue(plugin, scope):
                               "quantity": str(item.quantity.normalize()), "location": location_name(item.location),
                               "location_pk": item.location_id})
             continue
-        if reel.pk in placed:
+        if reel.pk in placed or reel.sealed:
             continue
         rows.append({
             "code": reel.code, "part": {"pk": reel.part_pk, "name": reel.part_name}, "kind": reel.kind,
@@ -606,7 +617,7 @@ def shelving(layout, reel, item, placement, available):
     role = layout.role(location_id)
     slot_location_pk = placement.get("location") if placement else None
     return {
-        "needed": bool(available and placement is None and layout.needs_shelving(location_id)),
+        "needed": bool(available and not reel.sealed and placement is None and layout.needs_shelving(location_id)),
         "role": role,
         "unloaded_since": reel.unloaded_at.isoformat() if reel.unloaded_at and role == "unloaded" else None,
         "home": home_payload(reel),

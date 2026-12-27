@@ -25,7 +25,7 @@ from . import printers
 from .locations import shelving
 from .opened_filament import with_opened_stock
 from .preferences import DASHBOARD_FILTERS, FILTER_KEYS, NEEDS_REVIEW_FILTER, OPENED_FILAMENT_FILTER
-from .reels import alert_state, holds_several, location_name, normalize_code, num, reading_mode, reel_exceptions
+from .reels import alert_state, holds_several, location_name, normalize_code, num, opened_from, reading_mode, reel_exceptions
 from .scope import comparable, info_parameters, spool_part_ids, unit_key
 
 DEFAULT_DAYS = 90
@@ -242,7 +242,7 @@ class Snapshot:
 
     def item_state(self, item):
         reel = self.reel_by_item.get(item.pk)
-        if reel is not None and any(p["code"] == "moved" for p in self.exceptions[reel.pk]):
+        if reel is not None and any(p["code"] in ("moved", "sealed_opened") for p in self.exceptions[reel.pk]):
             return "exception"
         if self.scope.is_opened(item.location_id):
             return "opened"
@@ -729,6 +729,8 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
         "registered_quantity": num(reel.registered_quantity),
         "registered_at": stamp(reel.registered_at),
         "registered_by": reel.registered_by_name,
+        "sealed": reel.sealed,
+        "opened_at": stamp(reel.opened_at) if reel.opened_at else None,
         "location": reel.location_name,
         "stock": {
             "pk": item.pk,
@@ -747,6 +749,8 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
         "shelving": shelving(scope.layout, reel, item, printer["placement"], available) if active else None,
     }
     if history:
+        source = opened_from(reel) if active and not reel.sealed else None
+        payload["sealed_from"] = {"pk": source.pk, "name": location_name(source)} if source and not scope.is_opened(source.pk) else None
         payload["retirements"] = [
             retirement_payload(record)
             for record in reel.retirements.select_related("reel", "reversal").order_by("-retired_at", "-pk")
@@ -1010,6 +1014,7 @@ def reel_choices(scope):
         reading = latest.get(reel.pk)
         variants[item.part_id]["reels"].append({
             "code": reel.code,
+            "sealed": reel.sealed,
             "location": location_name(item.location),
             "quantity": num(item.quantity),
             "remaining": num(round(reading.fraction * 100, 1)) if reading else None,
@@ -1066,6 +1071,12 @@ def reel_choices(scope):
         })
     groups.sort(key=lambda group: (group["name"].lower(), group["head"]))
     return {"groups": groups}
+
+
+def sealed_locations(scope):
+    """Where sealed packages can be stored: every stock-holding location outside the opened tree."""
+    locations = StockLocation.objects.filter(structural=False).exclude(pk__in=scope.opened_ids).order_by("pathstring")
+    return [{"pk": location.pk, "name": location_name(location)} for location in locations]
 
 
 def opened_locations(scope):

@@ -98,6 +98,8 @@ class AttentionView(FilamentView):
 class LocationsView(FilamentView):
     def get(self, request):
         self.check_view(request)
+        if request.query_params.get("sealed"):
+            return Response(dashboard.sealed_locations(self.scope()))
         return Response(dashboard.opened_locations(self.scope()))
 
 
@@ -174,12 +176,32 @@ class RegisterView(FilamentChangeView):
                 packages=packages,
                 quantity=data.get("quantity"),
                 location=int_value(data, "location", required=False),
+                sealed=data.get("sealed") is True,
             )
             self.place(request, created[0], tag, slot)
         if len(created) == 1:
             return self.reel_response(created[0], 201)
         scope = self.scope()
         return Response({"reels": [dashboard.reel_payload(reel, scope) for reel in created]}, status=201)
+
+
+class OpenSealedView(FilamentChangeView):
+    def post(self, request, code):
+        data = request.data
+        reel = reels.open_sealed_reel(
+            self.scope(), request.user, code=code, location=int_value(data, "location"), remaining=data.get("remaining"),
+        )
+        return self.reel_response(reel)
+
+
+class MarkSealedView(FilamentChangeView):
+    def post(self, request, code):
+        data = request.data
+        reel = reels.mark_sealed(
+            self.scope(), request.user, code=code, location=int_value(data, "location", required=False),
+            reason=data.get("reason", ""),
+        )
+        return self.reel_response(reel)
 
 
 class RetireView(FilamentChangeView):
@@ -484,6 +506,8 @@ VIEWS = {
     "reel-choices": ReelChoicesView,
     "live-remaining": LiveRemainingView,
     "retire": RetireView,
+    "open-sealed": OpenSealedView,
+    "mark-sealed": MarkSealedView,
     "remaining": RemainingView,
     "dismiss": DismissView,
     "relink": RelinkView,

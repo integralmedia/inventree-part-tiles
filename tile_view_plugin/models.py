@@ -44,6 +44,7 @@ class FilamentReel(models.Model):
     class Origin(models.TextChoices):
         OPENED = "opened", "Opened from sealed stock"
         REGISTERED = "registered", "Registered from opened stock"
+        SEALED = "sealed", "Labelled while sealed"
 
     code = models.CharField(max_length=CODE_LENGTH, unique=True)
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.ACTIVE, db_index=True)
@@ -66,6 +67,8 @@ class FilamentReel(models.Model):
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
     )
     registered_by_name = models.CharField(max_length=150, blank=True)
+    # Empty while the package is still sealed; sealed reels may be stored anywhere, opened ones live in the opened tree.
+    opened_at = models.DateTimeField(null=True, blank=True)
     # A kg reel above 1 kg is flagged as possibly several packages until someone states it is one.
     single_package = models.BooleanField(default=False)
     # The shelf the reel was last put on, suggested when it next needs shelving.
@@ -89,6 +92,10 @@ class FilamentReel(models.Model):
     def __str__(self):
         return self.code
 
+    @property
+    def sealed(self):
+        return self.opened_at is None
+
     def delete(self, *args, **kwargs):
         raise ValidationError("Filament reel IDs are never deleted. Void the reel instead.")
 
@@ -111,6 +118,7 @@ class ReelEvent(AppendOnly):
         STOCK_MERGED = "stock_merged", "Stock merged in InvenTree"
         MOVED = "moved", "Moved"
         SHELVED = "shelved", "Shelved"
+        SEALED = "sealed", "Marked sealed"
 
     reel = models.ForeignKey(FilamentReel, on_delete=models.PROTECT, related_name="events")
     action = models.CharField(max_length=12, choices=Action.choices)

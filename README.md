@@ -269,12 +269,25 @@ Select a variant and press **Open spool** or **Open refill** next to a sealed st
 
 The confirmation screen shows the ID in large type to write on the spool. Choose **Open another** to continue with the next package.
 
+##### Sealed reels
+
+Unopened packages can get reel IDs too, so you can label and find them before they are opened. Press **Assign ID** next to a sealed stock entry: each package is split off into its own stock entry and stays where it is. Sealed reels can be stored in any InvenTree location; only opened reels belong under the opened filament location.
+
+A sealed reel's ID pill has a lock icon, a green dashed outline and a green background. Its popover and details show **Package: Sealed**; opened reels show the date they were opened. Sealed reels are listed under **Sealed** with an **Open spool** or **Open refill** button. Opening keeps the same ID and moves the stock to the opened location you choose. A sealed reel is also opened automatically when:
+
+- it is loaded in a printer slot (tag read or assigned by hand), or
+- its stock is moved into the opened filament location in InvenTree.
+
+If a reel was recorded as opened but the package is still sealed, choose **Mark as still sealed…** (reel **⋯** menu or reel details). Its stock moves back out of the opened location; the dialog suggests the location it came from. Reels in a printer slot must be unloaded first. A sealed reel whose stock ends up in the opened location by other means is flagged under **Needs review**.
+
+Reels created before version 2.8.0 count as opened.
+
 The variant modal shows its stock in sections:
 
 - **In use** — each reel's ID, location, opened date and remaining amount, with **Remaining**, **Retire** and a **⋯** menu (details and history, copy ID, dismiss alert, and staff-only **Relink** and **Void ID**).
 - **Needs review** — reels whose stock item was changed outside the dashboard (moved, quantity or part changed, depleted, unavailable or deleted), or that cover several packages in one stock entry (**Split**, or **One reel** for kg stock).
 - **Opened without an ID** — press **Assign ID** for stock that was opened before reel tracking. Entries holding several packages (more than 1 counted package, or more than 1 kg) show an orange badge and count as needing review until they are split.
-- **Sealed** (with **Open spool** or **Open refill**) and **No location**. On-order amounts stay on the dashboard.
+- **Sealed** (with **Assign ID** to label sealed packages, and **Open spool** or **Open refill**) and **No location**. Sealed reels with an ID are listed here too. On-order amounts stay on the dashboard.
 - **Retired loads** — hidden by default. Enable **Show retired** to browse them or enter an exact reel ID to find one without enabling the toggle. Staff can **Reverse** a retirement.
 
 Each reel ID gets its own stock entry. When **Assign ID** is used on an opened stock entry holding more than one package (for example a quantity of 2 refills), the dialog warns that it will split the entry: each new reel gets one package in a new stock entry and the rest stay without an ID. Choose how many reel IDs to assign at once, where the new entries go (defaults to the current location) and how much is left on each reel. For stock counted in kg, enter the amount per package. Splitting only moves stock; nothing counts as usage. Parts with no units set are treated as counted packages.

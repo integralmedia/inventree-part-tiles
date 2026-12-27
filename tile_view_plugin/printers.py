@@ -979,8 +979,10 @@ def ingest(plugin, data):
     if layout.enabled:
         for unit in moved:
             locations.ams_location(layout, unit)
-        placed, departed = locations.diff_placements(before)
-        locations.apply_moves(layout, placed, departed, actor=f"Printer {printer.name}")
+    placed, departed = locations.diff_placements(before)
+    # Without slot locations this still opens sealed reels that were loaded.
+    locations.apply_moves(layout, placed, departed, actor=f"Printer {printer.name}")
+    if layout.enabled:
         locations.remind(plugin, layout)
     return {"status": "stored", "fresh": fresh}
 
