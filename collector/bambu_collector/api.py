@@ -69,3 +69,21 @@ class InvenTree:
 
     def observation(self, snapshot):
         return self.request("POST", "observations/", snapshot)[1]
+
+    def reader_lookup(self, payload):
+        return self.request("POST", "reader/lookup/", payload)[1]
+
+    def reader_thumbnail(self, part_pk):
+        request = urllib.request.Request(f"{self.url}{BASE}reader/thumbnail/{int(part_pk)}/", method="GET")
+        request.add_header("Authorization", f"Token {self.token}")
+        request.add_header("X-Collector-Key", self.fingerprint)
+        request.add_header("User-Agent", f"part-tiles-bambu-collector/{self.version}")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout, context=self.context) as response:
+                ctype = response.headers.get("Content-Type", "application/octet-stream").split(";", 1)[0].strip()
+                return ctype, response.read()
+        except urllib.error.HTTPError as error:
+            detail = error.read()[:300].decode(errors="replace")
+            raise ApiError(error.code, detail) from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+            raise ApiError(0, str(getattr(error, "reason", error))) from None

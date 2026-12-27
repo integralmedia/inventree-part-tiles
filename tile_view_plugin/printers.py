@@ -1494,3 +1494,93 @@ def retire_suggestions(plugin, reels, readings):
         if latest is not None and latest.source == "printer" and latest.fraction <= threshold:
             result.append(reel)
     return result
+
+
+# ── Reader API (read-only lookup via approved collector) ───────────────────
+
+def _thumbnail_part_pk(chain):
+    """First part pk in lineage chain that actually has an image stored."""
+    from part.models import Part
+
+    if not chain:
+        return None
+    has_img = set(
+        Part.objects.filter(pk__in=chain).exclude(image="").exclude(image__isnull=True).values_list("pk", flat=True)
+    )
+    return next((pk for pk in chain if pk in has_img), None)
+
+
+def _format_reader_reel(scope, reel, material="", sub_brand="", colors=None):
+    from . import dashboard
+
+    payload = dashboard.reel_payload(reel, scope, history=True)
+    chain, category = dashboard.part_lineage(reel.part_pk)
+    payload["thumbnail"] = dashboard.lineage_thumbnail(reel.part_pk, chain=chain)
+    payload["filament"] = dashboard.reel_filament(chain, category)
+    payload["hex"] = payload["filament"].get("hex")
+    thumb_pk = _thumbnail_part_pk(chain)
+    mismatch = None
+    if reel.status == FilamentReel.Status.ACTIVE and (colors or material or sub_brand):
+        matcher = Matcher(scope.plugin)
+        mismatch = matcher.mismatch(reel.part_pk, material, sub_brand, colors or [])
+    return payload, thumb_pk, mismatch
+
+
+def reader_lookup(plugin, data):
+    """Read-only lookup for portable RFID readers, proxied exclusively through bambu_collector."""
+    from .scope import FilamentScope
+
+    if not isinstance(data, dict):
+        raise ValidationError({"detail": "Send a JSON object."})
+    scope = FilamentScope(plugin)
+    code = normalize_code(data.get("code")) if data.get("code") else None
+    tray_uuid = clean_identity(data.get("tray_uuid"), 64)
+    tag_uid = clean_identity(data.get("tag_uid"), 32)
+    material = str(data.get("material") or "")[:40]
+    sub_brand = str(data.get("sub_brand") or "")[:80]
+    colors = clean_colors(data.get("colors"))
+
+    if not code and not tray_uuid and not tag_uid:
+        raise ValidationError({"detail": "Provide at least one of tray_uuid, tag_uid, or code."})
+
+    # 1. Direct reel code lookup
+    if code:
+        reel = FilamentReel.objects.select_related("stock_item__part", "stock_item__location").filter(code=code).first()
+        if reel is None:
+            return {"match_state": "not_found", "reel": None, "suggestions": [], "thumbnail_part_pk": None, "mismatch": None}
+        payload, thumb_pk, mismatch = _format_reader_reel(scope, reel, material, sub_brand, colors)
+        return {"match_state": "code", "reel": payload, "suggestions": [], "thumbnail_part_pk": thumb_pk, "mismatch": mismatch}
+
+    # 2. Active tag link: prefer bambu-uuid over bambu-tag
+    identities = []
+    if tray_uuid:
+        identities.append((UUID_NS, tray_uuid))
+    if tag_uid:
+        identities.append((TAG_NS, tag_uid))
+
+    for ns, ident in identities:
+        link = ReelTag.objects.select_related("reel__stock_item__part", "reel__stock_item__location").filter(
+            namespace=ns, identifier=ident, active=True,
+        ).first()
+        if link is None:
+            continue
+        reel = link.reel
+        payload, thumb_pk, mismatch = _format_reader_reel(scope, reel, material, sub_brand, colors)
+        if reel.status == FilamentReel.Status.ACTIVE:
+            state = "linked"
+        elif reel.status == FilamentReel.Status.RETIRED:
+            state = "retired_tag"
+        else:
+            state = "voided_tag"
+        return {"match_state": state, "reel": payload, "suggestions": [], "thumbnail_part_pk": thumb_pk, "mismatch": mismatch}
+
+    # 3. Unlinked tag: return closest filament suggestions without writing ObservedTag
+    suggestions = []
+    if colors:
+        matcher = Matcher(plugin)
+        raw_suggestions = matcher.suggest(material, sub_brand, colors)
+        for item in raw_suggestions:
+            fil = matcher.by_part.get(item["part"])
+            chain = [item["part"]] + [pk for pk in (fil["members"] if fil else []) if pk != item["part"]]
+            suggestions.append({**item, "thumbnail_part_pk": _thumbnail_part_pk(chain)})
+    return {"match_state": "unlinked", "reel": None, "suggestions": suggestions, "thumbnail_part_pk": None, "mismatch": None}

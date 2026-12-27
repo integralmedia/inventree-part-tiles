@@ -794,3 +794,37 @@ class SlotLocationTests(PrinterBase):
 
         matcher = Matcher(self.plugin)
         self.assertEqual(matcher.suggest("PLA", "PLA Silk", ["7F3696FF", "006EC9FF"])[0]["part"], dual.pk)
+
+    def test_reader_lookup_prefers_uuid_falls_back_to_tag_and_suggests_unlinked(self):
+        from tile_view_plugin.models import ObservedTag
+
+        reel = self.reel()
+        self.link(reel)
+        res = printers.reader_lookup(self.plugin, {
+            "tray_uuid": UUID_A,
+            "tag_uid": "DEADBEEF",
+            "material": "PLA",
+            "sub_brand": "PLA Basic",
+            "colors": ["00AE42FF"],
+        })
+        self.assertEqual(res["match_state"], "linked")
+        self.assertEqual(res["reel"]["code"], reel.code)
+
+        # Fallback to bambu-tag when tray_uuid missing
+        tag_reel = self.reel()
+        printers.link_tag(self.plugin, self.user, {"namespace": "bambu-tag", "identifier": "CAFEBABE", "code": tag_reel.code})
+        res_uid = printers.reader_lookup(self.plugin, {"tag_uid": "cafebabe"})
+        self.assertEqual(res_uid["match_state"], "linked")
+        self.assertEqual(res_uid["reel"]["code"], tag_reel.code)
+
+        # Direct code lookup
+        res_code = printers.reader_lookup(self.plugin, {"code": reel.code})
+        self.assertEqual(res_code["match_state"], "code")
+        self.assertEqual(res_code["reel"]["code"], reel.code)
+
+        # Unlinked tag does not write ObservedTag (read-only MVP)
+        before_count = ObservedTag.objects.count()
+        res_unlinked = printers.reader_lookup(self.plugin, {"tray_uuid": "1122334455667788", "material": "PLA", "colors": ["FFFFFF"]})
+        self.assertEqual(res_unlinked["match_state"], "unlinked")
+        self.assertIsNone(res_unlinked["reel"])
+        self.assertEqual(ObservedTag.objects.count(), before_count)

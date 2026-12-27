@@ -271,6 +271,8 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/collector/discovered/", self.filament_view("collector-discovered"), name="filament-collector-discovered"),
             path("filament/collector/certificate/", self.filament_view("collector-certificate"), name="filament-collector-certificate"),
             path("filament/collector/observations/", self.filament_view("collector-observations"), name="filament-collector-observations"),
+            path("filament/collector/reader/lookup/", self.filament_view("collector-reader-lookup"), name="filament-collector-reader-lookup"),
+            path("filament/collector/reader/thumbnail/<int:part_pk>/", self.filament_view("collector-reader-thumbnail"), name="filament-collector-reader-thumbnail"),
             re_path(r"^filament/", dashboard_unavailable, name="filament-unknown"),
         ]
 

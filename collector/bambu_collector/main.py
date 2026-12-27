@@ -15,6 +15,8 @@ from .discovery import Discovery
 from .keys import CollectorKey
 from .outbox import Outbox
 from .printer import PrinterLink
+from .reader_api import serve_reader_api
+from .readers import ReaderRegistry
 
 log = logging.getLogger("bambu_collector")
 
@@ -46,6 +48,7 @@ class Collector:
         self.api = InvenTree(url, read_token(), self.key.fingerprint, __version__,
                              verify=os.environ.get("INVENTREE_VERIFY_TLS", "true").lower() != "false")
         self.outbox = Outbox(os.path.join(data, "outbox.sqlite"))
+        self.readers = ReaderRegistry(os.path.join(data, "readers.sqlite"))
         self.links = {}
         self.etag = None
         self.key_status = "unknown"
@@ -55,6 +58,7 @@ class Collector:
         self.pushall_seconds = 900
         self.started_at = datetime.now(timezone.utc).isoformat()
         self.last_config_ok = 0.0
+        self.last_inventree_latency_ms = None
         self.stopping = threading.Event()
 
     # ── Enrollment and config ───────────────────────────────────────────
@@ -77,7 +81,9 @@ class Collector:
             log.info("Approve fingerprint %s in Part Tiles > Printers > Collector.", self.key.fingerprint)
 
     def refresh_config(self):
+        started = time.monotonic()
         config, etag = self.api.config(self.etag)
+        self.last_inventree_latency_ms = int((time.monotonic() - started) * 1000)
         self.last_config_ok = time.monotonic()
         if config is None:
             return
@@ -181,6 +187,7 @@ class Collector:
         if self.discovery is not None:
             self.discovery.stop()
         self.outbox.close()
+        self.readers.close()
 
     def healthy(self):
         return time.monotonic() - self.last_config_ok < HEALTHY_SECONDS
@@ -211,7 +218,57 @@ def serve_health(collector, port):
     return server
 
 
-def main():
+def run_readers_cli(argv):
+    """CLI to manage registered Pi readers inside the collector container."""
+    data = os.environ.get("COLLECTOR_DATA", "/data")
+    os.makedirs(data, exist_ok=True)
+    registry = ReaderRegistry(os.path.join(data, "readers.sqlite"))
+    try:
+        action = argv[0] if argv else "list"
+        if action == "list":
+            rows = registry.list_readers()
+            if not rows:
+                print("No readers registered.")
+                return
+            for row in rows:
+                code = row["pairing_code"] or "-"
+                seen = row["last_seen_at"] or "never"
+                print(f"{row['reader_id']:24s}  {row['status']:9s}  code={code:7s}  last_seen={seen}  name={row['name']}")
+        elif action == "approve" and len(argv) >= 2:
+            result = registry.approve(argv[1])
+            if result is None:
+                raise SystemExit(f"No reader or pairing code matching '{argv[1]}'.")
+            print(f"Approved reader {result['reader_id']} ({result['name']}).")
+        elif action == "revoke" and len(argv) >= 2:
+            result = registry.revoke(argv[1])
+            if result is None:
+                raise SystemExit(f"No reader matching '{argv[1]}'.")
+            print(f"Revoked reader {result['reader_id']} ({result['name']}).")
+        elif action == "delete" and len(argv) >= 2:
+            if not registry.delete(argv[1]):
+                raise SystemExit(f"No reader matching '{argv[1]}'.")
+            print(f"Deleted reader {argv[1]}.")
+        elif action == "create" and len(argv) >= 2:
+            rid = argv[2] if len(argv) >= 3 else None
+            row, token = registry.create_preissued(argv[1], reader_id=rid)
+            print(f"Created reader {row['reader_id']} ({row['name']})")
+            print(f"Token (shown once): {token}")
+        else:
+            raise SystemExit(
+                "Usage: python -m bambu_collector readers [list | approve <id|code> | revoke <id> | "
+                "delete <id> | create <name> [reader_id]]"
+            )
+    finally:
+        registry.close()
+
+
+def main(argv=None):
+    import sys
+
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "readers":
+        run_readers_cli(args[1:])
+        return
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -219,10 +276,20 @@ def main():
     logging.getLogger("paho").setLevel(logging.WARNING)
     collector = Collector()
     serve_health(collector, int(os.environ.get("HEALTH_PORT", "8765")))
+    reader_port = os.environ.get("READER_API_PORT", "").strip()
+    reader_server = None
+    if reader_port and reader_port != "0":
+        reader_host = os.environ.get("READER_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        reader_server = serve_reader_api(collector, collector.readers, reader_host, int(reader_port))
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: collector.stopping.set())
     log.info("Part Tiles Bambu collector %s, key %s", __version__, collector.key.fingerprint[:16])
-    collector.run()
+    try:
+        collector.run()
+    finally:
+        if reader_server is not None:
+            reader_server.shutdown()
+            reader_server.server_close()
 
 
 if __name__ == "__main__":

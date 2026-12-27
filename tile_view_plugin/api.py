@@ -356,6 +356,36 @@ class CollectorObservationView(CollectorView):
         return Response(printers.ingest(self.plugin, request.data))
 
 
+class CollectorReaderLookupView(CollectorView):
+    def post(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_lookup(self.plugin, request.data))
+
+
+class CollectorReaderThumbnailView(CollectorView):
+    def get(self, request, part_pk):
+        import mimetypes
+        from django.http import FileResponse, Http404
+
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        scope = FilamentScope(self.plugin)
+        part = Part.objects.filter(pk=part_pk, category_id__in=scope.category_ids).first()
+        if part is None or not part.image:
+            raise Http404("Thumbnail not found.")
+        try:
+            handle = part.image.open("rb")
+        except Exception:
+            raise Http404("Thumbnail file unavailable.")
+        content_type, _ = mimetypes.guess_type(part.image.name)
+        response = FileResponse(handle, content_type=content_type or "application/octet-stream")
+        response["Cache-Control"] = "private, max-age=3600"
+        return response
+
+
 class PrintersView(FilamentView):
     def get(self, request):
         self.check_view(request)
@@ -563,4 +593,6 @@ VIEWS = {
     "collector-discovered": CollectorDiscoveredView,
     "collector-certificate": CollectorCertificateView,
     "collector-observations": CollectorObservationView,
+    "collector-reader-lookup": CollectorReaderLookupView,
+    "collector-reader-thumbnail": CollectorReaderThumbnailView,
 }
