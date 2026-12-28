@@ -366,6 +366,78 @@ class CollectorReaderLookupView(CollectorView):
         return Response(printers.reader_lookup(self.plugin, request.data))
 
 
+class CollectorReaderAlertsView(CollectorView):
+    def get(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_alerts(self.plugin))
+
+
+class CollectorReaderLocationsView(CollectorView):
+    def get(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_locations(self.plugin))
+
+
+class CollectorReaderRemainingView(CollectorView):
+    def post(self, request, code):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_remaining(self.plugin, request.user, code, request.data))
+
+
+class CollectorReaderRetireView(CollectorView):
+    def post(self, request, code):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_retire(self.plugin, request.user, code, request.data))
+
+
+class CollectorReaderUnretireView(CollectorView):
+    def post(self, request, code):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_unretire(self.plugin, request.user, code, request.data))
+
+
+class CollectorReaderShelveView(CollectorView):
+    def post(self, request, code):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_shelve(self.plugin, request.user, code, request.data))
+
+
+class CollectorReaderOpenSealedView(CollectorView):
+    def post(self, request, code):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_open_sealed(self.plugin, request.user, code, request.data))
+
+
+class CollectorReaderOpenStockView(CollectorView):
+    def post(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_open_stock(self.plugin, request.user, request.data), status=201)
+
+
+class CollectorReaderRegisterSealedView(CollectorView):
+    def post(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_register_sealed(self.plugin, request.user, request.data), status=201)
+
+
 class CollectorReaderThumbnailView(CollectorView):
     def get(self, request, part_pk):
         import mimetypes
@@ -666,5 +738,14 @@ VIEWS = {
     "collector-certificate": CollectorCertificateView,
     "collector-observations": CollectorObservationView,
     "collector-reader-lookup": CollectorReaderLookupView,
+    "collector-reader-alerts": CollectorReaderAlertsView,
+    "collector-reader-locations": CollectorReaderLocationsView,
+    "collector-reader-remaining": CollectorReaderRemainingView,
+    "collector-reader-retire": CollectorReaderRetireView,
+    "collector-reader-unretire": CollectorReaderUnretireView,
+    "collector-reader-shelve": CollectorReaderShelveView,
+    "collector-reader-open-sealed": CollectorReaderOpenSealedView,
+    "collector-reader-open-stock": CollectorReaderOpenStockView,
+    "collector-reader-register-sealed": CollectorReaderRegisterSealedView,
     "collector-reader-thumbnail": CollectorReaderThumbnailView,
 }

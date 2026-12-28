@@ -1689,6 +1689,139 @@ def _thumbnail_part_pk(chain):
     return next((pk for pk in chain if pk in has_img), None)
 
 
+def _compact_reader_reel_row(r):
+    reading = r.get("latest_reading") or {}
+    printer_info = r.get("printer") or {}
+    placement = printer_info.get("placement")
+    shelving = r.get("shelving") or {}
+    raw_pct = reading.get("percent")
+    try:
+        rem_pct = float(raw_pct) if raw_pct is not None else None
+    except (TypeError, ValueError):
+        rem_pct = None
+    return {
+        "code": r.get("code"),
+        "status": r.get("status") or "active",
+        "kind": r.get("kind") or "",
+        "sealed": bool(r.get("sealed")),
+        "location": r.get("location") or "",
+        "registered_quantity": r.get("registered_quantity"),
+        "unit": r.get("unit") or "",
+        "remaining_percent": rem_pct,
+        "remaining_source": reading.get("source") or "",
+        "remaining_at": reading.get("observed_at") or reading.get("recorded_at"),
+        "alert": r.get("alert") or "none",
+        "shelving_needed": bool(shelving.get("needed")),
+        "hex": r.get("hex") or "",
+        "placement": {
+            "slot_label": placement.get("label"),
+            "seen": bool(placement.get("seen")),
+            "source": placement.get("source"),
+            "printer": placement.get("printer"),
+        } if isinstance(placement, dict) else None,
+    }
+
+
+def _build_reader_group(scope, reel):
+    """Build compact Filament Dashboard group summary (stock, forecast, all opened & sealed reels)."""
+    from . import dashboard
+
+    if not reel.part_pk:
+        return None
+    try:
+        index = dashboard.PartIndex(scope)
+        if reel.part_pk not in index.parts:
+            return None
+        head = index.head(reel.part_pk)
+        members = index.members(head)
+        start, end = dashboard.date_range({})
+        tracked, covered_days = dashboard.coverage(start, end)
+        snapshot = dashboard.Snapshot(scope, members, start, end)
+        built = dashboard.build_group(head, members, index, snapshot, covered_days, scope, False)
+        built.pop("_sort", None)
+        orders = dashboard.last_orders(members)
+        for row in built["parts"]:
+            row["last_order"] = orders.get(row["pk"])
+        dated = [(orders[pk]["date"] or "", orders[pk]["order"], pk) for pk in members if pk in orders]
+        if dated:
+            pk = max(dated)[2]
+            last_order = {**orders[pk], "part": pk, "part_name": index.parts[pk]["name"]}
+        else:
+            last_order = None
+
+        open_reels = [_compact_reader_reel_row(r) for r in built.get("open_reels", [])]
+        open_codes = {r["code"] for r in open_reels}
+        sealed_reels = []
+        for candidate in sorted(snapshot.reels, key=lambda r: r.code):
+            if candidate.sealed and candidate.stock_item_id in snapshot.in_stock_ids and candidate.code not in open_codes:
+                raw_sealed = dashboard.reel_payload(
+                    candidate, scope, available=True,
+                    readings=snapshot.readings[candidate.pk],
+                    dismissals=snapshot.dismissals[candidate.pk],
+                    printer=snapshot.printer[candidate.pk],
+                    hex_colour=snapshot.reel_colours.get(candidate.part_pk),
+                )
+                sealed_reels.append(_compact_reader_reel_row(raw_sealed))
+
+        sealed_stock = []
+        for item in snapshot.items:
+            if item.part_id not in set(members):
+                continue
+            if item.pk in snapshot.reel_by_item or item.location_id is None or scope.is_opened(item.location_id):
+                continue
+            if item.serialized:
+                continue
+            unalloc = item.unallocated_quantity()
+            sealed_stock.append({
+                "pk": item.pk,
+                "part": item.part_id,
+                "part_name": item.part.full_name,
+                "kind": snapshot.kind(item.part_id),
+                "quantity": dashboard.num(item.quantity),
+                "unallocated": dashboard.num(unalloc),
+                "unit": item.part.units or "",
+                "location": item.location.pathstring or item.location.name,
+                "location_pk": item.location_id,
+            })
+
+        return {
+            "head": {
+                "pk": built["head"]["pk"],
+                "name": built["head"]["name"],
+                "IPN": built["head"]["IPN"],
+                "variants": built["variants"],
+            },
+            "range": {
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "days": (end - start).days + 1,
+                "covered_days": covered_days,
+                "tracking_start": tracked.isoformat() if tracked else None,
+                "preliminary": covered_days < dashboard.PRELIMINARY_DAYS,
+            },
+            "cover_threshold": scope.cover_days,
+            "low_percent": scope.low_percent,
+            "reorder": bool(built.get("reorder")),
+            "reorder_cover": bool(built.get("reorder_cover")),
+            "reorder_minimum": bool(built.get("reorder_minimum")),
+            "needs_review": bool(built.get("needs_review")),
+            "unidentified_entries": int(built.get("unidentified_entries") or 0),
+            "unsplit_entries": int(built.get("unsplit_entries") or 0),
+            "exception_reels": int(built.get("exception_reels") or 0),
+            "low_alerts": int(built.get("low_alerts") or 0),
+            "below_minimum": built.get("below_minimum") or [],
+            "buckets": built.get("buckets") or [],
+            "open_reels": open_reels,
+            "sealed_reels": sealed_reels,
+            "sealed_stock": sealed_stock,
+            "variants": built.get("parts") or [],
+            "last_order": last_order,
+        }
+    except Exception:
+        logger.exception("Failed to build reader group summary for reel %s", reel.code)
+        return None
+
+
 def _format_reader_reel(scope, reel, material="", sub_brand="", colors=None):
     from . import dashboard
 
@@ -1697,12 +1830,284 @@ def _format_reader_reel(scope, reel, material="", sub_brand="", colors=None):
     payload["thumbnail"] = dashboard.lineage_thumbnail(reel.part_pk, chain=chain)
     payload["filament"] = dashboard.reel_filament(chain, category)
     payload["hex"] = payload["filament"].get("hex")
+    payload["group"] = _build_reader_group(scope, reel)
     thumb_pk = _thumbnail_part_pk(chain)
     mismatch = None
     if reel.status == FilamentReel.Status.ACTIVE and (colors or material or sub_brand):
         matcher = Matcher(scope.plugin)
         mismatch = matcher.mismatch(reel.part_pk, material, sub_brand, colors or [])
     return payload, thumb_pk, mismatch
+
+
+def reader_locations(plugin):
+    """Opened, sealed, and shelf locations for Pi reader action pickers (printer slots excluded)."""
+    from . import dashboard
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    printer_ids = scope.layout.printer_ids
+    return {
+        "opened": [loc for loc in dashboard.opened_locations(scope) if loc["pk"] not in printer_ids],
+        "sealed": [loc for loc in dashboard.sealed_locations(scope) if loc["pk"] not in printer_ids],
+        "shelves": locations.shelves(scope.layout),
+    }
+
+
+def _reader_reel_response(scope, reel, *, created_new=False):
+    payload, thumb_pk, mismatch = _format_reader_reel(scope, reel)
+    return {
+        "match_state": "code",
+        "reel": payload,
+        "suggestions": [],
+        "thumbnail_part_pk": thumb_pk,
+        "mismatch": mismatch,
+        "created_new": created_new,
+    }
+
+
+def reader_remaining(plugin, user, code, data):
+    from . import reels
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    canonical = normalize_code(code)
+    reel = FilamentReel.objects.filter(code=canonical).first() if canonical else None
+    if reel is None:
+        raise NotFound("No filament reel has that ID.")
+    mode = reels.reading_mode(reel)
+    if "percent" in data and data["percent"] not in (None, ""):
+        pct = reels.parse_decimal(data["percent"], "percent")
+        if not 0 <= pct <= 100:
+            raise ValidationError({"percent": "Enter a percentage between 0 and 100."})
+        if mode == RemainingReading.Mode.KG:
+            value = (reel.registered_quantity * pct / Decimal(100)).quantize(Decimal("0.001"))
+        else:
+            value = pct
+    else:
+        value = data.get("value")
+    reading = reels.record_remaining(scope, user, code=canonical, value=value)
+    reading.reel.refresh_from_db()
+    return _reader_reel_response(scope, reading.reel)
+
+
+def reader_retire(plugin, user, code, data):
+    from . import reels
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    retirement = reels.retire_reel(
+        scope, user, code=code,
+        reason=data.get("reason"),
+        note=data.get("note", ""),
+        expected_quantity=data.get("expected_quantity"),
+        expected_location=data.get("expected_location"),
+        source="pi_reader",
+    )
+    retirement.reel.refresh_from_db()
+    return _reader_reel_response(scope, retirement.reel)
+
+
+def reader_unretire(plugin, user, code, data):
+    from . import reels
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    canonical = normalize_code(code)
+    reel = FilamentReel.objects.filter(code=canonical).first() if canonical else None
+    if reel is None:
+        raise NotFound("No filament reel has that ID.")
+    retirement_id = data.get("retirement_id")
+    if retirement_id not in (None, ""):
+        try:
+            retirement_pk = int(retirement_id)
+        except (TypeError, ValueError):
+            raise ValidationError({"retirement_id": "Use a numeric retirement ID."})
+        if not reel.retirements.filter(pk=retirement_pk).exists():
+            raise NotFound("That retirement record does not belong to this reel.")
+    else:
+        latest = reel.retirements.order_by("-retired_at", "-pk").first()
+        if latest is None:
+            raise NotFound("No retirement record exists for this reel.")
+        retirement_pk = latest.pk
+    loc_pk = data.get("location")
+    if loc_pk not in (None, ""):
+        try:
+            loc_pk = int(loc_pk)
+        except (TypeError, ValueError):
+            raise ValidationError({"location": "Use a numeric location ID."})
+    else:
+        loc_pk = None
+    restored = reels.reverse_retirement(
+        scope, user,
+        retirement=retirement_pk,
+        reason=data.get("reason"),
+        location=loc_pk,
+        source="pi_reader",
+    )
+    restored.refresh_from_db()
+    return _reader_reel_response(scope, restored)
+
+
+def reader_shelve(plugin, user, code, data):
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    canonical = normalize_code(code)
+    loc_pk = data.get("location")
+    if loc_pk in (None, ""):
+        raise ValidationError({"location": "Choose a shelf location."})
+    locations.shelve(plugin, scope, user, reels=[canonical], stock_items=[], location=int(loc_pk), source="pi_reader")
+    reel = FilamentReel.objects.filter(code=canonical).first()
+    if reel is None:
+        raise NotFound("No filament reel has that ID.")
+    return _reader_reel_response(scope, reel)
+
+
+def reader_open_sealed(plugin, user, code, data):
+    from stock.models import StockLocation
+    from . import reels
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    loc_pk = data.get("location")
+    if loc_pk in (None, ""):
+        opened = StockLocation.objects.filter(pk__in=scope.opened_ids, structural=False).order_by("pathstring").first()
+        loc_pk = opened.pk if opened else None
+    if loc_pk is None:
+        raise ValidationError({"location": "Choose an opened location."})
+    rem = data.get("remaining")
+    reel = reels.open_sealed_reel(
+        scope, user, code=code, location=int(loc_pk),
+        remaining=rem if rem not in (None, "") else None,
+        source="pi_reader",
+    )
+    reel.refresh_from_db()
+    return _reader_reel_response(scope, reel)
+
+
+def reader_open_stock(plugin, user, data):
+    from stock.models import StockLocation
+    from . import reels
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    stock_item_pk = data.get("stock_item")
+    if stock_item_pk in (None, ""):
+        raise ValidationError({"stock_item": "Choose a sealed stock item."})
+    loc_pk = data.get("location")
+    if loc_pk in (None, ""):
+        opened = StockLocation.objects.filter(pk__in=scope.opened_ids, structural=False).order_by("pathstring").first()
+        loc_pk = opened.pk if opened else None
+    if loc_pk is None:
+        raise ValidationError({"location": "Choose an opened location."})
+    rem = data.get("remaining")
+    reel = reels.open_reel(
+        scope, user,
+        stock_item=int(stock_item_pk),
+        location=int(loc_pk),
+        quantity=data.get("quantity"),
+        expected_quantity=data.get("expected_quantity"),
+        confirm_single=True,
+        code=data.get("code"),
+        remaining=rem if rem not in (None, "") else None,
+        source="pi_reader",
+    )
+    reel.refresh_from_db()
+    return _reader_reel_response(scope, reel, created_new=True)
+
+
+def reader_register_sealed(plugin, user, data):
+    from . import reels
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    stock_item_pk = data.get("stock_item")
+    if stock_item_pk in (None, ""):
+        raise ValidationError({"stock_item": "Choose a sealed stock item."})
+    loc_pk = data.get("location")
+    created = reels.register_reels(
+        scope, user,
+        stock_item=int(stock_item_pk),
+        expected_quantity=data.get("expected_quantity"),
+        confirm_single=True,
+        packages=[{"code": data.get("code"), "remaining": None}],
+        quantity=data.get("quantity"),
+        location=int(loc_pk) if loc_pk not in (None, "") else None,
+        source="pi_reader",
+        sealed=True,
+    )
+    reel = created[0]
+    reel.refresh_from_db()
+    return _reader_reel_response(scope, reel, created_new=True)
+
+
+def reader_alerts(plugin):
+    """Compact read-only Reel Alerts for portable readers: needs shelving + loaded & running low."""
+    from . import dashboard
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    index = dashboard.PartIndex(scope)
+    snapshot = dashboard.Snapshot(scope, index.parts.keys())
+    needs_shelving = []
+    loaded_low = []
+
+    for reel in snapshot.reels:
+        available = reel.stock_item_id in snapshot.in_stock_ids
+        placement = snapshot.printer[reel.pk]["placement"]
+        loc_status = dashboard.shelving(scope.layout, reel, reel.stock_item, placement, available)
+        readings = snapshot.readings[reel.pk]
+        latest = readings[-1] if readings else None
+        rem_pct = round(float(latest.fraction) * 100, 1) if latest is not None else None
+        is_low = snapshot.alert(reel) == "open" or (
+            rem_pct is not None and rem_pct <= scope.low_percent
+        )
+        hex_colour = snapshot.reel_colours.get(reel.part_pk) or ""
+        part_name = reel.stock_item.part.name if reel.stock_item else reel.part_name
+
+        if loc_status["needed"]:
+            needs_shelving.append({
+                "code": reel.code,
+                "kind": reel.kind,
+                "part_name": part_name,
+                "hex": hex_colour,
+                "location": reel.stock_item.location.name if (reel.stock_item and reel.stock_item.location) else reel.location_name,
+                "home_shelf": (loc_status.get("home") or {}).get("name") or "",
+                "unloaded_since": loc_status.get("unloaded_since"),
+                "remaining_percent": rem_pct,
+                "remaining_source": latest.source if latest is not None else "",
+                "low": bool(is_low),
+            })
+
+        if placement is not None and is_low:
+            loaded_low.append({
+                "code": reel.code,
+                "kind": reel.kind,
+                "part_name": part_name,
+                "hex": hex_colour,
+                "remaining_percent": rem_pct,
+                "remaining_source": latest.source if latest is not None else "",
+                "low_percent": scope.low_percent,
+                "retire_percent": scope.remaining_thresholds.get("retire_percent", 0),
+                "slot_label": placement.get("label") or "",
+                "seen": bool(placement.get("seen")),
+                "printer": placement.get("printer") or "",
+            })
+
+    needs_shelving.sort(key=lambda r: (r["unloaded_since"] or "", r["code"]))
+    loaded_low.sort(key=lambda r: (r["remaining_percent"] if r["remaining_percent"] is not None else 101.0, r["code"]))
+    unique_codes = {r["code"] for r in needs_shelving} | {r["code"] for r in loaded_low}
+    return {
+        "needs_shelving": needs_shelving,
+        "loaded_low": loaded_low,
+        "low_percent": scope.low_percent,
+        "counts": {
+            "needs_shelving": len(needs_shelving),
+            "loaded_low": len(loaded_low),
+            "total": len(unique_codes),
+        },
+        "fetched_at": stamp(timezone.now()),
+    }
 
 
 def reader_lookup(plugin, data):
@@ -1728,7 +2133,13 @@ def reader_lookup(plugin, data):
         if reel is None:
             return {"match_state": "not_found", "reel": None, "suggestions": [], "thumbnail_part_pk": None, "mismatch": None}
         payload, thumb_pk, mismatch = _format_reader_reel(scope, reel, material, sub_brand, colors)
-        return {"match_state": "code", "reel": payload, "suggestions": [], "thumbnail_part_pk": thumb_pk, "mismatch": mismatch}
+        if reel.status == FilamentReel.Status.RETIRED:
+            state = "retired_tag"
+        elif reel.status == FilamentReel.Status.VOIDED:
+            state = "voided_tag"
+        else:
+            state = "code"
+        return {"match_state": state, "reel": payload, "suggestions": [], "thumbnail_part_pk": thumb_pk, "mismatch": mismatch}
 
     # 2. Active tag link: prefer bambu-uuid over bambu-tag
     identities = []

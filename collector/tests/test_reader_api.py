@@ -27,9 +27,9 @@ class FakeApi:
 
     def reader_lookup(self, payload):
         self.calls += 1
-        if payload.get("tray_uuid") == "AABBCCDD":
+        if payload.get("tray_uuid") == "AABBCCDD" or payload.get("code") == "M2SX":
             return {
-                "match_state": "linked",
+                "match_state": "code" if payload.get("code") else "linked",
                 "thumbnail_part_pk": 142,
                 "mismatch": None,
                 "reel": {
@@ -37,20 +37,38 @@ class FakeApi:
                     "status": "active",
                     "status_label": "Active",
                     "kind": "spool",
+                    "origin": "Opened",
                     "sealed": False,
                     "opened_at": "2026-11-01T10:00:00Z",
+                    "registered_at": "2026-11-01T09:55:00Z",
+                    "registered_by": "grant",
                     "registered_quantity": "1",
                     "unit": "kg",
                     "location": "Opened / Rack A",
+                    "sealed_from": {"pk": 10, "name": "Storage / Sealed"},
+                    "stock": {"pk": 55, "part": 142, "quantity": "1", "location": "Opened / Rack A", "location_pk": 12, "in_stock": True, "allocated": False},
+                    "reading_mode": "percent",
                     "part": {"pk": 142, "name": "Bambu Lab PLA Basic Green"},
                     "filament": {"brand": "Bambu Lab", "type": "PLA Basic", "colour": "Green", "code": "10501", "hex": "#00AE42"},
-                    "latest_reading": {"percent": "68.0", "source": "printer", "observed_at": "2026-12-27T12:00:00Z"},
+                    "latest_reading": {"percent": "68.0", "mode": "percent", "value": "68", "source": "printer", "observed_at": "2026-12-27T12:00:00Z", "recorded_by": "printer", "slot": "X1C › AMS 1 slot 2"},
                     "remaining_thresholds": {"low_percent": 20, "retire_percent": 0},
                     "alert": "none",
-                    "shelving": {"needed": False, "home": {"name": "Rack A"}},
-                    "printer": {"placement": {"label": "X1C › AMS 1 slot 2", "seen": True, "source": "rfid", "printer": "X1C"}},
+                    "shelving": {"needed": False, "role": "slot", "slot_mismatch": False, "home": {"name": "Rack A"}},
+                    "printer": {
+                        "placement": {"slot": 4, "label": "X1C › AMS 1 slot 2", "seen": True, "source": "rfid", "printer": "X1C"},
+                        "tags": [{"namespace": "bambu-uuid", "identifier": "AABBCCDD", "linked_at": "2026-11-01T10:05:00Z", "linked_by": "grant"}],
+                        "auto_remaining": {"reel_excluded": False, "part_excluded": False},
+                    },
                     "exceptions": [],
-                    "events": [{"action": "opened", "label": "Opened", "at": "2026-11-01T10:00:00Z", "by": "grant", "reason": ""}],
+                    "retirements": [],
+                    "events": [{"action": "opened", "label": "Opened", "at": "2026-11-01T10:00:00Z", "by": "grant", "source": "ui", "reason": ""}],
+                    "group": {
+                        "head": {"pk": 140, "name": "PLA Basic Green", "IPN": "BBL-PLA-10501", "variants": 2},
+                        "open_reels": [{"code": "M2SX", "remaining_percent": 68.0}],
+                        "sealed_reels": [{"code": "K7P2", "location": "Storage / Sealed"}],
+                        "buckets": [],
+                        "variants": [],
+                    },
                 },
                 "suggestions": [],
             }
@@ -79,6 +97,48 @@ class FakeApi:
         if part_pk == 142:
             return "image/png", b"\x89PNGfake"
         raise ApiError(404, "missing")
+
+    def reader_alerts(self):
+        return {
+            "needs_shelving": [{"code": "8AG3", "part_name": "PETG HF Orange", "hex": "#FD7E14", "location": "Unloaded", "home_shelf": "Drybox B"}],
+            "loaded_low": [{"code": "M2SX", "part_name": "PLA Basic Green", "hex": "#00AE42", "remaining_percent": 14.0, "slot_label": "X1C › AMS 1 slot 2", "seen": True}],
+            "low_percent": 20,
+            "counts": {"needs_shelving": 1, "loaded_low": 1, "total": 2},
+            "fetched_at": "2026-12-28T00:30:00Z",
+        }
+
+    def reader_locations(self):
+        return {
+            "opened": [{"pk": 20, "name": "Opened / Workshop"}],
+            "sealed": [{"pk": 10, "name": "Storage / Sealed"}],
+            "shelves": [{"pk": 12, "name": "Rack A / Shelf 2"}],
+        }
+
+    def reader_action(self, subpath, payload):
+        self.last_action = (subpath, payload)
+        if subpath == "reels/M2SX/retire/" and payload.get("reason") == "bad":
+            raise ApiError(409, "conflict")
+        return {
+            "match_state": "code",
+            "created_new": subpath in ("reels/open/", "reels/register/"),
+            "reel": {
+                "code": "K7P2" if subpath in ("reels/open/", "reels/register/") else "M2SX",
+                "status": "retired" if subpath.endswith("/retire/") else "active",
+                "kind": "spool",
+                "sealed": subpath == "reels/register/",
+                "registered_quantity": "1",
+                "unit": "kg",
+                "location": "Opened / Workshop",
+                "part": {"pk": 142, "name": "Bambu Lab PLA Basic Green"},
+                "filament": {"brand": "Bambu Lab", "type": "PLA Basic", "colour": "Green", "code": "10501", "hex": "#00AE42"},
+                "latest_reading": {"percent": str(payload.get("percent", "50.0")), "source": "dashboard"},
+                "stock": {"pk": 555, "part": 142, "quantity": "1", "location": "Opened / Workshop", "location_pk": 20, "in_stock": True, "allocated": False},
+                "shelving": {"needed": False},
+                "printer": {"tags": [], "placement": None},
+                "exceptions": [],
+                "events": [],
+            },
+        }
 
 
 class FakeCollector:
@@ -243,6 +303,139 @@ class ReaderAPITests(unittest.TestCase):
         # Missing thumbnail -> 404
         status, _, _ = self._req("GET", "/api/v1/thumbnails/999", token=token, reader_id=rid)
         self.assertEqual(status, 404)
+
+    def test_reel_lookup_by_get_endpoint_and_enriched_fields(self):
+        row, token = self.registry.create_preissued("Workshop Pi", "pi-workshop-2")
+        rid = row["reader_id"]
+
+        status, res, _ = self._req("GET", "/api/v1/reels/m2sx", token=token, reader_id=rid)
+        self.assertEqual(status, 200)
+        self.assertEqual(res["state"], "linked")
+        self.assertEqual(res["reel"]["code"], "M2SX")
+        self.assertEqual(res["reel"]["origin"], "Opened")
+        self.assertEqual(res["reel"]["sealed_from"]["name"], "Storage / Sealed")
+        self.assertEqual(res["reel"]["stock"]["pk"], 55)
+        self.assertEqual(len(res["reel"]["tags"]), 1)
+        self.assertEqual(res["events"][0]["source"], "ui")
+        self.assertEqual(len(res["group"]["open_reels"]), 1)
+        self.assertEqual(res["group"]["sealed_reels"][0]["code"], "K7P2")
+
+        # Invalid reel ID fails cleanly
+        status, _, _ = self._req("GET", "/api/v1/reels/INVALID", token=token, reader_id=rid)
+        self.assertEqual(status, 404)
+
+        # Barcode field alias works via POST /api/v1/scan
+        status, res_bc, _ = self._req("POST", "/api/v1/scan", {"barcode": "M2SX", "force_refresh": True}, token=token, reader_id=rid)
+        self.assertEqual(status, 200)
+        self.assertEqual(res_bc["reel"]["code"], "M2SX")
+        self.assertFalse(res_bc["cached"])
+
+        # Reel alerts proxy endpoint + caching
+        status, alerts, _ = self._req("GET", "/api/v1/alerts", token=token, reader_id=rid)
+        self.assertEqual(status, 200)
+        self.assertEqual(alerts["counts"]["total"], 2)
+        self.assertEqual(alerts["needs_shelving"][0]["code"], "8AG3")
+        self.assertEqual(alerts["loaded_low"][0]["code"], "M2SX")
+        self.assertFalse(alerts["cached"])
+        status, alerts2, _ = self._req("GET", "/api/v1/alerts", token=token, reader_id=rid)
+        self.assertEqual(status, 200)
+        self.assertTrue(alerts2["cached"])
+
+    def test_locations_and_reel_write_actions_evict_cache(self):
+        row, token = self.registry.create_preissued("Workshop Pi", "pi-workshop-3")
+        rid = row["reader_id"]
+
+        st, locs, _ = self._req("GET", "/api/v1/meta/locations", token=token, reader_id=rid)
+        self.assertEqual(st, 200)
+        self.assertEqual(locs["opened"][0]["pk"], 20)
+        self.assertEqual(locs["shelves"][0]["pk"], 12)
+
+        # Warm alerts cache
+        st, alerts_a, _ = self._req("GET", "/api/v1/alerts", token=token, reader_id=rid)
+        self.assertFalse(alerts_a["cached"])
+        st, alerts_b, _ = self._req("GET", "/api/v1/alerts", token=token, reader_id=rid)
+        self.assertTrue(alerts_b["cached"])
+
+        # Remaining update evicts cache
+        st, rem, _ = self._req("POST", "/api/v1/reels/M2SX/remaining", {"percent": 42}, token=token, reader_id=rid)
+        self.assertEqual(st, 200)
+        self.assertEqual(rem["reel"]["remaining_percent"], 42.0)
+        st, alerts_c, _ = self._req("GET", "/api/v1/alerts", token=token, reader_id=rid)
+        self.assertFalse(alerts_c["cached"])
+
+        # Conflict passes through as 409
+        st, _, _ = self._req("POST", "/api/v1/reels/M2SX/retire", {"reason": "bad"}, token=token, reader_id=rid)
+        self.assertEqual(st, 409)
+
+        # Unretire forwards to reels/<CODE>/unretire/ and restores active status
+        st, unret, _ = self._req(
+            "POST", "/api/v1/reels/M2SX/unretire",
+            {"retirement_id": 7, "reason": "Retired by mistake"},
+            token=token, reader_id=rid,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(self.collector.api.last_action, ("reels/M2SX/unretire/", {"retirement_id": 7, "reason": "Retired by mistake"}))
+        self.assertEqual(unret["reel"]["status"], "active")
+
+        # Retired reel status always compiles to state="retired" even if match_state="code"
+        st, ret_ok, _ = self._req("POST", "/api/v1/reels/M2SX/retire", {"reason": "consumed"}, token=token, reader_id=rid)
+        self.assertEqual(st, 200)
+        self.assertEqual(ret_ok["state"], "retired")
+        self.assertEqual(ret_ok["reel"]["status"], "retired")
+
+        # Open & register return 201 + created_new flag
+        st, opened, _ = self._req("POST", "/api/v1/reels/open", {"stock_item": 100, "location": 20, "quantity": "1", "expected_quantity": "3"}, token=token, reader_id=rid)
+        self.assertEqual(st, 201)
+        self.assertTrue(opened["created_new"])
+        self.assertEqual(opened["reel"]["code"], "K7P2")
+        self.assertEqual(opened["reel"]["stock"]["pk"], 555)
+
+        st, reg, _ = self._req("POST", "/api/v1/reels/register", {"stock_item": 100, "quantity": "1", "expected_quantity": "2"}, token=token, reader_id=rid)
+        self.assertEqual(st, 201)
+        self.assertTrue(reg["created_new"])
+        self.assertTrue(reg["reel"]["sealed"])
+
+    def test_sse_events_push_reel_updates(self):
+        from bambu_collector.reader_api import EventHub
+
+        hub = EventHub()
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(self.collector, self.registry, event_hub=hub),
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            row, token = self.registry.create_preissued("SSE Pi", "pi-sse-1")
+            rid = row["reader_id"]
+            received = []
+
+            def listener():
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/v1/events",
+                    headers={"Authorization": f"Bearer {token}", "X-Reader-Id": rid},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    while True:
+                        line = resp.readline().decode("utf-8")
+                        if not line:
+                            break
+                        received.append(line.strip())
+                        if line.startswith("data: "):
+                            break
+
+            t = threading.Thread(target=listener, daemon=True)
+            t.start()
+            threading.Event().wait(0.15)
+            hub.publish("printer_updated", {"printer": "X1C"})
+            t.join(timeout=3.0)
+            self.assertTrue(any(line == "event: printer_updated" for line in received), received)
+            self.assertTrue(any('"printer": "X1C"' in line for line in received), received)
+        finally:
+            hub.close()
+            server.shutdown()
+            server.server_close()
 
     def test_registry_approve_code_guard_rename_and_preissued_hash(self):
         import hashlib

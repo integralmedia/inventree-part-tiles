@@ -16,7 +16,7 @@ from .discovery import Discovery
 from .keys import CollectorKey
 from .outbox import Outbox
 from .printer import PrinterLink
-from .reader_api import serve_reader_api
+from .reader_api import EventHub, serve_reader_api
 from .readers import ReaderRegistry
 
 log = logging.getLogger("bambu_collector")
@@ -51,6 +51,7 @@ class Collector:
                              verify=os.environ.get("INVENTREE_VERIFY_TLS", "true").lower() != "false")
         self.outbox = Outbox(os.path.join(data, "outbox.sqlite"))
         self.readers = ReaderRegistry(os.path.join(data, "readers.sqlite"))
+        self.event_hub = EventHub()
         self.links = {}
         self.etag = None
         self.key_status = "unknown"
@@ -69,6 +70,8 @@ class Collector:
         self.command_lock = threading.Lock()
         self.command_results = []
         self.executed_command_ids = deque(maxlen=200)
+        self._last_tray_sigs = {}
+        self._last_printer_push_at = {}
 
     def request_heartbeat(self):
         self.force_heartbeat.set()
@@ -77,6 +80,7 @@ class Collector:
     def stop(self):
         self.stopping.set()
         self.wake_event.set()
+        self.event_hub.close()
 
     # ── Enrollment and config ───────────────────────────────────────────
 
@@ -158,6 +162,50 @@ class Collector:
                     return
                 log.error("InvenTree rejected a snapshot for %s, dropping it: %s", item["printer"], error)
             self.outbox.done(item["printer"], item["observed_at"])
+            self._maybe_publish_printer_update(item["printer"], item["payload"])
+
+    @staticmethod
+    def _tray_signature(snapshot):
+        """Compact fingerprint of filament/AMS slot state only (ignores temps/progress noise)."""
+        if not isinstance(snapshot, dict):
+            return ()
+        units = snapshot.get("ams") or []
+        sigs = []
+        for unit in units:
+            if not isinstance(unit, dict):
+                continue
+            uid = unit.get("id")
+            for tray in (unit.get("trays") or []):
+                if not isinstance(tray, dict):
+                    continue
+                sigs.append((
+                    uid,
+                    tray.get("id"),
+                    tray.get("present"),
+                    tray.get("tag_uid") or tray.get("tray_uuid") or "",
+                    tray.get("remain"),
+                    tray.get("color") or "",
+                    tray.get("tray_type") or "",
+                ))
+        ext = snapshot.get("external") or snapshot.get("vt_tray")
+        if isinstance(ext, dict):
+            sigs.append(("ext", ext.get("present"), ext.get("tag_uid") or ext.get("tray_uuid") or "", ext.get("remain"), ext.get("color") or ""))
+        return tuple(sigs)
+
+    def _maybe_publish_printer_update(self, printer_serial, payload):
+        sig = self._tray_signature(payload)
+        prev = self._last_tray_sigs.get(printer_serial)
+        now = time.monotonic()
+        if prev == sig:
+            return
+        self._last_tray_sigs[printer_serial] = sig
+        if prev is None:
+            return
+        # Throttle pushes per printer to at most once every 5s so bursts don't flood readers.
+        if (now - self._last_printer_push_at.get(printer_serial, 0.0)) < 5.0:
+            return
+        self._last_printer_push_at[printer_serial] = now
+        self.event_hub.publish("printer_updated", {"printer": printer_serial})
 
     def execute_command(self, cmd):
         cmd_id = cmd.get("id")

@@ -582,7 +582,10 @@ function fdReelPill(reel, { size = '', onClick, action = 'Show', within } = {}) 
   const pill = within
     ? fdEl('span', `fd-code ${size}`.trim(), code)
     : fdButton(code, null, { variant: `fd-code ${size}`.trim(), aria: `${onClick ? action : 'Summarize'} reel ${code}` });
-  if (reel.sealed && reel.status !== 'retired' && reel.status !== 'voided') {
+  if (reel.status === 'retired' || reel.status === 'voided') {
+    pill.classList.add('fd-code-retired');
+    if (!within) pill.setAttribute('aria-label', `${pill.getAttribute('aria-label')} (${reel.status})`);
+  } else if (reel.sealed) {
     pill.classList.add('fd-code-sealed');
     pill.prepend(fdIcon('lock', 12));
     if (!within) pill.setAttribute('aria-label', `${pill.getAttribute('aria-label')} (sealed)`);
@@ -4389,18 +4392,20 @@ class FilamentDashboard {
       hex: reel.hex || reel.filament?.hex,
       sealed: Boolean(reel.sealed && reel.status !== 'retired' && reel.status !== 'voided'),
     }));
-    modal.setTitle('Reel details', reel.part.name);
+    const isClosed = reel.status === 'retired' || reel.status === 'voided';
+    modal.setTitle(isClosed ? `Reel details \u00b7 ${reel.status.toUpperCase()}` : 'Reel details', reel.part.name);
     this.renderReelDetails(reel, modal);
   }
 
   renderReelDetails(reel, modal) {
     const body = fdEl('div', 'fd-reel-details');
-    const hero = fdEl('div', 'fd-hero');
+    const isClosed = reel.status === 'retired' || reel.status === 'voided';
+    const hero = fdEl('div', isClosed ? 'fd-hero fd-hero-retired' : 'fd-hero');
     hero.appendChild(fdReelPill(reel, { size: 'fd-code-lg' }));
     const heroInfo = fdEl('div', 'fd-hero-info');
     const status = fdEl('div', 'fd-pills fd-pills-left');
-    const statusTone = { active: 'fd-badge-green', retired: 'fd-badge-variant', voided: 'fd-badge-red' }[reel.status] || 'fd-badge-variant';
-    status.appendChild(fdBadge(reel.status_label, statusTone));
+    const statusTone = { active: 'fd-badge-green', retired: 'fd-badge-red', voided: 'fd-badge-red' }[reel.status] || 'fd-badge-variant';
+    status.appendChild(fdBadge(isClosed ? reel.status_label.toUpperCase() : reel.status_label, statusTone));
     status.appendChild(fdBadge(fdKindLabel(reel.kind), reel.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
     if (reel.status === 'active') status.appendChild(fdBadge(reel.sealed ? 'Sealed' : 'Opened', reel.sealed ? 'fd-badge-green' : 'fd-badge-variant', fdPackageText(reel)));
     if (reel.alert === 'open') status.appendChild(fdBadge('Almost empty', 'fd-badge-yellow'));
@@ -4410,6 +4415,26 @@ class FilamentDashboard {
     hero.appendChild(heroInfo);
     hero.appendChild(fdButton('Copy ID', event => fdCopy(reel.code, event.currentTarget), { variant: 'fd-btn-subtle fd-btn-sm' }));
     body.appendChild(hero);
+
+    if (isClosed) {
+      const banner = fdEl('div', 'fd-alert fd-alert-red fd-retired-banner');
+      banner.setAttribute('role', 'status');
+      banner.appendChild(fdEl('strong', '', reel.status === 'voided'
+        ? 'VOIDED REEL \u2014 Registration cancelled'
+        : 'RETIRED REEL \u2014 Removed from active inventory'));
+      const latest = (reel.retirements || []).find(record => !record.reversal);
+      if (reel.status === 'retired' && latest) {
+        const parts = [
+          latest.reason_label || latest.reason,
+          fdQty(latest.quantity, reel.unit_bucket),
+          latest.retired_at ? fdDate(latest.retired_at, true) : '',
+          latest.retired_by ? `by ${latest.retired_by}` : '',
+        ].filter(Boolean);
+        banner.appendChild(fdEl('div', '', parts.join(' \u00b7 ')));
+        if (latest.note) banner.appendChild(fdEl('div', 'fd-dim', latest.note));
+      }
+      body.appendChild(banner);
+    }
 
     if (reel.exceptions.length) {
       const alert = fdEl('div', 'fd-alert fd-alert-orange');
@@ -6876,6 +6901,12 @@ function fdInjectStyles() {
     .fd-btn.fd-code-xl { font-size: 2.6rem; padding: 12px 22px 12px 30px; letter-spacing: 0.22em; }
     .fd-code.fd-code-sealed, .fd-btn.fd-code.fd-code-sealed { background: var(--mantine-color-green-light); color: var(--mantine-color-green-light-color);
       border: 1px dashed var(--mantine-color-green-outline); gap: 4px; padding-left: 8px; }
+    .fd-code.fd-code-retired, .fd-btn.fd-code.fd-code-retired { background: var(--mantine-color-red-light); color: var(--mantine-color-red-text);
+      border: 1.5px solid var(--mantine-color-red-filled); text-decoration: line-through; text-decoration-thickness: 2px; }
+    .fd-hero-retired { border: 1.5px solid var(--mantine-color-red-filled); border-radius: 10px; padding: 10px 12px;
+      background: color-mix(in srgb, var(--mantine-color-red-light) 45%, transparent); }
+    .fd-retired-banner { border: 1.5px solid var(--mantine-color-red-filled); font-weight: 500; }
+    .fd-retired-banner strong { font-size: 0.92rem; letter-spacing: 0.03em; }
     .fd-btn.fd-code.fd-code-sealed:hover, .fd-btn.fd-code.fd-code-sealed:focus-visible, .fd-code.fd-code-sealed[aria-describedby] {
       box-shadow: 0 0 0 2px var(--mantine-color-green-light); }
     .fd-code-sealed .fd-icon { display: inline-flex; }

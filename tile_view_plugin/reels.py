@@ -621,6 +621,12 @@ def _retire_without_stock(reel, item, user, reason, note, source):
         stock_item_pk=reel.stock_item_pk, location_pk=reel.location_pk, location_name=reel.location_name,
         stock_deleted=item is None,
     )
+    from .models import Slot
+    from .printers import clear_placement
+
+    for slot in Slot.objects.select_for_update().filter(reel=reel):
+        clear_placement(slot)
+        slot.save()
     before = reel_snapshot(reel)
     reel.status = FilamentReel.Status.RETIRED
     reel.save()
@@ -668,6 +674,12 @@ def retire_reel(scope, user, *, code, reason, expected_quantity, expected_locati
         part_name=item.part.full_name[:250], stock_item=live, stock_item_pk=item_pk,
         location_pk=location_pk, location_name=location_name(item.location), stock_deleted=live is None,
     )
+    from .models import Slot
+    from .printers import clear_placement
+
+    for slot in Slot.objects.select_for_update().filter(reel=reel):
+        clear_placement(slot)
+        slot.save()
     before = reel_snapshot(reel)
     reel.status = FilamentReel.Status.RETIRED
     if live is None:
@@ -726,7 +738,7 @@ def void_reel(scope, user, *, code, reason):
 
 
 @transaction.atomic
-def reverse_retirement(scope, user, *, retirement, reason, location=None):
+def reverse_retirement(scope, user, *, retirement, reason, location=None, source="dashboard"):
     """Staff correction: restore the exact removed stock and reactivate the same reel ID."""
     from part.models import Part
 
@@ -742,16 +754,28 @@ def reverse_retirement(scope, user, *, retirement, reason, location=None):
         raise ReelConflict("Only the latest retirement of a retired reel can be reversed.")
 
     notes = f"Reversed retirement of filament reel {reel.code}: {reason}"
+    printer_ids = scope.layout.printer_ids
     item = lock_item(record.stock_item_id)
     if item is not None:
         if item.part_id != record.part_pk or (item.part.units or "") != record.unit:
             raise ReelConflict("The original stock item changed part or unit. Restore it manually instead.")
         if item.quantity != 0:
             raise ReelConflict("The original stock item already has stock. It may have been restored separately.")
-        if item.serialized or item.location_id is None or scope.is_opened(item.location_id) == reel.sealed:
-            raise ReelConflict("The original stock item is no longer in a location that fits this reel." if reel.sealed
-                               else "The original stock item is no longer in the opened filament location.")
+        if item.serialized:
+            raise ReelConflict("The original stock item is serialized. Restore it manually instead.")
         _check_no_active_reel(item)
+        if location not in (None, ""):
+            destination = StockLocation.objects.filter(pk=location).first()
+            if destination is None or destination.structural:
+                raise ValidationError({"location": "Choose a valid non-structural location."})
+            if destination.pk in printer_ids:
+                raise ValidationError({"location": "Cannot un-retire a reel into a printer slot location. Choose a shelf or storage location."})
+            if item.location_id != destination.pk:
+                with plugin_operation():
+                    if not item.move(destination, notes, user):
+                        raise ReelConflict("InvenTree did not move the stock to the chosen location.")
+        elif item.location_id is None:
+            raise ReelConflict("The original stock item has no location. Choose a shelf or storage location.")
         if not item.add_stock(record.quantity, user, notes=notes):
             raise ReelConflict("InvenTree did not restore the stock.")
         replacement = False
@@ -761,10 +785,12 @@ def reverse_retirement(scope, user, *, retirement, reason, location=None):
             raise ReelConflict("The original part no longer exists in the filament category.")
         if (part.units or "") != record.unit:
             raise ReelConflict("The part's unit changed since retirement. Restore it manually instead.")
-        destination = StockLocation.objects.filter(pk=location or record.location_pk).first()
-        if destination is None or destination.structural or scope.is_opened(destination.pk) == reel.sealed:
-            raise ValidationError({"location": "Choose a non-structural location outside the opened filament location." if reel.sealed
-                                   else "Choose a non-structural location inside the opened filament location."})
+        dest_pk = location if location not in (None, "") else record.location_pk
+        destination = StockLocation.objects.filter(pk=dest_pk).first()
+        if destination is None or destination.structural:
+            raise ValidationError({"location": "Choose a valid non-structural location."})
+        if destination.pk in printer_ids:
+            raise ValidationError({"location": "Cannot un-retire a reel into a printer slot location. Choose a shelf or storage location."})
         item = StockItem(part=part, location=destination, quantity=record.quantity)
         item.save(user=user, notes=notes)
         replacement = True
@@ -783,13 +809,21 @@ def reverse_retirement(scope, user, *, retirement, reason, location=None):
     reel.stock_item_pk = item.pk
     reel.location_pk = item.location_id
     reel.location_name = location_name(item.location)
+    # Keep opened/sealed state consistent with the restored location (outside opened tree = sealed).
+    if item.location_id is not None and item.location_id not in printer_ids:
+        if scope.is_opened(item.location_id):
+            if reel.opened_at is None:
+                reel.opened_at = timezone.now()
+        else:
+            reel.opened_at = None
     reel.save()
-    record_event(reel, ReelEvent.Action.REVERSED, user, reason=reason, before=before,
+    record_event(reel, ReelEvent.Action.REVERSED, user, source=source, reason=reason, before=before,
                  after=reel_snapshot(reel) | {"retirement": record.pk, "replacement": replacement})
     from .locations import to_unloaded
 
     # Stock restored into a printer slot location the reel is no longer in waits to be shelved.
-    to_unloaded(scope.layout, reel, user=user, reason="Retirement reversed; not in a printer slot")
+    if item.location_id in printer_ids:
+        to_unloaded(scope.layout, reel, user=user, reason="Retirement reversed; not in a printer slot")
     reel.refresh_from_db()
     return reel
 

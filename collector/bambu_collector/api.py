@@ -78,6 +78,15 @@ class InvenTree:
     def reader_lookup(self, payload):
         return self.request("POST", "reader/lookup/", payload)[1]
 
+    def reader_alerts(self):
+        return self.request("GET", "reader/alerts/")[1]
+
+    def reader_locations(self):
+        return self.request("GET", "reader/locations/")[1]
+
+    def reader_action(self, subpath, payload):
+        return self.request("POST", f"reader/{subpath.lstrip('/')}", payload)[1]
+
     def reader_thumbnail(self, part_pk):
         request = urllib.request.Request(f"{self.url}{BASE}reader/thumbnail/{int(part_pk)}/", method="GET")
         request.add_header("Authorization", f"Token {self.token}")

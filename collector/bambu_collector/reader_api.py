@@ -30,6 +30,8 @@ REGISTER_RATE_LIMIT = 15
 REGISTER_WINDOW_S = 60.0
 
 THUMB_PATH_RE = re.compile(r"^/api/v1/thumbnails/(\d+)$")
+REEL_PATH_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})$", re.IGNORECASE)
+REEL_ACTION_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})/(remaining|retire|unretire|shelve|open-sealed)$", re.IGNORECASE)
 HEX_RE = re.compile(r"^[0-9A-F]{4,64}$")
 CODE_RE = re.compile(r"^[A-HJ-NP-Z2-9]{4}$")
 
@@ -95,6 +97,10 @@ class ScanCache:
             while len(self.entries) > self.max_items:
                 self.entries.popitem(last=False)
 
+    def clear(self):
+        with self.lock:
+            self.entries.clear()
+
 
 class ThumbnailCache:
     def __init__(self, max_items=THUMB_CACHE_MAX_ITEMS, max_bytes=THUMB_CACHE_MAX_BYTES):
@@ -152,7 +158,7 @@ def normalize_scan_request(data):
         raise ValueError("Request body must be a JSON object.")
     tray_uuid = _clean_hex(data.get("tray_uuid"), 64)
     tag_uid = _clean_hex(data.get("tag_uid"), 32)
-    raw_code = str(data.get("code") or "").strip().upper()
+    raw_code = str(data.get("code") or data.get("barcode") or "").strip().upper()
     code = raw_code if CODE_RE.match(raw_code) else ""
     if raw_code and not code:
         raise ValueError("code must be a 4-character reel ID.")
@@ -203,6 +209,8 @@ def _compile_scan_response(upstream_data, tag_out, *, cached=False):
     state_map = {
         "linked": "linked",
         "code": "linked",
+        "retired": "retired",
+        "voided": "retired",
         "retired_tag": "retired",
         "voided_tag": "retired",
         "unlinked": "unlinked",
@@ -210,16 +218,23 @@ def _compile_scan_response(upstream_data, tag_out, *, cached=False):
     }
     state = state_map.get(match_state, match_state)
     reel_raw = upstream_data.get("reel")
+    if isinstance(reel_raw, dict) and str(reel_raw.get("status") or "").lower() in ("retired", "voided"):
+        state = "retired"
     reel_out = None
     filament_out = None
     events_out = []
+    retirements_out = []
+    group_out = None
 
     if isinstance(reel_raw, dict):
         reading = reel_raw.get("latest_reading") or {}
         printer_info = reel_raw.get("printer") or {}
         placement = printer_info.get("placement")
+        auto_rem = printer_info.get("auto_remaining") or {}
         shelving = reel_raw.get("shelving") or {}
         thresholds = reel_raw.get("remaining_thresholds") or {}
+        stock = reel_raw.get("stock")
+        sealed_from = reel_raw.get("sealed_from")
         raw_percent = reading.get("percent")
         try:
             remaining_pct = float(raw_percent) if raw_percent is not None else None
@@ -230,25 +245,67 @@ def _compile_scan_response(upstream_data, tag_out, *, cached=False):
             "status": reel_raw.get("status"),
             "status_label": reel_raw.get("status_label"),
             "kind": reel_raw.get("kind"),
+            "origin": reel_raw.get("origin") or "",
             "sealed": bool(reel_raw.get("sealed")),
             "opened_at": reel_raw.get("opened_at"),
+            "registered_at": reel_raw.get("registered_at"),
+            "registered_by": reel_raw.get("registered_by") or "",
             "registered_quantity": reel_raw.get("registered_quantity"),
             "unit": reel_raw.get("unit") or "",
             "location": reel_raw.get("location") or "",
+            "sealed_from": {
+                "pk": sealed_from.get("pk"),
+                "name": sealed_from.get("name") or "",
+            } if isinstance(sealed_from, dict) else None,
+            "stock": {
+                "pk": stock.get("pk"),
+                "part": stock.get("part"),
+                "quantity": stock.get("quantity"),
+                "location": stock.get("location") or "",
+                "location_pk": stock.get("location_pk"),
+                "in_stock": bool(stock.get("in_stock")),
+                "allocated": bool(stock.get("allocated")),
+            } if isinstance(stock, dict) else None,
+            "reading_mode": reel_raw.get("reading_mode") or "",
             "remaining_percent": remaining_pct,
             "remaining_source": reading.get("source") or "",
+            "remaining_mode": reading.get("mode") or "",
+            "remaining_value": reading.get("value"),
             "remaining_at": reading.get("observed_at") or reading.get("recorded_at"),
+            "remaining_recorded_at": reading.get("recorded_at"),
+            "remaining_recorded_by": reading.get("recorded_by") or "",
+            "remaining_slot": reading.get("slot") or "",
             "low_percent": thresholds.get("low_percent", 20),
             "retire_percent": thresholds.get("retire_percent", 0),
             "alert": reel_raw.get("alert") or "none",
+            "auto_remaining": {
+                "reel_excluded": bool(auto_rem.get("reel_excluded")),
+                "part_excluded": bool(auto_rem.get("part_excluded")),
+            },
             "shelving_needed": bool(shelving.get("needed")),
+            "shelving_role": shelving.get("role") or "",
+            "unloaded_since": shelving.get("unloaded_since"),
+            "slot_mismatch": bool(shelving.get("slot_mismatch")),
             "home_shelf": (shelving.get("home") or {}).get("name") if shelving.get("home") else None,
             "placement": {
+                "slot": placement.get("slot"),
                 "slot_label": placement.get("label"),
                 "seen": bool(placement.get("seen")),
                 "source": placement.get("source"),
                 "printer": placement.get("printer"),
+                "since": placement.get("since"),
+                "observed_at": placement.get("observed_at"),
             } if isinstance(placement, dict) else None,
+            "tags": [
+                {
+                    "namespace": t.get("namespace") or "",
+                    "identifier": t.get("identifier") or "",
+                    "linked_at": t.get("linked_at"),
+                    "linked_by": t.get("linked_by") or "",
+                }
+                for t in (printer_info.get("tags") or [])
+                if isinstance(t, dict)
+            ],
             "exceptions": [
                 {"code": exc.get("code"), "label": exc.get("label")}
                 for exc in (reel_raw.get("exceptions") or [])
@@ -274,16 +331,39 @@ def _compile_scan_response(upstream_data, tag_out, *, cached=False):
             "hex": fil.get("hex") or reel_raw.get("hex") or "",
             "thumbnail_url": f"/api/v1/thumbnails/{int(thumb_pk)}" if thumb_pk else None,
         }
+        retirements_out = [
+            {
+                "id": rec.get("id"),
+                "reason": rec.get("reason") or "",
+                "reason_label": rec.get("reason_label") or "",
+                "note": rec.get("note") or "",
+                "quantity": rec.get("quantity"),
+                "unit": rec.get("unit") or "",
+                "kind": rec.get("kind") or "",
+                "location": rec.get("location") or "",
+                "retired_at": rec.get("retired_at"),
+                "retired_by": rec.get("retired_by") or "",
+                "source": rec.get("source") or "",
+                "counts_as_usage": bool(rec.get("counts_as_usage")),
+                "stock_exists": bool(rec.get("stock_exists", True)),
+                "reversal": rec.get("reversal"),
+            }
+            for rec in (reel_raw.get("retirements") or [])[:20]
+            if isinstance(rec, dict)
+        ]
         events_out = [
             {
                 "action": ev.get("action"),
                 "label": ev.get("label"),
                 "at": ev.get("at"),
                 "by": ev.get("by") or "",
+                "source": ev.get("source") or "",
                 "reason": ev.get("reason") or "",
             }
-            for ev in (reel_raw.get("events") or [])[:10]
+            for ev in (reel_raw.get("events") or [])[:50]
         ]
+        if isinstance(reel_raw.get("group"), dict):
+            group_out = reel_raw["group"]
 
     suggestions_out = []
     for item in (upstream_data.get("suggestions") or [])[:3]:
@@ -316,7 +396,9 @@ def _compile_scan_response(upstream_data, tag_out, *, cached=False):
         "filament": filament_out,
         "tag": tag_out,
         "suggestions": suggestions_out,
+        "retirements": retirements_out,
         "events": events_out,
+        "group": group_out,
     }
 
 
@@ -335,10 +417,52 @@ def _reader_policy(collector):
     }
 
 
-def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate_limiter=None, on_reader_change=None):
+class EventHub:
+    """Thread-safe SSE broadcast hub using a monotonic ring buffer (no leaked per-client queues)."""
+
+    def __init__(self, max_events=64):
+        self._cond = threading.Condition()
+        self._events = deque(maxlen=max_events)
+        self._seq = 0
+        self._closed = False
+
+    def current_seq(self):
+        with self._cond:
+            return self._seq
+
+    def publish(self, event_type, data=None):
+        with self._cond:
+            if self._closed:
+                return 0
+            self._seq += 1
+            entry = (self._seq, str(event_type), dict(data or {}), _utc_now())
+            self._events.append(entry)
+            self._cond.notify_all()
+            return self._seq
+
+    def wait_since(self, last_seq, timeout=15.0):
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        with self._cond:
+            while not self._closed and self._seq <= last_seq:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return [], self._seq, self._closed
+                self._cond.wait(timeout=remaining)
+            items = [e for e in self._events if e[0] > last_seq]
+            return items, self._seq, self._closed
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate_limiter=None, on_reader_change=None, event_hub=None):
     scan_cache = scan_cache or ScanCache()
+    alerts_cache = ScanCache(ttl=10.0, max_items=4)
     thumb_cache = thumb_cache or ThumbnailCache()
     rate_limiter = rate_limiter or RateLimiter()
+    event_hub = event_hub or getattr(collector, "event_hub", None) or EventHub()
     if on_reader_change is None:
         on_reader_change = getattr(collector, "request_heartbeat", None)
 
@@ -401,6 +525,37 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
         def _path(self):
             return self.path.split("?", 1)[0].rstrip("/") or "/"
 
+        def _query(self):
+            from urllib.parse import parse_qs
+
+            if "?" not in self.path:
+                return {}
+            return parse_qs(self.path.split("?", 1)[1])
+
+        def _handle_lookup(self, upstream_req, tag_out, cache_key, *, skip_cache=False):
+            if collector.key_status != "approved":
+                self._send_json(503, {
+                    "error": "Collector key is not approved in InvenTree yet.",
+                    "code": "collector_not_approved",
+                })
+                return
+            if not skip_cache:
+                hit = scan_cache.get(cache_key)
+                if hit is not None:
+                    self._send_json(200, {**hit, "cached": True})
+                    return
+            started = time.monotonic()
+            try:
+                upstream_data = collector.api.reader_lookup(upstream_req)
+            except ApiError as error:
+                status = 503 if error.status in (0, 502, 503, 504) else 502
+                self._send_json(status, {"error": str(error), "code": "upstream_error"})
+                return
+            collector.last_inventree_latency_ms = int((time.monotonic() - started) * 1000)
+            compiled = _compile_scan_response(upstream_data or {}, tag_out, cached=False)
+            scan_cache.set(cache_key, compiled)
+            self._send_json(200, compiled)
+
         def do_GET(self):
             path = self._path()
             if path == "/api/v1/ping":
@@ -433,6 +588,120 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                     "printers_connected": printers_connected,
                     "timestamp": _utc_now(),
                 })
+                return
+
+            if path == "/api/v1/events":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                try:
+                    last_seq = int(self.headers.get("Last-Event-ID") or 0)
+                except ValueError:
+                    last_seq = 0
+                if last_seq <= 0:
+                    last_seq = event_hub.current_seq()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "keep-alive")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                try:
+                    self.wfile.write(f": connected seq={last_seq}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    while True:
+                        items, seq, closed = event_hub.wait_since(last_seq, timeout=15.0)
+                        if closed:
+                            break
+                        if not items:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            last_seq = max(last_seq, seq)
+                            continue
+                        for ev_seq, ev_type, ev_data, ev_at in items:
+                            payload = json.dumps({**ev_data, "type": ev_type, "changed_at": ev_at})
+                            chunk = f"id: {ev_seq}\nevent: {ev_type}\ndata: {payload}\n\n"
+                            self.wfile.write(chunk.encode("utf-8"))
+                            last_seq = ev_seq
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                return
+
+            if path == "/api/v1/meta/locations":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                try:
+                    data = collector.api.reader_locations() or {}
+                except ApiError as error:
+                    status = 503 if error.status in (0, 502, 503, 504) else 502
+                    self._send_json(status, {"error": str(error), "code": "upstream_error"})
+                    return
+                self._send_json(200, {
+                    "opened": list(data.get("opened") or []),
+                    "sealed": list(data.get("sealed") or []),
+                    "shelves": list(data.get("shelves") or []),
+                })
+                return
+
+            if path == "/api/v1/alerts":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {
+                        "error": "Collector key is not approved in InvenTree yet.",
+                        "code": "collector_not_approved",
+                    })
+                    return
+                qs = self._query()
+                skip_cache = qs.get("force_refresh", [""])[0].lower() in ("1", "true", "yes")
+                if not skip_cache:
+                    hit = alerts_cache.get("alerts")
+                    if hit is not None:
+                        self._send_json(200, {**hit, "cached": True})
+                        return
+                try:
+                    data = collector.api.reader_alerts() or {}
+                except ApiError as error:
+                    status = 503 if error.status in (0, 502, 503, 504) else 502
+                    self._send_json(status, {"error": str(error), "code": "upstream_error"})
+                    return
+                compiled = {
+                    "api_version": API_VERSION,
+                    "needs_shelving": list(data.get("needs_shelving") or []),
+                    "loaded_low": list(data.get("loaded_low") or []),
+                    "low_percent": data.get("low_percent", 20),
+                    "counts": data.get("counts") or {
+                        "needs_shelving": len(data.get("needs_shelving") or []),
+                        "loaded_low": len(data.get("loaded_low") or []),
+                        "total": len(data.get("needs_shelving") or []) + len(data.get("loaded_low") or []),
+                    },
+                    "fetched_at": data.get("fetched_at") or _utc_now(),
+                    "cached": False,
+                }
+                alerts_cache.set("alerts", compiled)
+                self._send_json(200, compiled)
+                return
+
+            reel_match = REEL_PATH_RE.match(path)
+            if reel_match:
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                code = reel_match.group(1).upper()
+                try:
+                    upstream_req, tag_out, cache_key = normalize_scan_request({"code": code})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc), "code": "invalid_code"})
+                    return
+                qs = self._query()
+                skip_cache = qs.get("force_refresh", [""])[0].lower() in ("1", "true", "yes")
+                self._handle_lookup(upstream_req, tag_out, cache_key, skip_cache=skip_cache)
                 return
 
             thumb_match = THUMB_PATH_RE.match(path)
@@ -469,6 +738,33 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                 return
 
             self._send_json(404, {"error": "Endpoint not found.", "code": "not_found"})
+
+        def _handle_reel_write(self, subpath, payload, *, default_status=200, origin_reader_id=""):
+            if collector.key_status != "approved":
+                self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                return
+            try:
+                upstream_data = collector.api.reader_action(subpath, payload) or {}
+            except ApiError as error:
+                if error.status in (400, 404, 409):
+                    self._send_json(error.status, {"error": str(error), "code": "action_error"})
+                else:
+                    status = 503 if error.status in (0, 502, 503, 504) else 502
+                    self._send_json(status, {"error": str(error), "code": "upstream_error"})
+                return
+            # Evict stale read caches immediately after any reel mutation.
+            scan_cache.clear()
+            alerts_cache.clear()
+            compiled = _compile_scan_response(upstream_data, {"decode_mode": "code"}, cached=False)
+            if upstream_data.get("created_new"):
+                compiled["created_new"] = True
+            reel_code = (compiled.get("reel") or {}).get("code") or ""
+            event_hub.publish("reel_updated", {
+                "code": reel_code,
+                "action": subpath.strip("/"),
+                "origin_reader_id": origin_reader_id,
+            })
+            self._send_json(default_status, compiled)
 
         def do_POST(self):
             path = self._path()
@@ -536,15 +832,45 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                 self._send_json(200, {"reader_id": rid, "status": "deregistered"})
                 return
 
-            if path == "/api/v1/scan":
+            if path == "/api/v1/reels/open":
                 reader = self._require_auth()
                 if reader is None:
                     return
-                if collector.key_status != "approved":
-                    self._send_json(503, {
-                        "error": "Collector key is not approved in InvenTree yet.",
-                        "code": "collector_not_approved",
-                    })
+                body, err = self._read_json(MAX_SCAN_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                self._handle_reel_write("reels/open/", body, default_status=201, origin_reader_id=reader["reader_id"])
+                return
+
+            if path == "/api/v1/reels/register":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                body, err = self._read_json(MAX_SCAN_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                self._handle_reel_write("reels/register/", body, default_status=201, origin_reader_id=reader["reader_id"])
+                return
+
+            action_match = REEL_ACTION_RE.match(path)
+            if action_match:
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                body, err = self._read_json(MAX_SCAN_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                code = action_match.group(1).upper()
+                action = action_match.group(2).lower()
+                self._handle_reel_write(f"reels/{code}/{action}/", body, default_status=200, origin_reader_id=reader["reader_id"])
+                return
+
+            if path == "/api/v1/scan":
+                reader = self._require_auth()
+                if reader is None:
                     return
                 body, err = self._read_json(MAX_SCAN_BODY)
                 if err:
@@ -555,23 +881,7 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc), "code": "invalid_scan"})
                     return
-                skip_cache = bool(body.get("force_refresh"))
-                if not skip_cache:
-                    hit = scan_cache.get(cache_key)
-                    if hit is not None:
-                        self._send_json(200, {**hit, "cached": True})
-                        return
-                started = time.monotonic()
-                try:
-                    upstream_data = collector.api.reader_lookup(upstream_req)
-                except ApiError as error:
-                    status = 503 if error.status in (0, 502, 503, 504) else 502
-                    self._send_json(status, {"error": str(error), "code": "upstream_error"})
-                    return
-                collector.last_inventree_latency_ms = int((time.monotonic() - started) * 1000)
-                compiled = _compile_scan_response(upstream_data or {}, tag_out, cached=False)
-                scan_cache.set(cache_key, compiled)
-                self._send_json(200, compiled)
+                self._handle_lookup(upstream_req, tag_out, cache_key, skip_cache=bool(body.get("force_refresh")))
                 return
 
             self._send_json(404, {"error": "Endpoint not found.", "code": "not_found"})
@@ -582,8 +892,8 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
     return ReaderAPIHandler
 
 
-def serve_reader_api(collector, registry, host, port, *, on_reader_change=None):
-    handler = make_handler(collector, registry, on_reader_change=on_reader_change)
+def serve_reader_api(collector, registry, host, port, *, on_reader_change=None, event_hub=None):
+    handler = make_handler(collector, registry, on_reader_change=on_reader_change, event_hub=event_hub)
     server = ThreadingHTTPServer((host, port), handler)
     threading.Thread(target=server.serve_forever, name="reader-api", daemon=True).start()
     log.info("Reader API listening on http://%s:%d/api/v1/", host, port)
