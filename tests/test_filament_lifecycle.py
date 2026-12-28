@@ -331,6 +331,14 @@ class FilamentLifecycleTests(FilamentBase):
         self.assertTrue(ReelTag.objects.filter(reel=reel, identifier="AABBCCDD11223344", active=True).exists())
         self.assertEqual(printers.reader_unlinked_tags(self.plugin)["count"], 0)
 
+        # Linking a second RFID tag to a reel that already has an active RFID tag must be rejected
+        with self.assertRaises(Exception):
+            printers.reader_link_tag(self.plugin, self.user, {
+                "code": reel.code,
+                "namespace": "bambu-uuid",
+                "identifier": "9999888877776666",
+            })
+
     def test_reader_unlinked_tags_stable_order_and_matching_stock(self):
         from datetime import timedelta
         from django.contrib.contenttypes.models import ContentType

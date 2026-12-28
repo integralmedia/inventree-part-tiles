@@ -1252,6 +1252,9 @@ def link_tag(plugin, user, data):
     existing = ReelTag.objects.select_for_update().filter(namespace=namespace, identifier=identifier, active=True).first()
     if existing is not None:
         raise ReelConflict(f"This tag is already linked to {existing.reel.code}. Unlink it first.")
+    reel_tag = ReelTag.objects.select_for_update().filter(reel=reel, active=True).first()
+    if reel_tag is not None:
+        raise ReelConflict(f"Reel {reel.code} already has RFID tag \u2026{reel_tag.identifier[-8:]} linked. Unlink it first.")
     link = ReelTag.objects.create(namespace=namespace, identifier=identifier, reel=reel, linked_by=user, linked_by_name=user_name(user))
     event("tag_linked", audit=True, user=user, reel=reel, namespace=namespace, identifier=identifier,
           message=f"Linked tag \u2026{identifier[-8:]} to {reel.code}")
@@ -2147,6 +2150,7 @@ def reader_unlinked_tags(plugin):
         candidates = []
         opened_stock = []
         sealed_stock = []
+        tagged_count_by_head = {}
         if member_pks:
             active_reels = list(
                 FilamentReel.objects.filter(status=FilamentReel.Status.ACTIVE, part_pk__in=member_pks)
@@ -2155,6 +2159,11 @@ def reader_unlinked_tags(plugin):
                 .order_by("code")
             )
             active_item_ids = {r.stock_item_id for r in active_reels if r.stock_item_id}
+            for r in active_reels:
+                if r.pk in tagged_reel_ids:
+                    h = part_to_head.get(r.part_pk)
+                    if h is not None:
+                        tagged_count_by_head[h] = tagged_count_by_head.get(h, 0) + 1
             # Opened active untagged reels first, then sealed active untagged reels.
             untagged_reels = [r for r in active_reels if r.pk not in tagged_reel_ids]
             untagged_reels.sort(key=lambda r: (1 if r.sealed else 0, r.code))
@@ -2219,6 +2228,8 @@ def reader_unlinked_tags(plugin):
                 else:
                     sealed_stock.append({**entry, "entry_type": "sealed_stock", "sealed": True, "location": entry["location_path"]})
 
+        for s_item in suggestions_out:
+            s_item["tagged_count"] = tagged_count_by_head.get(s_item["part"], 0)
         best_match = suggestions_out[0] if suggestions_out else None
 
         out.append({
