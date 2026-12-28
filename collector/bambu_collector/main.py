@@ -68,6 +68,7 @@ class Collector:
         self.wake_event = threading.Event()
         self.force_heartbeat = threading.Event()
         self.command_lock = threading.Lock()
+        self._last_unlinked_ids = {}
         self.command_results = []
         self.executed_command_ids = deque(maxlen=200)
         self._last_tray_sigs = {}
@@ -154,15 +155,17 @@ class Collector:
             if item is None:
                 return
             try:
-                self.api.observation(item["payload"])
+                obs_resp = self.api.observation(item["payload"])
             except ApiError as error:
                 if error.retryable:
                     self.outbox.failed(item["printer"], item["observed_at"])
                     log.warning("Delivery for %s failed, will retry: %s", item["printer"], error)
                     return
                 log.error("InvenTree rejected a snapshot for %s, dropping it: %s", item["printer"], error)
+                obs_resp = None
             self.outbox.done(item["printer"], item["observed_at"])
             self._maybe_publish_printer_update(item["printer"], item["payload"])
+            self._maybe_publish_unlinked_tags(item["printer"], obs_resp)
 
     @staticmethod
     def _tray_signature(snapshot):
@@ -206,6 +209,25 @@ class Collector:
             return
         self._last_printer_push_at[printer_serial] = now
         self.event_hub.publish("printer_updated", {"printer": printer_serial})
+
+    def _maybe_publish_unlinked_tags(self, printer_serial, obs_resp):
+        if not isinstance(obs_resp, dict):
+            return
+        live = obs_resp.get("unlinked_live") or []
+        cur_ids = {f"{t.get('namespace')}:{t.get('identifier')}" for t in live if t.get("identifier")}
+        prev_ids = self._last_unlinked_ids.get(printer_serial)
+        self._last_unlinked_ids[printer_serial] = cur_ids
+        if prev_ids is None:
+            return
+        new_ids = cur_ids - prev_ids
+        if new_ids:
+            self.event_hub.publish("unlinked_tag", {
+                "printer": printer_serial,
+                "count": len(live),
+                "new_count": len(new_ids),
+                "wake": True,
+                "tags": [t for t in live if f"{t.get('namespace')}:{t.get('identifier')}" in new_ids][:8],
+            })
 
     def execute_command(self, cmd):
         cmd_id = cmd.get("id")

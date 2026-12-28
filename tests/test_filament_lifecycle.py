@@ -303,3 +303,30 @@ class FilamentLifecycleTests(FilamentBase):
 
         void_inv = dashboard.reel_inventory(self.scope, {"status": "voided", "search": voided.code})
         self.assertEqual(codes(void_inv), {voided.code})
+
+    def test_reader_unlinked_tags_and_link_tag(self):
+        from tile_view_plugin.models import ObservedTag, ReelTag
+
+        bulk = self.stock(self.spool, self.sealed, 1)
+        reel = self.open(bulk, quantity="1")
+        ObservedTag.objects.create(
+            namespace="bambu-uuid",
+            identifier="AABBCCDD11223344",
+            last_slot=self.slot,
+            metadata={"material": "PLA", "sub_brand": "PLA Basic", "color": "000000FF"},
+        )
+        queue = printers.reader_unlinked_tags(self.plugin)
+        self.assertEqual(queue["count"], 1)
+        self.assertEqual(queue["tags"][0]["identifier"], "AABBCCDD11223344")
+
+        ralerts = printers.reader_alerts(self.plugin)
+        self.assertEqual(ralerts["counts"]["unlinked_tags"], 1)
+
+        linked = printers.reader_link_tag(self.plugin, self.user, {
+            "code": reel.code,
+            "namespace": "bambu-uuid",
+            "identifier": "AABBCCDD11223344",
+        })
+        self.assertEqual(linked["reel"]["code"], reel.code)
+        self.assertTrue(ReelTag.objects.filter(reel=reel, identifier="AABBCCDD11223344", active=True).exists())
+        self.assertEqual(printers.reader_unlinked_tags(self.plugin)["count"], 0)

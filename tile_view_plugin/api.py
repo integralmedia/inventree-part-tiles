@@ -451,6 +451,22 @@ class CollectorReaderDismissUnknownView(CollectorView):
         return Response(printers.reader_dismiss_unknown(self.plugin, request.user, code, request.data))
 
 
+class CollectorReaderUnlinkedTagsView(CollectorView):
+    def get(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_unlinked_tags(self.plugin))
+
+
+class CollectorReaderLinkTagView(CollectorView):
+    def post(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_link_tag(self.plugin, request.user, request.data))
+
+
 class CollectorReaderOpenStockView(CollectorView):
     def post(self, request):
         key = self.collector_key(request)
@@ -777,6 +793,8 @@ VIEWS = {
     "collector-reader-open-sealed": CollectorReaderOpenSealedView,
     "collector-reader-mark-sealed": CollectorReaderMarkSealedView,
     "collector-reader-dismiss-unknown": CollectorReaderDismissUnknownView,
+    "collector-reader-unlinked-tags": CollectorReaderUnlinkedTagsView,
+    "collector-reader-link-tag": CollectorReaderLinkTagView,
     "collector-reader-open-stock": CollectorReaderOpenStockView,
     "collector-reader-register-sealed": CollectorReaderRegisterSealedView,
     "collector-reader-thumbnail": CollectorReaderThumbnailView,

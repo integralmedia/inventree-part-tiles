@@ -655,6 +655,23 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                 })
                 return
 
+            if path == "/api/v1/tags/unlinked":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                try:
+                    data = collector.api.reader_unlinked_tags() or {}
+                except ApiError as error:
+                    status = 503 if error.status in (0, 502, 503, 504) else 502
+                    self._send_json(status, {"error": str(error), "code": "upstream_error"})
+                    return
+                tags = list(data.get("tags") or [])
+                self._send_json(200, {"tags": tags, "count": len(tags), "fetched_at": data.get("fetched_at") or _utc_now()})
+                return
+
             if path == "/api/v1/alerts":
                 reader = self._require_auth()
                 if reader is None:
@@ -683,15 +700,18 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                     "needs_shelving": list(data.get("needs_shelving") or []),
                     "loaded_low": list(data.get("loaded_low") or []),
                     "unknown_remaining": list(data.get("unknown_remaining") or []),
+                    "unlinked_tags": list(data.get("unlinked_tags") or []),
                     "low_percent": data.get("low_percent", 20),
                     "counts": data.get("counts") or {
                         "needs_shelving": len(data.get("needs_shelving") or []),
                         "loaded_low": len(data.get("loaded_low") or []),
                         "unknown_remaining": len(data.get("unknown_remaining") or []),
+                        "unlinked_tags": len(data.get("unlinked_tags") or []),
                         "total": (
                             len(data.get("needs_shelving") or [])
                             + len(data.get("loaded_low") or [])
                             + len(data.get("unknown_remaining") or [])
+                            + len(data.get("unlinked_tags") or [])
                         ),
                     },
                     "fetched_at": data.get("fetched_at") or _utc_now(),
@@ -843,6 +863,35 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                 log.info("Reader %s (%s) deregistered itself from %s", rid, reader["name"], self._client_ip())
                 _notify_reader_change()
                 self._send_json(200, {"reader_id": rid, "status": "deregistered"})
+                return
+
+            if path == "/api/v1/tags/link":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                body, err = self._read_json(MAX_SCAN_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                try:
+                    upstream_data = collector.api.reader_link_tag(body) or {}
+                except ApiError as error:
+                    if error.status in (400, 404, 409):
+                        self._send_json(error.status, {"error": str(error), "code": "action_error"})
+                    else:
+                        status = 503 if error.status in (0, 502, 503, 504) else 502
+                        self._send_json(status, {"error": str(error), "code": "upstream_error"})
+                    return
+                scan_cache.clear()
+                alerts_cache.clear()
+                compiled = _compile_scan_response(upstream_data, {"decode_mode": "code"}, cached=False)
+                reel_code = (compiled.get("reel") or {}).get("code") or ""
+                event_hub.publish("reel_updated", {"code": reel_code, "action": "tags/link", "origin_reader_id": reader["reader_id"]})
+                event_hub.publish("unlinked_tag", {"origin_reader_id": reader["reader_id"], "refresh_only": True})
+                self._send_json(200, compiled)
                 return
 
             if path == "/api/v1/reels/open":

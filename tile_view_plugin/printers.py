@@ -1186,7 +1186,21 @@ def ingest(plugin, data):
     locations.apply_moves(layout, placed, departed, actor=f"Printer {printer.name}")
     if layout.enabled:
         locations.remind(plugin, layout)
-    return {"status": "stored", "fresh": fresh}
+    # Report live unlinked tags so bambu_collector can wake Pi readers immediately when spools load.
+    linked_pairs = set(ReelTag.objects.filter(active=True).values_list("namespace", "identifier"))
+    live_unlinked = []
+    for slot in Slot.objects.filter(printer=printer, present=True).exclude(identity=""):
+        if (slot.identity_ns, slot.identity) not in linked_pairs:
+            live_unlinked.append({
+                "namespace": slot.identity_ns,
+                "identifier": slot.identity,
+                "slot_label": slot_label(slot),
+                "printer": printer.name,
+                "material": slot.material or "",
+                "sub_brand": slot.sub_brand or "",
+                "color": slot.color or "",
+            })
+    return {"status": "stored", "fresh": fresh, "unlinked_live": live_unlinked}
 
 
 # ── Notifications ───────────────────────────────────────────────────────────
@@ -2067,6 +2081,69 @@ def reader_register_sealed(plugin, user, data):
     return _reader_reel_response(scope, reel, created_new=True)
 
 
+def reader_unlinked_tags(plugin):
+    """Queue of printer-observed RFID tags not yet linked to any active/closed ReelTag."""
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    linked_pairs = set(ReelTag.objects.filter(active=True).values_list("namespace", "identifier"))
+    matcher = Matcher(plugin)
+    out = []
+    for tag in ObservedTag.objects.select_related("last_slot__printer", "last_slot__ams").order_by("-last_seen_at")[:100]:
+        if (tag.namespace, tag.identifier) in linked_pairs:
+            continue
+        meta = tag.metadata or {}
+        slot = tag.last_slot
+        in_slot = bool(slot is not None and slot.present and slot.identity_ns == tag.namespace and slot.identity == tag.identifier)
+        colors = clean_colors(meta.get("colors") or ([meta["color"]] if meta.get("color") else []))
+        suggestions = matcher.suggest(meta.get("material") or "", meta.get("sub_brand") or "", colors)
+        # Collect candidate active reels from matching filament parts (never auto-linked!)
+        part_pks = [s["part"] for s in suggestions[:5]]
+        candidates = []
+        if part_pks:
+            tagged_reel_ids = set(ReelTag.objects.filter(active=True).values_list("reel_id", flat=True))
+            for reel in FilamentReel.objects.filter(
+                status=FilamentReel.Status.ACTIVE, part_pk__in=part_pks,
+            ).select_related("stock_item__location").order_by("code")[:12]:
+                if reel.pk in tagged_reel_ids:
+                    continue
+                candidates.append({
+                    "code": reel.code,
+                    "kind": reel.kind,
+                    "part_name": reel.part_name,
+                    "sealed": reel.sealed,
+                    "location": reel.stock_item.location.name if (reel.stock_item and reel.stock_item.location) else reel.location_name,
+                })
+        out.append({
+            "namespace": tag.namespace,
+            "identifier": tag.identifier,
+            "material": str(meta.get("material") or ""),
+            "sub_brand": str(meta.get("sub_brand") or ""),
+            "color": colors[0] if colors else "",
+            "hex": f"#{colors[0][:6]}" if colors else "",
+            "slot_label": slot_label(slot) if slot else "",
+            "printer": slot.printer.name if (slot and slot.printer) else "",
+            "in_slot": in_slot,
+            "last_seen_at": stamp(tag.last_seen_at),
+            "candidates": candidates,
+        })
+    return {"tags": out, "count": len(out), "fetched_at": stamp(timezone.now())}
+
+
+def reader_link_tag(plugin, user, data):
+    """Link a physical RFID tag to an active Reel ID from the Pi reader (audited via ReelTag + PrinterEvent)."""
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    link = link_tag(plugin, user, {
+        "namespace": data.get("namespace"),
+        "identifier": data.get("identifier"),
+        "code": data.get("code"),
+    })
+    link.reel.refresh_from_db()
+    return _reader_reel_response(scope, link.reel)
+
+
 def reader_alerts(plugin):
     """Compact read-only Reel Alerts for portable readers: needs shelving + loaded & running low."""
     from . import dashboard
@@ -2146,6 +2223,7 @@ def reader_alerts(plugin):
     needs_shelving.sort(key=lambda r: (r["unloaded_since"] or "", r["code"]))
     loaded_low.sort(key=lambda r: (r["remaining_percent"] if r["remaining_percent"] is not None else 101.0, r["code"]))
     unknown_remaining.sort(key=lambda r: (r["opened_at"] or "", r["code"]))
+    unlinked_tags = reader_unlinked_tags(plugin)["tags"]
     unique_codes = (
         {r["code"] for r in needs_shelving}
         | {r["code"] for r in loaded_low}
@@ -2155,12 +2233,14 @@ def reader_alerts(plugin):
         "needs_shelving": needs_shelving,
         "loaded_low": loaded_low,
         "unknown_remaining": unknown_remaining,
+        "unlinked_tags": unlinked_tags,
         "low_percent": scope.low_percent,
         "counts": {
             "needs_shelving": len(needs_shelving),
             "loaded_low": len(loaded_low),
             "unknown_remaining": len(unknown_remaining),
-            "total": len(unique_codes),
+            "unlinked_tags": len(unlinked_tags),
+            "total": len(unique_codes) + len(unlinked_tags),
         },
         "fetched_at": stamp(timezone.now()),
     }

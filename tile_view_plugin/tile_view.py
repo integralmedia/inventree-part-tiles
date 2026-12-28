@@ -306,6 +306,8 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/collector/reader/reels/<str:code>/open-sealed/", self.filament_view("collector-reader-open-sealed"), name="filament-collector-reader-open-sealed"),
             path("filament/collector/reader/reels/<str:code>/mark-sealed/", self.filament_view("collector-reader-mark-sealed"), name="filament-collector-reader-mark-sealed"),
             path("filament/collector/reader/reels/<str:code>/dismiss-unknown/", self.filament_view("collector-reader-dismiss-unknown"), name="filament-collector-reader-dismiss-unknown"),
+            path("filament/collector/reader/tags/unlinked/", self.filament_view("collector-reader-unlinked-tags"), name="filament-collector-reader-unlinked-tags"),
+            path("filament/collector/reader/tags/link/", self.filament_view("collector-reader-link-tag"), name="filament-collector-reader-link-tag"),
             path("filament/collector/reader/thumbnail/<int:part_pk>/", self.filament_view("collector-reader-thumbnail"), name="filament-collector-reader-thumbnail"),
             re_path(r"^filament/", dashboard_unavailable, name="filament-unknown"),
         ]
