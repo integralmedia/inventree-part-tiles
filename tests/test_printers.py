@@ -984,3 +984,13 @@ class SlotLocationTests(PrinterBase):
         cfg2, _ = printers.collector_config(self.plugin, key)
         self.assertTrue(cfg2["reader_allow_factory_reset"])
         self.assertTrue(cfg2["reader_allow_deregister"])
+
+        cleaned = printers._clean_readers([
+            {"reader_id": "pi-ok-1", "name": "Pi 1", "status": "approved", "device_id": "00000000a1b2c3d4"},
+            {"reader_id": "pi-bad-1", "name": "Pi 2", "status": "approved", "device_id": "not-hex"},
+            {"reader_id": "pi-zero-1", "name": "Pi 3", "status": "approved", "device_id": "0000000000000000"},
+        ])
+        by_id = {r["reader_id"]: r for r in cleaned}
+        self.assertEqual(by_id["pi-ok-1"]["device_id"], "00000000A1B2C3D4")
+        self.assertEqual(by_id["pi-bad-1"]["device_id"], "")
+        self.assertEqual(by_id["pi-zero-1"]["device_id"], "")

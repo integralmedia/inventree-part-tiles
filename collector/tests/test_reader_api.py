@@ -382,6 +382,55 @@ class ReaderAPITests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_device_id_captured_on_register_and_header_update(self):
+        events = []
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(self.collector, self.registry, on_reader_change=lambda: events.append("changed")),
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def req(method, path, data=None, token=None, reader_id=None, device_id=None):
+                body = json.dumps(data).encode() if data is not None else None
+                r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, method=method)
+                if body is not None:
+                    r.add_header("Content-Type", "application/json")
+                if token:
+                    r.add_header("Authorization", f"Bearer {token}")
+                if reader_id:
+                    r.add_header("X-Reader-Id", reader_id)
+                if device_id:
+                    r.add_header("X-Device-Id", device_id)
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode())
+
+            # Captured on register
+            st, reg = req("POST", "/api/v1/readers/register", {
+                "reader_id": "pi-dev-1", "name": "Dev Pi", "device_id": "00000000a1b2c3d4",
+            })
+            self.assertEqual(st, 201)
+            by_id = {r["reader_id"]: r for r in self.registry.list_readers()}
+            self.assertEqual(by_id["pi-dev-1"]["device_id"], "00000000A1B2C3D4")
+            self.assertEqual(len(events), 1)
+
+            # Updated via X-Device-Id header on authenticated health for pre-issued reader
+            row, token = self.registry.create_preissued("Old Pi", "pi-old-1")
+            st, health = req("GET", "/api/v1/health", token=token, reader_id=row["reader_id"], device_id="00000000feedbeef")
+            self.assertEqual(st, 200)
+            by_id = {r["reader_id"]: r for r in self.registry.list_readers()}
+            self.assertEqual(by_id["pi-old-1"]["device_id"], "00000000FEEDBEEF")
+            self.assertEqual(len(events), 2)
+
+            # Repeating the same X-Device-Id does not fire extra heartbeats
+            st, _ = req("GET", "/api/v1/health", token=token, reader_id=row["reader_id"], device_id="00000000FEEDBEEF")
+            self.assertEqual(st, 200)
+            self.assertEqual(len(events), 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

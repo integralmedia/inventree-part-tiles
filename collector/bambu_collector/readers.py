@@ -16,6 +16,7 @@ import threading
 
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 READER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
+DEVICE_ID_RE = re.compile(r"^[0-9A-F]{6,64}$")
 
 
 def _now():
@@ -51,6 +52,13 @@ def clean_name(value, fallback=""):
     return (text or fallback)[:80]
 
 
+def clean_device_id(value):
+    text = re.sub(r"[^0-9A-Fa-f]", "", str(value or "")).upper()
+    if not text or set(text) == {"0"} or not DEVICE_ID_RE.match(text):
+        return ""
+    return text
+
+
 class ReaderRegistry:
     def __init__(self, path):
         self.path = path
@@ -71,6 +79,7 @@ class ReaderRegistry:
                 token_hash TEXT NOT NULL DEFAULT '',
                 token_claimed INTEGER NOT NULL DEFAULT 0,
                 app_version TEXT NOT NULL DEFAULT '',
+                device_id TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 approved_at TEXT,
                 revoked_at TEXT,
@@ -79,6 +88,9 @@ class ReaderRegistry:
             )
             """
         )
+        cols = {row["name"] for row in self.db.execute("PRAGMA table_info(readers)").fetchall()}
+        if "device_id" not in cols:
+            self.db.execute("ALTER TABLE readers ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
 
     def _public_row(self, row):
         raw_code = row["pairing_code"] or ""
@@ -89,6 +101,7 @@ class ReaderRegistry:
             "pairing_code": _format_code(raw_code) if raw_code else None,
             "token_claimed": bool(row["token_claimed"]),
             "app_version": row["app_version"],
+            "device_id": row["device_id"] or "",
             "created_at": row["created_at"],
             "approved_at": row["approved_at"],
             "revoked_at": row["revoked_at"],
@@ -104,7 +117,7 @@ class ReaderRegistry:
                 return code
         raise RuntimeError("Could not allocate a unique pairing code.")
 
-    def register(self, reader_id, name="", app_version="", ip=""):
+    def register(self, reader_id, name="", app_version="", ip="", device_id=""):
         """Create or resume a pending reader registration.
 
         Approved readers are never reset; revoked readers stay blocked until deleted or re-approved.
@@ -112,6 +125,7 @@ class ReaderRegistry:
         rid = clean_reader_id(reader_id)
         display = clean_name(name, fallback=rid)
         ver = str(app_version or "")[:40]
+        dev_id = clean_device_id(device_id)
         now = _now()
         with self.lock:
             row = self.db.execute("SELECT * FROM readers WHERE reader_id = ?", (rid,)).fetchone()
@@ -123,10 +137,11 @@ class ReaderRegistry:
                 # Still pending: rotate claim_secret so a rebooted Pi can resume pairing safely.
                 secret = secrets.token_urlsafe(24)
                 code = row["pairing_code"] or self._unique_pairing_code()
+                stored_dev_id = dev_id or (row["device_id"] or "")
                 self.db.execute(
-                    "UPDATE readers SET name = ?, app_version = ?, pairing_code = ?, claim_secret_hash = ?, "
-                    "last_seen_at = ?, last_ip = ? WHERE reader_id = ?",
-                    (display, ver, code, _sha256(secret), now, str(ip or "")[:64], rid),
+                    "UPDATE readers SET name = ?, app_version = ?, device_id = ?, pairing_code = ?, "
+                    "claim_secret_hash = ?, last_seen_at = ?, last_ip = ? WHERE reader_id = ?",
+                    (display, ver, stored_dev_id, code, _sha256(secret), now, str(ip or "")[:64], rid),
                 )
                 return {
                     "reader_id": rid,
@@ -140,9 +155,9 @@ class ReaderRegistry:
             self.db.execute(
                 "INSERT INTO readers "
                 "(reader_id, name, status, pairing_code, claim_secret_hash, token_hash, token_claimed, "
-                " app_version, created_at, last_seen_at, last_ip) "
-                "VALUES (?, ?, 'pending', ?, ?, '', 0, ?, ?, ?, ?)",
-                (rid, display, code, _sha256(secret), ver, now, now, str(ip or "")[:64]),
+                " app_version, device_id, created_at, last_seen_at, last_ip) "
+                "VALUES (?, ?, 'pending', ?, ?, '', 0, ?, ?, ?, ?, ?)",
+                (rid, display, code, _sha256(secret), ver, dev_id, now, now, str(ip or "")[:64]),
             )
             return {
                 "reader_id": rid,
@@ -219,6 +234,21 @@ class ReaderRegistry:
             out["last_seen_at"] = now
             out["last_ip"] = clean_ip
             return out
+
+    def update_device_id(self, reader_id, device_id):
+        """Record/update a reader's hardware device ID. Returns True if the stored value changed."""
+        cleaned = clean_device_id(device_id)
+        if not cleaned:
+            return False
+        rid = str(reader_id or "").strip()
+        if not rid:
+            return False
+        with self.lock:
+            row = self.db.execute("SELECT device_id FROM readers WHERE reader_id = ?", (rid,)).fetchone()
+            if row is None or (row["device_id"] or "") == cleaned:
+                return False
+            self.db.execute("UPDATE readers SET device_id = ? WHERE reader_id = ?", (cleaned, rid))
+            return True
 
     def _find_locked(self, target):
         raw = str(target or "").strip()

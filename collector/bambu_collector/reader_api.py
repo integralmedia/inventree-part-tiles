@@ -392,6 +392,10 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
             if reader is None:
                 self._send_json(401, {"error": "Invalid or revoked API token.", "code": "unauthorized"})
                 return None
+            header_dev_id = self.headers.get("X-Device-Id", "")
+            if header_dev_id and registry.update_device_id(reader["reader_id"], header_dev_id):
+                reader["device_id"] = header_dev_id.strip().upper()
+                _notify_reader_change()
             return reader
 
         def _path(self):
@@ -483,6 +487,7 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                         name=body.get("name", ""),
                         app_version=body.get("app_version", ""),
                         ip=ip,
+                        device_id=body.get("device_id") or self.headers.get("X-Device-Id", ""),
                     )
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc), "code": "invalid_request"})

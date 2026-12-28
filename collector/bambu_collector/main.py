@@ -348,7 +348,8 @@ def run_readers_cli(argv):
             for row in rows:
                 code = row["pairing_code"] or "-"
                 seen = row["last_seen_at"] or "never"
-                print(f"{row['reader_id']:24s}  {row['status']:9s}  code={code:7s}  last_seen={seen}  name={row['name']}")
+                dev = row.get("device_id") or "-"
+                print(f"{row['reader_id']:24s}  {row['status']:9s}  code={code:7s}  dev={dev:16s}  last_seen={seen}  name={row['name']}")
         elif action == "approve" and len(argv) >= 2:
             result = registry.approve(argv[1])
             if result is None:

@@ -6246,6 +6246,7 @@ class FilamentDashboard {
         infoCol.appendChild(fdField('Display name', nameInput));
         infoCol.appendChild(fdEl('div', 'fd-item-meta', [
           reader.reader_id,
+          reader.device_id ? `Device ID: ${reader.device_id}` : null,
           reader.last_ip || 'unknown IP',
           reader.app_version ? `v${reader.app_version}` : null,
           reader.last_seen_at ? `seen ${fdAgo(reader.last_seen_at)}` : null,
@@ -6307,6 +6308,14 @@ class FilamentDashboard {
         reader.app_version ? `v${reader.app_version}` : null,
         reader.last_seen_at ? `last seen ${fdDate(reader.last_seen_at, true)}` : 'never seen',
       ].filter(Boolean).join(' \u00b7 ')));
+      if (reader.device_id) {
+        const devLine = fdEl('div', 'fd-item-meta');
+        devLine.append(
+          document.createTextNode('Device ID: '),
+          fdEl('span', 'fd-mono', reader.device_id),
+        );
+        info.appendChild(devLine);
+      }
       row.appendChild(info);
       const actions = fdEl('div', 'fd-item-actions');
       const disabled = Boolean(reader.pending_command);

@@ -79,6 +79,7 @@ SERIAL = re.compile(r"^[0-9A-Z]{6,40}$")
 HOST = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,255}$")
 ACCESS_CODE = re.compile(r"^[A-Za-z0-9]{6,32}$")
 READER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
+DEVICE_ID_RE = re.compile(r"^[0-9A-F]{6,64}$")
 PAIRING_CODE_RE = re.compile(r"^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$")
 READER_STATUSES = ("pending", "approved", "revoked")
 COLLECTOR_SETTING_DEFS = [
@@ -344,6 +345,8 @@ def _clean_readers(raw):
             continue
         raw_code = str(item.get("pairing_code") or "").strip().upper()
         pairing_code = raw_code if PAIRING_CODE_RE.match(raw_code) else None
+        raw_device_id = re.sub(r"[^0-9A-Fa-f]", "", str(item.get("device_id") or "")).upper()
+        device_id = raw_device_id if DEVICE_ID_RE.match(raw_device_id) and set(raw_device_id) != {"0"} else ""
         cleaned.append({
             "reader_id": rid,
             "name": re.sub(r"\s+", " ", str(item.get("name") or rid)).strip()[:80] or rid,
@@ -351,6 +354,7 @@ def _clean_readers(raw):
             "pairing_code": pairing_code if status == "pending" else None,
             "token_claimed": bool(item.get("token_claimed")),
             "app_version": str(item.get("app_version") or "")[:40],
+            "device_id": device_id,
             "created_at": str(item.get("created_at") or "")[:40] or None,
             "approved_at": str(item.get("approved_at") or "")[:40] or None,
             "revoked_at": str(item.get("revoked_at") or "")[:40] or None,
