@@ -252,7 +252,7 @@ def _package_amount(item, quantity):
     return amount
 
 
-def _add_reading(reel, user, value, field="remaining"):
+def _add_reading(reel, user, value, field="remaining", source="dashboard"):
     value = parse_decimal(value, field)
     mode = reading_mode(reel)
     if mode == RemainingReading.Mode.KG:
@@ -267,10 +267,25 @@ def _add_reading(reel, user, value, field="remaining"):
         fraction = value / 100
     reading = RemainingReading.objects.create(
         reel=reel, recorded_by=user, recorded_by_name=user_name(user), mode=mode,
-        entered_value=value, fraction=fraction.quantize(FRACTION_PLACES),
+        entered_value=value, fraction=fraction.quantize(FRACTION_PLACES), source=source,
     )
-    record_event(reel, ReelEvent.Action.REMAINING, user, after={"mode": mode, "value": num(value), "fraction": num(reading.fraction)})
+    record_event(
+        reel, ReelEvent.Action.REMAINING, user, source=source,
+        after={"mode": mode, "value": num(value), "fraction": num(reading.fraction)},
+    )
     return reading
+
+
+def _record_full_reading(reel, user, source="dashboard"):
+    """Record an explicit initial full reading when a sealed reel is opened."""
+    mode = reading_mode(reel)
+    if mode == RemainingReading.Mode.KG:
+        if reel.registered_quantity <= 0:
+            return None
+        value = reel.registered_quantity
+    else:
+        value = Decimal(100)
+    return _add_reading(reel, user, value, source=source)
 
 
 def _create_reel(item, user, origin, code, source, single=False):
@@ -356,7 +371,9 @@ def open_reel(scope, user, *, stock_item, location, expected_quantity, confirm_s
     record_event(reel, ReelEvent.Action.OPENED, user, source=source,
                  before=before, after=reel_snapshot(reel))
     if remaining not in (None, ""):
-        _add_reading(reel, user, remaining)
+        _add_reading(reel, user, remaining, source=source)
+    else:
+        _record_full_reading(reel, user, source=source)
     return reel
 
 
@@ -428,7 +445,7 @@ def register_reels(scope, user, *, stock_item, expected_quantity, confirm_single
             after["split_from"] = item.pk
         record_event(reel, ReelEvent.Action.REGISTERED, user, source=source, before=before, after=after)
         if package.get("remaining") not in (None, "") and not sealed:
-            _add_reading(reel, user, package["remaining"], field=f"packages.{index}.remaining")
+            _add_reading(reel, user, package["remaining"], field=f"packages.{index}.remaining", source=source)
         created.append(reel)
     return created
 
@@ -475,10 +492,13 @@ def open_sealed_reel(scope, user, *, code, location, remaining=None, source="das
             if not item.move(destination, f"Filament reel {reel.code}: opened", user):
                 raise ReelConflict("InvenTree could not move this stock item.")
     note_location(scope.layout, reel, destination)
+    reel.unknown_alert_dismissed_at = None
     reel.save()
     opened_now(reel, user, source=source, reason="Opened", before_location=before)
     if remaining not in (None, ""):
-        _add_reading(reel, user, remaining)
+        _add_reading(reel, user, remaining, source=source)
+    elif not reel.readings.exists():
+        _record_full_reading(reel, user, source=source)
     return reel
 
 
@@ -489,6 +509,22 @@ def opened_from(reel):
         return None
     pk = (event.before or {}).get("location")
     return StockLocation.objects.filter(pk=pk, structural=False).first() if pk else None
+
+
+def mark_sealed_warning(reel, readings=None):
+    """Describe non-blocking warnings before returning an opened reel to sealed state."""
+    if readings is None:
+        readings = list(reel.readings.order_by("pk"))
+    reasons = []
+    if any(r.fraction < Decimal("1") for r in readings):
+        reasons.append("This reel has a remaining reading below 100%.")
+    if (
+        any(r.source == "printer" for r in readings)
+        or reel.events.filter(source="printers").exists()
+        or reel.printer_events.exists()
+    ):
+        reasons.append("This reel has printer slot or telemetry history.")
+    return {"warn": bool(reasons), "reasons": reasons}
 
 
 @transaction.atomic
@@ -517,6 +553,7 @@ def mark_sealed(scope, user, *, code, location=None, reason="", source="dashboar
     reel.location_name = location_name(destination)
     reel.unloaded_at = None
     reel.unloaded_notified_at = None
+    reel.unknown_alert_dismissed_at = None
     reel.home_location = None
     reel.home_location_name = ""
     reel.save()
@@ -579,7 +616,7 @@ def split_reel(scope, user, *, code, expected_quantity, remaining=None, quantity
     record_event(reel, ReelEvent.Action.SPLIT, user, source=source,
                  reason=f"Split {num(rest)} off into stock #{split.pk}",
                  before=before, after=reel_snapshot(reel) | {"split_to": split.pk, "split_quantity": num(rest)})
-    _add_reading(reel, user, remaining)
+    _add_reading(reel, user, remaining, source=source)
     return reel, split
 
 
@@ -723,17 +760,104 @@ def relink_reel(scope, user, *, code, stock_item, reason):
     return reel
 
 
+def split_origin_info(reel, scope):
+    """If this reel was split off an unlabelled stock entry that can still safely absorb it, describe that entry."""
+    event = reel.events.filter(action__in=(ReelEvent.Action.OPENED, ReelEvent.Action.REGISTERED)).order_by("created_at", "pk").first()
+    if event is None:
+        return None
+    origin_pk = (event.before or {}).get("stock_item")
+    if not origin_pk or origin_pk == reel.stock_item_id:
+        return None
+    target = StockItem.objects.select_related("part", "location").filter(pk=origin_pk).first()
+    if target is None or target.serialized or not in_stock(target):
+        return None
+    if target.part_id != reel.part_pk or (target.part.units or "") != reel.unit:
+        return None
+    if target.location_id is None or scope.is_opened(target.location_id):
+        return None
+    if target.location_id in scope.layout.printer_ids:
+        return None
+    if FilamentReel.objects.filter(stock_item_id=target.pk, status=FilamentReel.Status.ACTIVE).exists():
+        return None
+    return {
+        "pk": target.pk,
+        "quantity": num(target.quantity),
+        "location_pk": target.location_id,
+        "location_name": location_name(target.location),
+    }
+
+
+def _void_destination(scope, location):
+    destination = StockLocation.objects.filter(pk=location).first()
+    if destination is None or destination.structural:
+        raise ValidationError({"location": "Choose a valid non-structural location for the stock."})
+    if destination.pk in scope.layout.printer_ids:
+        raise ValidationError({"location": "Cannot leave unlabelled stock in a printer slot location. Choose a storage or opened shelf."})
+    return destination
+
+
 @transaction.atomic
-def void_reel(scope, user, *, code, reason):
+def void_reel(scope, user, *, code, reason, location=None, merge_into=None, source="dashboard"):
     """Staff correction: cancel a registration that should never have existed. The ID stays reserved."""
+    from .models import Slot
+
     reason = require_text(reason, "reason")
     reel = lock_reel(code)
     if reel.status != FilamentReel.Status.ACTIVE:
         raise ReelConflict("Only active reels can be voided.")
+    if Slot.objects.filter(reel_id=reel.pk).exists():
+        raise ReelConflict(f"{reel.code} is in a printer slot. Unload it first.")
+
     before = reel_snapshot(reel)
+    item = lock_item(reel.stock_item_id)
+    after_extra = {}
+    if item is not None and item.quantity > 0:
+        if location in (None, ""):
+            raise ValidationError({"location": "Choose where the linked stock should go when voiding this reel ID."})
+        destination = _void_destination(scope, location)
+        if merge_into not in (None, ""):
+            if item.is_allocated():
+                raise ValidationError({"merge_into": "This stock is allocated and cannot be merged. Remove the allocation or void without merging."})
+            target = lock_item(int(merge_into))
+            if target is None or target.pk == item.pk or target.serialized or not in_stock(target):
+                raise ValidationError({"merge_into": "The target stock item is no longer available to merge into."})
+            if target.part_id != item.part_id or (target.part.units or "") != (item.part.units or ""):
+                raise ValidationError({"merge_into": "Cannot merge into stock with a different part or unit."})
+            if FilamentReel.objects.filter(stock_item_id=target.pk, status=FilamentReel.Status.ACTIVE).exists():
+                raise ValidationError({"merge_into": "Cannot merge into a stock item that carries an active reel ID."})
+            if target.location_id != destination.pk or scope.is_opened(target.location_id):
+                raise ValidationError({"merge_into": "Merge target must be sealed stock in the selected destination location."})
+            expected_total = target.quantity + item.quantity
+            notes = f"Voided filament reel {reel.code}: merged back into stock #{target.pk}"
+            with plugin_operation():
+                if item.location_id != destination.pk:
+                    if not item.move(destination, notes, user):
+                        raise ReelConflict("InvenTree could not move this stock item.")
+                    item = lock_item(item.pk)
+                target.merge_stock_items([item], user=user, location=destination, notes=notes)
+            merged = lock_item(target.pk)
+            if merged is None or merged.quantity != expected_total:
+                raise ReelConflict("The merged stock total did not match. Nothing was changed.")
+            after_extra["merged_into"] = target.pk
+            after_extra["destination"] = destination.pk
+            after_extra["destination_name"] = location_name(destination)
+            reel.stock_item = None
+            reel.location_pk = destination.pk
+            reel.location_name = location_name(destination)
+        else:
+            if item.location_id != destination.pk:
+                with plugin_operation():
+                    if not item.move(destination, f"Filament reel {reel.code} voided: {reason}"[:250], user):
+                        raise ReelConflict("InvenTree could not move this stock item.")
+            after_extra["destination"] = destination.pk
+            after_extra["destination_name"] = location_name(destination)
+            reel.location_pk = destination.pk
+            reel.location_name = location_name(destination)
+
     reel.status = FilamentReel.Status.VOIDED
     reel.save()
-    record_event(reel, ReelEvent.Action.VOIDED, user, reason=reason, before=before, after=reel_snapshot(reel))
+    record_event(reel, ReelEvent.Action.VOIDED, user, source=source, reason=reason,
+                 before=before, after=reel_snapshot(reel) | after_extra)
     return reel
 
 
@@ -816,6 +940,7 @@ def reverse_retirement(scope, user, *, retirement, reason, location=None, source
                 reel.opened_at = timezone.now()
         else:
             reel.opened_at = None
+            reel.unknown_alert_dismissed_at = None
     reel.save()
     record_event(reel, ReelEvent.Action.REVERSED, user, source=source, reason=reason, before=before,
                  after=reel_snapshot(reel) | {"retirement": record.pk, "replacement": replacement})
@@ -833,12 +958,37 @@ def reading_mode(reel):
 
 
 @transaction.atomic
-def record_remaining(scope, user, *, code, value):
+def record_remaining(scope, user, *, code, value, source="dashboard"):
     """Store an estimate of what is left. It never changes InvenTree stock."""
     reel = lock_reel(code)
     if reel.status != FilamentReel.Status.ACTIVE:
         raise ReelConflict("Remaining estimates can only be recorded for active reels.")
-    return _add_reading(reel, user, value, field="value")
+    return _add_reading(reel, user, value, field="value", source=source)
+
+
+def unknown_remaining_alert_state(reel, readings):
+    """Classify a reel's clearable 'Unknown Remaining' alert."""
+    if reel.status != FilamentReel.Status.ACTIVE or reel.sealed or readings:
+        return "none"
+    return "dismissed" if reel.unknown_alert_dismissed_at is not None else "open"
+
+
+@transaction.atomic
+def dismiss_unknown_alert(scope, user, *, code, source="dashboard"):
+    """Clear an active opened reel's Unknown Remaining alert without fabricating a reading."""
+    reel = lock_reel(code)
+    if reel.status != FilamentReel.Status.ACTIVE:
+        raise ReelConflict("Only active reels have unknown remaining alerts.")
+    if reel.sealed:
+        raise ReelConflict("Sealed reels do not have an unknown remaining alert.")
+    if reel.readings.exists():
+        raise ReelConflict("This reel already has a remaining reading.")
+    if reel.unknown_alert_dismissed_at is not None:
+        raise ReelConflict("This reel's unknown remaining alert is already cleared.")
+    reel.unknown_alert_dismissed_at = timezone.now()
+    reel.save(update_fields=["unknown_alert_dismissed_at"])
+    record_event(reel, ReelEvent.Action.DISMISSED, user, source=source, reason="Unknown remaining alert cleared")
+    return reel
 
 
 def alert_state(readings, dismissals, low_percent):

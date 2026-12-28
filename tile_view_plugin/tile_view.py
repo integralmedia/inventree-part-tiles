@@ -257,6 +257,7 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/reels/<str:code>/one-package/", self.filament_view("one-package"), name="filament-one-package"),
             path("filament/reels/<str:code>/remaining/", self.filament_view("remaining"), name="filament-remaining"),
             path("filament/reels/<str:code>/dismiss/", self.filament_view("dismiss"), name="filament-dismiss"),
+            path("filament/reels/<str:code>/dismiss-unknown/", self.filament_view("dismiss-unknown"), name="filament-dismiss-unknown"),
             path("filament/reels/<str:code>/relink/", self.filament_view("relink"), name="filament-relink"),
             path("filament/reels/<str:code>/void/", self.filament_view("void"), name="filament-void"),
             path("filament/reels/<str:code>/to-slot/", self.filament_view("reel-to-slot"), name="filament-reel-to-slot"),
@@ -303,6 +304,8 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/collector/reader/reels/<str:code>/unretire/", self.filament_view("collector-reader-unretire"), name="filament-collector-reader-unretire"),
             path("filament/collector/reader/reels/<str:code>/shelve/", self.filament_view("collector-reader-shelve"), name="filament-collector-reader-shelve"),
             path("filament/collector/reader/reels/<str:code>/open-sealed/", self.filament_view("collector-reader-open-sealed"), name="filament-collector-reader-open-sealed"),
+            path("filament/collector/reader/reels/<str:code>/mark-sealed/", self.filament_view("collector-reader-mark-sealed"), name="filament-collector-reader-mark-sealed"),
+            path("filament/collector/reader/reels/<str:code>/dismiss-unknown/", self.filament_view("collector-reader-dismiss-unknown"), name="filament-collector-reader-dismiss-unknown"),
             path("filament/collector/reader/thumbnail/<int:part_pk>/", self.filament_view("collector-reader-thumbnail"), name="filament-collector-reader-thumbnail"),
             re_path(r"^filament/", dashboard_unavailable, name="filament-unknown"),
         ]

@@ -102,8 +102,9 @@ class FakeApi:
         return {
             "needs_shelving": [{"code": "8AG3", "part_name": "PETG HF Orange", "hex": "#FD7E14", "location": "Unloaded", "home_shelf": "Drybox B"}],
             "loaded_low": [{"code": "M2SX", "part_name": "PLA Basic Green", "hex": "#00AE42", "remaining_percent": 14.0, "slot_label": "X1C › AMS 1 slot 2", "seen": True}],
+            "unknown_remaining": [{"code": "KT3P", "part_name": "PLA Basic Black", "hex": "#000000", "location": "Opened", "has_telemetry": False}],
             "low_percent": 20,
-            "counts": {"needs_shelving": 1, "loaded_low": 1, "total": 2},
+            "counts": {"needs_shelving": 1, "loaded_low": 1, "unknown_remaining": 1, "total": 3},
             "fetched_at": "2026-12-28T00:30:00Z",
         }
 
@@ -333,9 +334,10 @@ class ReaderAPITests(unittest.TestCase):
         # Reel alerts proxy endpoint + caching
         status, alerts, _ = self._req("GET", "/api/v1/alerts", token=token, reader_id=rid)
         self.assertEqual(status, 200)
-        self.assertEqual(alerts["counts"]["total"], 2)
+        self.assertEqual(alerts["counts"]["total"], 3)
         self.assertEqual(alerts["needs_shelving"][0]["code"], "8AG3")
         self.assertEqual(alerts["loaded_low"][0]["code"], "M2SX")
+        self.assertEqual(alerts["unknown_remaining"][0]["code"], "KT3P")
         self.assertFalse(alerts["cached"])
         status, alerts2, _ = self._req("GET", "/api/v1/alerts", token=token, reader_id=rid)
         self.assertEqual(status, 200)
@@ -366,6 +368,16 @@ class ReaderAPITests(unittest.TestCase):
         # Conflict passes through as 409
         st, _, _ = self._req("POST", "/api/v1/reels/M2SX/retire", {"reason": "bad"}, token=token, reader_id=rid)
         self.assertEqual(st, 409)
+
+        # Mark sealed forwards to reels/<CODE>/mark-sealed/
+        st, _, _ = self._req("POST", "/api/v1/reels/M2SX/mark-sealed", {"location": 10, "reason": "Still sealed"}, token=token, reader_id=rid)
+        self.assertEqual(st, 200)
+        self.assertEqual(self.collector.api.last_action, ("reels/M2SX/mark-sealed/", {"location": 10, "reason": "Still sealed"}))
+
+        # Dismiss unknown remaining forwards to reels/<CODE>/dismiss-unknown/
+        st, _, _ = self._req("POST", "/api/v1/reels/M2SX/dismiss-unknown", {}, token=token, reader_id=rid)
+        self.assertEqual(st, 200)
+        self.assertEqual(self.collector.api.last_action, ("reels/M2SX/dismiss-unknown/", {}))
 
         # Unretire forwards to reels/<CODE>/unretire/ and restores active status
         st, unret, _ = self._req(

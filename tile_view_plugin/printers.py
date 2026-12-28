@@ -1375,7 +1375,7 @@ def reel_placements(reel_ids, plugin):
     now, window = timezone.now(), fresh_window(plugin)
     return {
         slot.reel_id: {
-            "slot": slot.pk, "label": slot_label(slot), "source": slot.reel_source, "since": stamp(slot.reel_since),
+            "slot": slot.pk, "kind": slot.kind, "label": slot_label(slot), "source": slot.reel_source, "since": stamp(slot.reel_since),
             "observed_at": stamp(slot.observed_at), "printer": slot.printer.name if slot.printer else None,
             "seen": slot.present is True and is_live(slot, now, window) and slot.printer.enabled,
             "location": slot.location_id,
@@ -1885,7 +1885,7 @@ def reader_remaining(plugin, user, code, data):
             value = pct
     else:
         value = data.get("value")
-    reading = reels.record_remaining(scope, user, code=canonical, value=value)
+    reading = reels.record_remaining(scope, user, code=canonical, value=value, source="pi_reader")
     reading.reel.refresh_from_db()
     return _reader_reel_response(scope, reading.reel)
 
@@ -1985,6 +1985,32 @@ def reader_open_sealed(plugin, user, code, data):
     return _reader_reel_response(scope, reel)
 
 
+def reader_mark_sealed(plugin, user, code, data):
+    from . import reels
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    loc_pk = data.get("location")
+    reel = reels.mark_sealed(
+        scope, user, code=code,
+        location=int(loc_pk) if loc_pk not in (None, "") else None,
+        reason=data.get("reason", ""),
+        source="pi_reader",
+    )
+    reel.refresh_from_db()
+    return _reader_reel_response(scope, reel)
+
+
+def reader_dismiss_unknown(plugin, user, code, data):
+    from . import reels
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    reel = reels.dismiss_unknown_alert(scope, user, code=code, source="pi_reader")
+    reel.refresh_from_db()
+    return _reader_reel_response(scope, reel)
+
+
 def reader_open_stock(plugin, user, data):
     from stock.models import StockLocation
     from . import reels
@@ -2051,10 +2077,21 @@ def reader_alerts(plugin):
     snapshot = dashboard.Snapshot(scope, index.parts.keys())
     needs_shelving = []
     loaded_low = []
+    unknown_remaining = []
+    auto_on = auto_enabled(plugin)
 
     for reel in snapshot.reels:
         available = reel.stock_item_id in snapshot.in_stock_ids
-        placement = snapshot.printer[reel.pk]["placement"]
+        pinfo = snapshot.printer[reel.pk]
+        placement = pinfo["placement"]
+        auto_rem = pinfo["auto_remaining"]
+        has_telemetry = bool(
+            auto_on
+            and not auto_rem["reel_excluded"]
+            and not auto_rem["part_excluded"]
+            and pinfo["tags"]
+            and (placement is None or placement.get("kind") != "external")
+        )
         loc_status = dashboard.shelving(scope.layout, reel, reel.stock_item, placement, available)
         readings = snapshot.readings[reel.pk]
         latest = readings[-1] if readings else None
@@ -2076,6 +2113,7 @@ def reader_alerts(plugin):
                 "unloaded_since": loc_status.get("unloaded_since"),
                 "remaining_percent": rem_pct,
                 "remaining_source": latest.source if latest is not None else "",
+                "has_telemetry": has_telemetry,
                 "low": bool(is_low),
             })
 
@@ -2094,16 +2132,34 @@ def reader_alerts(plugin):
                 "printer": placement.get("printer") or "",
             })
 
+        if snapshot.unknown_alert(reel) == "open":
+            unknown_remaining.append({
+                "code": reel.code,
+                "kind": reel.kind,
+                "part_name": part_name,
+                "hex": hex_colour,
+                "location": reel.stock_item.location.name if (reel.stock_item and reel.stock_item.location) else reel.location_name,
+                "opened_at": stamp(reel.opened_at) if reel.opened_at else None,
+                "has_telemetry": has_telemetry,
+            })
+
     needs_shelving.sort(key=lambda r: (r["unloaded_since"] or "", r["code"]))
     loaded_low.sort(key=lambda r: (r["remaining_percent"] if r["remaining_percent"] is not None else 101.0, r["code"]))
-    unique_codes = {r["code"] for r in needs_shelving} | {r["code"] for r in loaded_low}
+    unknown_remaining.sort(key=lambda r: (r["opened_at"] or "", r["code"]))
+    unique_codes = (
+        {r["code"] for r in needs_shelving}
+        | {r["code"] for r in loaded_low}
+        | {r["code"] for r in unknown_remaining}
+    )
     return {
         "needs_shelving": needs_shelving,
         "loaded_low": loaded_low,
+        "unknown_remaining": unknown_remaining,
         "low_percent": scope.low_percent,
         "counts": {
             "needs_shelving": len(needs_shelving),
             "loaded_low": len(loaded_low),
+            "unknown_remaining": len(unknown_remaining),
             "total": len(unique_codes),
         },
         "fetched_at": stamp(timezone.now()),

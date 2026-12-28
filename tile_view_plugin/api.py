@@ -271,6 +271,12 @@ class DismissView(FilamentChangeView):
         return self.reel_response(dismissal.reel)
 
 
+class DismissUnknownView(FilamentChangeView):
+    def post(self, request, code):
+        reel = reels.dismiss_unknown_alert(self.scope(), request.user, code=code, source="dashboard")
+        return self.reel_response(reel)
+
+
 class RelinkView(FilamentChangeView):
     staff_only = True
 
@@ -286,7 +292,14 @@ class VoidView(FilamentChangeView):
     staff_only = True
 
     def post(self, request, code):
-        reel = reels.void_reel(self.scope(), request.user, code=code, reason=request.data.get("reason"))
+        data = request.data
+        reel = reels.void_reel(
+            self.scope(), request.user, code=code,
+            reason=data.get("reason"),
+            location=int_value(data, "location", required=False),
+            merge_into=int_value(data, "merge_into", required=False),
+            source="dashboard",
+        )
         return self.reel_response(reel)
 
 
@@ -420,6 +433,22 @@ class CollectorReaderOpenSealedView(CollectorView):
         if key is None or key.status != key.Status.APPROVED:
             raise PermissionDenied("The collector key is not approved.")
         return Response(printers.reader_open_sealed(self.plugin, request.user, code, request.data))
+
+
+class CollectorReaderMarkSealedView(CollectorView):
+    def post(self, request, code):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_mark_sealed(self.plugin, request.user, code, request.data))
+
+
+class CollectorReaderDismissUnknownView(CollectorView):
+    def post(self, request, code):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_dismiss_unknown(self.plugin, request.user, code, request.data))
 
 
 class CollectorReaderOpenStockView(CollectorView):
@@ -698,6 +727,7 @@ VIEWS = {
     "mark-sealed": MarkSealedView,
     "remaining": RemainingView,
     "dismiss": DismissView,
+    "dismiss-unknown": DismissUnknownView,
     "relink": RelinkView,
     "void": VoidView,
     "reverse": ReverseView,
@@ -745,6 +775,8 @@ VIEWS = {
     "collector-reader-unretire": CollectorReaderUnretireView,
     "collector-reader-shelve": CollectorReaderShelveView,
     "collector-reader-open-sealed": CollectorReaderOpenSealedView,
+    "collector-reader-mark-sealed": CollectorReaderMarkSealedView,
+    "collector-reader-dismiss-unknown": CollectorReaderDismissUnknownView,
     "collector-reader-open-stock": CollectorReaderOpenStockView,
     "collector-reader-register-sealed": CollectorReaderRegisterSealedView,
     "collector-reader-thumbnail": CollectorReaderThumbnailView,

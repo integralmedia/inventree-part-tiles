@@ -79,6 +79,8 @@ class FilamentReel(models.Model):
     # When the reel was last moved to the Unloaded queue; cleared once it is shelved or loaded.
     unloaded_at = models.DateTimeField(null=True, blank=True)
     unloaded_notified_at = models.DateTimeField(null=True, blank=True)
+    # When a user explicitly cleared the "Unknown Remaining" alert while the reel had no readings.
+    unknown_alert_dismissed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["code"]

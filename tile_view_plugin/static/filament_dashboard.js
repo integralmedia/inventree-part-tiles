@@ -860,8 +860,9 @@ function fdRemainingFilament(initial, { code, compact = false, nominal, backgrou
     if (next) state = next;
     const { status, consumed, latest_reading: reading, placement, low } = state;
     const loaded = Boolean(!stale && status === 'active' && placement?.seen);
-    const percent = consumed ? 0 : reading?.percent;
-    const known = percent != null && Number.isFinite(Number(percent));
+    const isSealed = Boolean((state.sealed ?? initial?.sealed) && status === 'active');
+    const percent = consumed ? 0 : (isSealed ? null : reading?.percent);
+    const known = !isSealed && percent != null && Number.isFinite(Number(percent));
     const left = known ? Math.max(0, Math.min(100, Number(percent))) : null;
     meter.classList.toggle('fd-meter-loaded', loaded);
     const warnings = fdMeterWarnings(state, left);
@@ -892,9 +893,9 @@ function fdRemainingFilament(initial, { code, compact = false, nominal, backgrou
     const estimate = !consumed && reading?.source === 'printer' ? ' \u00b7 printer estimate' : '';
     amount.textContent = known
       ? `${status !== 'active' && !consumed ? 'Last estimate: ' : ''}${fdNumber(left, 1)}% left${kg}${estimate}`
-      : (state.sealed ?? initial?.sealed)
+      : isSealed
         ? `${nominal ? `${nominal} \u00b7 ` : ''}Full \u00b7 sealed`
-        : `${nominal ? `${nominal} \u00b7 ` : ''}No remaining estimate`;
+        : `${nominal ? `${nominal} \u00b7 ` : ''}Unknown remaining`;
     slot.hidden = Boolean(!stale && status !== 'active' && !placement);
     slot.textContent = stale ? 'Live update unavailable' : warningsStale ? 'Live reel warnings unavailable' : loaded
       ? (compact ? 'Seen in printer slot' : `Printer slot: ${placement.label} (seen)`)
@@ -2171,9 +2172,14 @@ class FilamentDashboard {
     const attention = this.attention;
     if (attention) {
       const low = attention.low_alerts.length;
+      const unknown = attention.unknown_remaining?.length || 0;
       const review = attention.exceptions.length + (attention.unsplit?.length || 0);
       kpi(low, low === 1 ? 'reel almost empty' : 'reels almost empty', low ? 'fd-tone-yellow' : 'fd-tone-ok',
         low ? () => this.showAttention() : null, `Remaining estimate at or below ${attention.low_percent}%`);
+      if (unknown) {
+        kpi(unknown, unknown === 1 ? 'unknown remaining' : 'unknown remaining', 'fd-tone-orange',
+          () => this.showAttention(), 'Opened reels with no remaining estimate yet');
+      }
       kpi(review, 'to review', review ? 'fd-tone-orange' : 'fd-tone-ok',
         review ? () => this.showAttention() : null, 'Reels whose InvenTree stock changed outside the dashboard, and opened stock holding several packages in one entry');
       const shelve = attention.to_shelve || 0;
@@ -3650,6 +3656,7 @@ class FilamentDashboard {
     item('Details & history', () => this.showReel(reel.code));
     item('Copy reel ID', () => fdCopy(reel.code));
     if (reel.alert === 'open') item('Dismiss almost-empty alert', () => this.dismissAlert(reel));
+    if (reel.unknown_remaining_alert === 'open') item('Clear unknown-remaining alert', () => this.dismissUnknownAlert(reel));
     if (fdCanSplit(reel)) item('Split reel\u2026', () => this.splitReel(reel));
     if (fdCanConfirmSingle(reel)) item('Confirm one reel\u2026', () => this.confirmSingle(reel));
     if (reel.status === 'active' && reel.sealed) item('Open\u2026', () => this.openSealed(reel));
@@ -4204,6 +4211,17 @@ class FilamentDashboard {
     }
   }
 
+  async dismissUnknownAlert(reel, onDone) {
+    try {
+      await fdSend(`${FD_API}reels/${reel.code}/dismiss-unknown/`, 'POST', {});
+      fdToast(`Cleared the unknown-remaining alert for ${reel.code}`);
+      await this.afterChange();
+      await onDone?.();
+    } catch (error) {
+      fdToast(error.message, true);
+    }
+  }
+
   reasonModal(reel, { title, intro, fields = [], submitLabel, danger, url, payload, message, onDone }) {
     const modal = this.reelModal(reel, title);
     const form = fdEl('form', 'fd-form');
@@ -4299,6 +4317,12 @@ class FilamentDashboard {
     if (!modal.dialog.isConnected) return;
     const form = fdEl('form', 'fd-form');
     form.appendChild(fdEl('p', 'fd-intro', `For a package that was recorded as opened but is still sealed. ${reel.code} keeps its ID and its stock moves out of the opened location, back to where sealed filament is stored.`));
+    if (full.mark_sealed_warning?.warn) {
+      const warn = fdEl('div', 'fd-alert fd-alert-yellow');
+      warn.appendChild(fdEl('strong', '', 'May have already been used'));
+      warn.appendChild(fdEl('div', '', full.mark_sealed_warning.reasons.join(' ')));
+      form.appendChild(warn);
+    }
     const suggested = full.sealed_from?.pk;
     const options = locations.map(loc => [String(loc.pk), loc.name]);
     const location = fdSelect([['', 'Choose a location\u2026'], ...options], suggested && locations.some(loc => loc.pk === suggested) ? String(suggested) : '');
@@ -4318,17 +4342,87 @@ class FilamentDashboard {
     modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
   }
 
-  voidReel(reel, onDone) {
-    this.reasonModal(reel, {
-      title: 'Void reel ID',
-      intro: 'Closes an ID that was assigned by mistake. Stock is not changed and the ID is never reused.',
-      submitLabel: 'Void ID',
-      danger: true,
-      url: `${FD_API}reels/${reel.code}/void/`,
-      payload: () => ({}),
-      message: `Voided ${reel.code}`,
-      onDone,
-    });
+  async voidReel(reel, onDone) {
+    const modal = this.reelModal(reel, 'Void reel ID');
+    let full = reel;
+    let opened = [];
+    let sealed = [];
+    try {
+      [full, opened, sealed] = await Promise.all([
+        reel.void_info ? reel : fdFetchReel(reel.code),
+        this.loadLocations(),
+        this.loadSealedLocations(),
+      ]);
+    } catch (error) {
+      modal.body.appendChild(fdInlineError(error.message));
+      return;
+    }
+    if (!modal.dialog.isConnected) return;
+    const info = full.void_info || {};
+    if (info.in_slot) {
+      modal.body.appendChild(fdEl('div', 'fd-alert fd-alert-red', `${reel.code} is currently loaded in a printer slot. Unload it first before voiding its reel ID.`));
+      modal.setFooter(fdButton('Close', () => modal.close(), { variant: 'fd-btn-subtle' }));
+      return;
+    }
+    const form = fdEl('form', 'fd-form');
+    form.appendChild(fdEl('p', 'fd-intro', 'Cancels an ID that was assigned by mistake. The ID stays reserved and is never reused, and total stock quantity is never removed.'));
+    const sealedIds = new Set(sealed.map(loc => String(loc.pk)));
+    const allOptions = [
+      ...sealed.map(loc => [String(loc.pk), `Sealed \u00b7 ${loc.name}`]),
+      ...opened.map(loc => [String(loc.pk), `Opened \u00b7 ${loc.name}`]),
+    ];
+    let location = null;
+    let mergeCheck = null;
+    let outcomeNote = null;
+    if (info.has_live_stock) {
+      const def = info.suggested_location?.pk ? String(info.suggested_location.pk) : '';
+      location = fdSelect([['', 'Choose where the stock goes\u2026'], ...allOptions], allOptions.some(([v]) => v === def) ? def : '');
+      location.required = true;
+      outcomeNote = fdEl('div', 'fd-dim');
+      const updateOutcome = () => {
+        const val = location.value;
+        if (!val) { outcomeNote.textContent = 'Select a destination for the unlabelled stock.'; return; }
+        outcomeNote.textContent = sealedIds.has(val)
+          ? 'The unlabelled stock will be placed in Sealed storage.'
+          : 'The unlabelled stock will remain in Opened without ID for review.';
+        if (mergeCheck && info.split_origin) {
+          const canMerge = val === String(info.split_origin.location_pk);
+          mergeCheck.disabled = !canMerge;
+          if (!canMerge) mergeCheck.checked = false;
+        }
+      };
+      location.addEventListener('change', updateOutcome);
+      form.appendChild(fdField('Move stock to', location, info.suggested_location ? `Defaults to ${info.suggested_location.name}.` : 'Choose Sealed or Opened storage.'));
+      form.appendChild(outcomeNote);
+      if (info.split_origin) {
+        const wrap = fdEl('label', 'fd-check');
+        mergeCheck = fdEl('input');
+        mergeCheck.type = 'checkbox';
+        mergeCheck.checked = location.value === String(info.split_origin.location_pk);
+        const span = fdEl('span', '', `Merge back into original unlabelled sealed stock #${info.split_origin.pk} (${info.split_origin.quantity} ${full.unit || ''}) at ${info.split_origin.location_name}`);
+        wrap.append(mergeCheck, span);
+        form.appendChild(wrap);
+      }
+      updateOutcome();
+    } else {
+      form.appendChild(fdEl('div', 'fd-dim', 'No live stock is attached to this reel ID.'));
+    }
+    const reason = fdInput('textarea', { required: true, placeholder: 'Recorded in the reel history' });
+    reason.rows = 2;
+    form.appendChild(fdField('Reason', reason));
+    const error = fdErrorBox();
+    form.appendChild(error);
+    modal.body.appendChild(form);
+    const submit = fdSubmit('Void ID', modal, error, async () => {
+      if (!form.reportValidity()) return;
+      const body = { reason: reason.value.trim() };
+      if (location?.value) body.location = Number(location.value);
+      if (mergeCheck?.checked && info.split_origin) body.merge_into = Number(info.split_origin.pk);
+      await fdSend(`${FD_API}reels/${reel.code}/void/`, 'POST', body);
+      await this.done(modal, `Voided ${reel.code}`, onDone);
+    }, 'fd-btn-danger');
+    form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
   }
 
   async reverseRetirement(record, onDone) {
@@ -4544,6 +4638,7 @@ class FilamentDashboard {
         actions.appendChild(fdButton('Retire', () => { modal.close(); this.retireReel(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-danger-subtle' }));
       }
       if (reel.alert === 'open') actions.appendChild(fdButton('Dismiss alert', () => this.dismissAlert(reel, refresh), { variant: 'fd-btn-subtle' }));
+      if (reel.unknown_remaining_alert === 'open') actions.appendChild(fdButton('Clear unknown alert', () => this.dismissUnknownAlert(reel, refresh), { variant: 'fd-btn-subtle' }));
       if (fdCanSplit(reel)) actions.appendChild(fdButton('Split reel\u2026', () => { modal.close(); this.splitReel(reel, () => this.showReel(reel.code)); }, { variant: reel.exceptions.length ? 'fd-btn-warn' : 'fd-btn-subtle' }));
       if (fdCanConfirmSingle(reel)) actions.appendChild(fdButton('Confirm one reel\u2026', () => { modal.close(); this.confirmSingle(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-subtle' }));
       if (this.isStaff) {
@@ -5550,8 +5645,10 @@ class FilamentDashboard {
     alert.appendChild(fdEl('div', '', `${fdShelvingText(shelving)}. Put the spool on a shelf and record where.`));
     const buttons = fdEl('div', 'fd-modal-actions');
     if (shelving.home) {
-      buttons.appendChild(fdAction(`Shelve to ${shelving.home.name}`, () => this.shelve([reel.code], [], shelving.home.pk, reopen),
-        { variant: 'fd-btn-sm fd-btn-primary' }));
+      buttons.appendChild(fdAction(`Shelve to ${shelving.home.name}`, () => {
+        if (!reel.has_telemetry) return this.shelveWithRemainingPrompt(reel, shelving.home, reopen);
+        return this.shelve([reel.code], [], shelving.home.pk, reopen);
+      }, { variant: 'fd-btn-sm fd-btn-primary' }));
     }
     buttons.appendChild(fdButton('Choose shelf\u2026', () => {
       for (const dialog of [...document.querySelectorAll('dialog.fd-modal[open]')].reverse()) dialog.close();
@@ -5566,6 +5663,42 @@ class FilamentDashboard {
     fdToast(`Shelved ${fdPlural(result.moved.length + result.unchanged.length, 'item')} in ${result.location.name}`);
     await this.afterChange();
     await onDone?.();
+  }
+
+  shelveWithRemainingPrompt(reel, destination, onDone) {
+    const modal = this.reelModal(reel, 'Shelve reel (confirm remaining)');
+    const form = fdEl('form', 'fd-form');
+    form.appendChild(fdEl('p', 'fd-intro', `This reel has no live printer telemetry. Confirm how much is left before shelving to ${destination.name}, retire it if empty, or skip to leave remaining unknown.`));
+    const isKg = reel.reading_mode === 'kg';
+    const input = fdInput('number', {
+      step: isKg ? '0.01' : '1',
+      min: '0',
+      max: isKg ? String(reel.registered_quantity) : '100',
+      placeholder: isKg ? `0\u2013${fdNumber(reel.registered_quantity)} kg` : '0\u2013100%',
+    });
+    form.appendChild(fdField(isKg ? 'Remaining kg' : 'Remaining %', input, 'Leave blank to skip without changing remaining.'));
+    const error = fdErrorBox();
+    form.appendChild(error);
+    modal.body.appendChild(form);
+    const submit = fdSubmit('Save & shelve', modal, error, async () => {
+      if (input.value !== '') {
+        await fdSend(`${FD_API}reels/${reel.code}/remaining/`, 'POST', { value: input.value });
+      }
+      await this.shelve([reel.code], [], destination.pk, onDone);
+      modal.close();
+    });
+    const retireBtn = fdButton('Retire (depleted)', () => { modal.close(); this.retireReel(reel, onDone); }, { variant: 'fd-btn-danger-subtle' });
+    const skipBtn = fdButton('Skip / leave unknown', async () => {
+      try {
+        await this.shelve([reel.code], [], destination.pk, onDone);
+        modal.close();
+      } catch (err) {
+        error.textContent = err.message;
+        error.hidden = false;
+      }
+    }, { variant: 'fd-btn-subtle' });
+    form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
+    modal.setFooter(retireBtn, skipBtn, submit);
   }
 
   getLastShelf(shelves) {
@@ -6485,6 +6618,10 @@ class FilamentDashboard {
     list('Almost empty', `Remaining estimate at or below ${data.low_percent}%. Retire them when finished.`, data.low_alerts,
       reel => `${fdNumber(reel.latest_reading?.percent, 0)}% left${reel.stock?.location ? ` \u00b7 ${reel.stock.location}` : ''}`,
       'Retire', reel => this.retireReel(reel));
+    const unknown = data.unknown_remaining || [];
+    list('Unknown remaining', 'Opened reels with no remaining estimate yet. Set the amount left or clear the alert.', unknown,
+      reel => `${reel.has_telemetry ? 'Waiting for printer telemetry' : 'No printer telemetry'}${reel.stock?.location ? ` \u00b7 ${reel.stock.location}` : ''}`,
+      'Clear', reel => this.dismissUnknownAlert(reel));
     const suggestions = data.retire_suggestions || [];
     list('Printer reports empty', 'The latest printer estimate is at or below the retire threshold. Retire them once the spool is really finished.', suggestions,
       reel => {
@@ -6496,7 +6633,7 @@ class FilamentDashboard {
         return meta;
       },
       'Retire', reel => this.retireReel(reel));
-    if (!data.exceptions.length && !unsplit.length && !data.low_alerts.length && !suggestions.length) modal.body.appendChild(fdEl('div', 'fd-alert', 'Nothing needs attention.'));
+    if (!data.exceptions.length && !unsplit.length && !data.low_alerts.length && !unknown.length && !suggestions.length) modal.body.appendChild(fdEl('div', 'fd-alert', 'Nothing needs attention.'));
   }
 
   showHelp() {

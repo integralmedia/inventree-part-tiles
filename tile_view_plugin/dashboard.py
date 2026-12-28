@@ -29,7 +29,10 @@ from . import printers
 from .locations import loose_stock_needs_shelving, shelf_parents, shelves, shelving
 from .opened_filament import with_opened_stock
 from .preferences import DASHBOARD_FILTERS, FILTER_KEYS, NEEDS_REVIEW_FILTER, OPENED_FILAMENT_FILTER
-from .reels import alert_state, holds_several, location_name, normalize_code, num, opened_from, reading_mode, reel_exceptions
+from .reels import (
+    alert_state, holds_several, location_name, mark_sealed_warning, normalize_code, num, opened_from,
+    reading_mode, reel_exceptions, split_origin_info, unknown_remaining_alert_state,
+)
 from .scope import INFO_PARAMETERS, comparable, group_thumbnail, info_parameters, spool_part_ids, thumbnails, unit_key
 
 REQUIRED_INFO_FIELDS = ("brand", "colour", "hex")
@@ -288,6 +291,9 @@ class Snapshot:
 
     def alert(self, reel):
         return alert_state(self.readings[reel.pk], self.dismissals[reel.pk], self.scope.low_percent)
+
+    def unknown_alert(self, reel):
+        return unknown_remaining_alert_state(reel, self.readings[reel.pk])
 
     def item_state(self, item):
         reel = self.reel_by_item.get(item.pk)
@@ -845,6 +851,16 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
         dismissals = list(reel.dismissals.order_by("pk"))
     active = reel.status == FilamentReel.Status.ACTIVE
     tags = printer["tags"]
+    placement = printer["placement"]
+    auto_rem = printer["auto_remaining"]
+    has_telemetry = bool(
+        active
+        and printers.auto_enabled(scope.plugin)
+        and not auto_rem["reel_excluded"]
+        and not auto_rem["part_excluded"]
+        and tags
+        and (placement is None or placement.get("kind") != "external")
+    )
     payload = {
         "code": reel.code,
         "rfid_uuid": tags[0]["identifier"] if tags else None,
@@ -878,11 +894,31 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
         "remaining_thresholds": scope.remaining_thresholds,
         "latest_reading": reading_payload(readings[-1] if readings else None),
         "alert": alert_state(readings, dismissals, scope.low_percent) if active else "closed",
-        "shelving": shelving(scope.layout, reel, item, printer["placement"], available) if active else None,
+        "unknown_remaining_alert": unknown_remaining_alert_state(reel, readings) if active else "none",
+        "has_telemetry": has_telemetry,
+        "shelving": shelving(scope.layout, reel, item, placement, available) if active else None,
     }
     if history:
-        source = opened_from(reel) if active and not reel.sealed else None
-        payload["sealed_from"] = {"pk": source.pk, "name": location_name(source)} if source and not scope.is_opened(source.pk) else None
+        source = opened_from(reel) if active else None
+        payload["sealed_from"] = (
+            {"pk": source.pk, "name": location_name(source)}
+            if source and not scope.is_opened(source.pk) and source.pk not in scope.layout.printer_ids
+            else None
+        )
+        if active and not reel.sealed:
+            payload["mark_sealed_warning"] = mark_sealed_warning(reel, readings)
+        if active:
+            suggested_loc = None
+            if payload["sealed_from"] is not None:
+                suggested_loc = payload["sealed_from"]
+            elif item is not None and item.location_id and item.location_id not in scope.layout.printer_ids:
+                suggested_loc = {"pk": item.location_id, "name": location_name(item.location)}
+            payload["void_info"] = {
+                "in_slot": placement is not None,
+                "has_live_stock": bool(item is not None and item.quantity > 0),
+                "suggested_location": suggested_loc,
+                "split_origin": split_origin_info(reel, scope) if item is not None and item.quantity > 0 else None,
+            }
         payload["retirements"] = [
             retirement_payload(record)
             for record in reel.retirements.select_related("reel", "reversal").order_by("-retired_at", "-pk")
@@ -1465,6 +1501,7 @@ def attention(scope, user=None):
     snapshot = Snapshot(scope, index.parts.keys())
     exceptions = []
     low = []
+    unknown = []
     payloads = {}
 
     def payload(reel):
@@ -1490,6 +1527,9 @@ def attention(scope, user=None):
         if snapshot.alert(reel) == "open":
             low.append(payload(reel))
             attention_reels.add(reel.code)
+        if snapshot.unknown_alert(reel) == "open":
+            unknown.append(payload(reel))
+            attention_reels.add(reel.code)
     retire = [payload(reel) for reel in printers.retire_suggestions(scope.plugin, snapshot.reels, snapshot.readings)]
     attention_reels.update(reel["code"] for reel in retire)
     unsplit = [
@@ -1503,11 +1543,13 @@ def attention(scope, user=None):
     ]
     exceptions.sort(key=lambda reel: reel["code"])
     low.sort(key=lambda reel: (Decimal(reel["latest_reading"]["percent"]), reel["code"]))
+    unknown.sort(key=lambda reel: reel["code"])
     retire.sort(key=lambda reel: (Decimal(reel["latest_reading"]["percent"]), reel["code"]))
     return {
         "exceptions": exceptions,
         "unsplit": unsplit,
         "low_alerts": low,
+        "unknown_remaining": unknown,
         "retire_suggestions": retire,
         "low_percent": scope.low_percent,
         "printer_health": printers.health(scope.plugin),

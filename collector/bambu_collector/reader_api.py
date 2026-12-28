@@ -31,7 +31,7 @@ REGISTER_WINDOW_S = 60.0
 
 THUMB_PATH_RE = re.compile(r"^/api/v1/thumbnails/(\d+)$")
 REEL_PATH_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})$", re.IGNORECASE)
-REEL_ACTION_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})/(remaining|retire|unretire|shelve|open-sealed)$", re.IGNORECASE)
+REEL_ACTION_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})/(remaining|retire|unretire|shelve|open-sealed|mark-sealed|dismiss-unknown)$", re.IGNORECASE)
 HEX_RE = re.compile(r"^[0-9A-F]{4,64}$")
 CODE_RE = re.compile(r"^[A-HJ-NP-Z2-9]{4}$")
 
@@ -240,6 +240,7 @@ def _compile_scan_response(upstream_data, tag_out, *, cached=False):
             remaining_pct = float(raw_percent) if raw_percent is not None else None
         except (TypeError, ValueError):
             remaining_pct = None
+        mark_sealed_warn = reel_raw.get("mark_sealed_warning") if isinstance(reel_raw.get("mark_sealed_warning"), dict) else None
         reel_out = {
             "code": reel_raw.get("code"),
             "status": reel_raw.get("status"),
@@ -257,6 +258,12 @@ def _compile_scan_response(upstream_data, tag_out, *, cached=False):
                 "pk": sealed_from.get("pk"),
                 "name": sealed_from.get("name") or "",
             } if isinstance(sealed_from, dict) else None,
+            "mark_sealed_warning": {
+                "warn": bool(mark_sealed_warn.get("warn")),
+                "reasons": [str(r) for r in (mark_sealed_warn.get("reasons") or [])],
+            } if mark_sealed_warn is not None else {"warn": False, "reasons": []},
+            "has_telemetry": bool(reel_raw.get("has_telemetry")),
+            "unknown_remaining_alert": reel_raw.get("unknown_remaining_alert") or "none",
             "stock": {
                 "pk": stock.get("pk"),
                 "part": stock.get("part"),
@@ -675,11 +682,17 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                     "api_version": API_VERSION,
                     "needs_shelving": list(data.get("needs_shelving") or []),
                     "loaded_low": list(data.get("loaded_low") or []),
+                    "unknown_remaining": list(data.get("unknown_remaining") or []),
                     "low_percent": data.get("low_percent", 20),
                     "counts": data.get("counts") or {
                         "needs_shelving": len(data.get("needs_shelving") or []),
                         "loaded_low": len(data.get("loaded_low") or []),
-                        "total": len(data.get("needs_shelving") or []) + len(data.get("loaded_low") or []),
+                        "unknown_remaining": len(data.get("unknown_remaining") or []),
+                        "total": (
+                            len(data.get("needs_shelving") or [])
+                            + len(data.get("loaded_low") or [])
+                            + len(data.get("unknown_remaining") or [])
+                        ),
                     },
                     "fetched_at": data.get("fetched_at") or _utc_now(),
                     "cached": False,
