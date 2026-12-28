@@ -236,6 +236,79 @@ class ReaderAPITests(unittest.TestCase):
         status, _, _ = self._req("GET", "/api/v1/thumbnails/999", token=token, reader_id=rid)
         self.assertEqual(status, 404)
 
+    def test_registry_approve_code_guard_rename_and_preissued_hash(self):
+        import hashlib
+
+        self.assertFalse(self.registry.has_pending())
+        reg = self.registry.register("pi-bench-1", name="Bench Pi", app_version="0.2.0", ip="10.0.0.20")
+        self.assertTrue(self.registry.has_pending())
+        code = reg["pairing_code"]
+
+        with self.assertRaises(ValueError):
+            self.registry.approve("pi-bench-1", expected_code="ZZZ-999")
+
+        approved = self.registry.approve("pi-bench-1", expected_code=code, name="Bench Scanner")
+        self.assertEqual(approved["status"], "approved")
+        self.assertEqual(approved["name"], "Bench Scanner")
+        self.assertFalse(self.registry.has_pending())
+
+        renamed = self.registry.rename("pi-bench-1", "Workshop Bench")
+        self.assertEqual(renamed["name"], "Workshop Bench")
+
+        token = "bcr_test_hashed_token_value_123456"
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with self.assertRaises(ValueError):
+            self.registry.create_preissued_with_hash("Bad", "not-a-hash")
+
+        created = self.registry.create_preissued_with_hash("Manual Pi", digest, reader_id="pi-manual-1")
+        self.assertEqual(created["status"], "approved")
+        self.assertTrue(created["token_claimed"])
+        verified = self.registry.verify(token, reader_id="pi-manual-1", ip="10.0.0.21")
+        self.assertIsNotNone(verified)
+        self.assertEqual(verified["reader_id"], "pi-manual-1")
+        self.assertEqual(verified["last_ip"], "10.0.0.21")
+
+        with self.assertRaises(ValueError):
+            self.registry.create_preissued_with_hash("Dup", digest, reader_id="pi-manual-1")
+
+    def test_reader_api_notifies_collector_on_register_and_claim(self):
+        events = []
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(self.collector, self.registry, on_reader_change=lambda: events.append("changed")),
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def call(path, data):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(data).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode())
+
+            st, reg = call("/api/v1/readers/register", {"reader_id": "pi-notify-1", "name": "Notify"})
+            self.assertEqual(st, 201)
+            self.assertEqual(len(events), 1)
+
+            # Still pending claim should not wake collector repeatedly
+            st, _ = call("/api/v1/readers/claim", {"reader_id": "pi-notify-1", "claim_secret": reg["claim_secret"]})
+            self.assertEqual(st, 200)
+            self.assertEqual(len(events), 1)
+
+            self.registry.approve("pi-notify-1", expected_code=reg["pairing_code"])
+            st, claimed = call("/api/v1/readers/claim", {"reader_id": "pi-notify-1", "claim_secret": reg["claim_secret"]})
+            self.assertEqual(st, 200)
+            self.assertIn("token", claimed)
+            self.assertEqual(len(events), 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

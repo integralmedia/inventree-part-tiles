@@ -828,3 +828,143 @@ class SlotLocationTests(PrinterBase):
         self.assertEqual(res_unlinked["match_state"], "unlinked")
         self.assertIsNone(res_unlinked["reel"])
         self.assertEqual(ObservedTag.objects.count(), before_count)
+
+    def test_heartbeat_syncs_readers_dispatches_commands_and_applies_results(self):
+        import hashlib
+        from tile_view_plugin.models import CollectorCommand, PrinterEvent
+
+        fp = printers.enroll({"public_key": public_pem(self.keys[0]), "version": "test"})["fingerprint"]
+        key = CollectorKey.objects.get(fingerprint=fp)
+        printers.approve_key(self.user, key.fingerprint)
+        key.refresh_from_db()
+        viewer = get_user_model().objects.create(username="reader-viewer", is_staff=False)
+
+        # Heartbeat stores sanitized reader metadata (drops any secret/hash fields)
+        res = printers.heartbeat(self.plugin, key, {
+            "version": "1.1.0",
+            "queue_depth": 0,
+            "readers": [{
+                "reader_id": "pi-lab-1",
+                "name": "Lab Scanner",
+                "status": "pending",
+                "pairing_code": "ABC-DEF",
+                "token_hash": "should-never-be-stored",
+                "claim_secret_hash": "should-never-be-stored",
+                "token_claimed": False,
+                "app_version": "0.1.0",
+                "last_seen_at": timezone.now().isoformat(),
+                "last_ip": "10.0.0.55",
+            }],
+        })
+        self.assertEqual(res["commands"], [])
+        key.refresh_from_db()
+        stored = key.heartbeat["readers"]
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["pairing_code"], "ABC-DEF")
+        self.assertNotIn("token_hash", stored[0])
+        self.assertNotIn("claim_secret_hash", stored[0])
+        self.assertEqual(PrinterEvent.objects.filter(kind="reader_registered").count(), 1)
+
+        # Repeating heartbeat with same pending reader does not spam duplicate audit event
+        printers.heartbeat(self.plugin, key, {"version": "1.1.0", "queue_depth": 0, "readers": stored})
+        self.assertEqual(PrinterEvent.objects.filter(kind="reader_registered").count(), 1)
+
+        # Pending attention counts visible only to staff
+        self.assertEqual(printers.pending_settings_counts(self.user)["pending_readers"], 1)
+        self.assertEqual(printers.pending_settings_counts(viewer)["total"], 0)
+
+        # Queue approve command and dispatch on next heartbeat
+        cmd = printers.queue_reader_approve(self.user, {
+            "reader_id": "pi-lab-1", "pairing_code": "abc-def", "name": "Workshop Lab",
+        })
+        hb2 = printers.heartbeat(self.plugin, key, {"version": "1.1.0", "queue_depth": 0})
+        self.assertEqual(len(hb2["commands"]), 1)
+        self.assertEqual(hb2["commands"][0]["id"], cmd["id"])
+        self.assertEqual(hb2["commands"][0]["kind"], "reader_approve")
+        self.assertEqual(hb2["commands"][0]["payload"]["pairing_code"], "ABC-DEF")
+        self.assertEqual(CollectorCommand.objects.get(pk=cmd["id"]).status, "dispatched")
+
+        # Duplicate heartbeat right away does not re-dispatch recently dispatched command
+        hb3 = printers.heartbeat(self.plugin, key, {"version": "1.1.0", "queue_depth": 0})
+        self.assertEqual(hb3["commands"], [])
+
+        # Stale dispatched command is re-dispatched after COMMAND_REDISPATCH
+        CollectorCommand.objects.filter(pk=cmd["id"]).update(dispatched_at=timezone.now() - timedelta(seconds=90))
+        hb4 = printers.heartbeat(self.plugin, key, {"version": "1.1.0", "queue_depth": 0})
+        self.assertEqual(len(hb4["commands"]), 1)
+
+        # Applying result marks done idempotently
+        printers.heartbeat(self.plugin, key, {
+            "version": "1.1.0",
+            "queue_depth": 0,
+            "readers": [{**stored[0], "status": "approved", "name": "Workshop Lab", "pairing_code": None, "token_claimed": True}],
+            "command_results": [{"id": cmd["id"], "status": "done", "result": {"reader": {"reader_id": "pi-lab-1"}, "token": "drop-me"}}],
+        })
+        done_cmd = CollectorCommand.objects.get(pk=cmd["id"])
+        self.assertEqual(done_cmd.status, "done")
+        self.assertNotIn("token", done_cmd.result)
+        # Re-reporting failure cannot overwrite a done command
+        printers.heartbeat(self.plugin, key, {
+            "version": "1.1.0",
+            "queue_depth": 0,
+            "command_results": [{"id": cmd["id"], "status": "failed", "error": "late"}],
+        })
+        done_cmd.refresh_from_db()
+        self.assertEqual(done_cmd.status, "done")
+
+        # Pre-issued reader create never stores plaintext token in DB
+        c_cmd, token, issued = printers.queue_reader_create(self.user, {"name": "Bench Pi"})
+        self.assertTrue(token.startswith("bcr_"))
+        db_cmd = CollectorCommand.objects.get(pk=c_cmd["id"])
+        self.assertNotIn(token, str(db_cmd.payload))
+        self.assertEqual(db_cmd.payload["token_hash"], hashlib.sha256(token.encode()).hexdigest())
+        self.assertEqual(db_cmd.payload["reader_id"], issued["reader_id"])
+
+    def test_settings_views_permissions_and_config_command_header(self):
+        from tile_view_plugin.api import (
+            CollectorSettingsUpdateView, ReaderCreateView, SettingsView,
+        )
+
+        fp = printers.enroll({"public_key": public_pem(self.keys[0]), "version": "test"})["fingerprint"]
+        key = CollectorKey.objects.get(fingerprint=fp)
+        printers.approve_key(self.user, key.fingerprint)
+        viewer = get_user_model().objects.create(username="settings-viewer", is_staff=False)
+
+        # Non-staff cannot access settings view
+        with mock.patch("tile_view_plugin.api.check_user_permission", return_value=True):
+            denied = self.api(SettingsView, user=viewer)
+        self.assertEqual(denied.status_code, 403)
+
+        # Staff can read settings overview
+        data = self.api(SettingsView, user=self.user).data
+        self.assertIn("readers", data)
+        self.assertIn("collector_settings", data)
+
+        # Config view emits X-Collector-Commands header (0 then 1)
+        req0 = APIRequestFactory().get("/config/", HTTP_X_COLLECTOR_KEY=key.fingerprint)
+        force_authenticate(req0, user=self.collector)
+        resp0 = CollectorConfigView.as_view(plugin=self.plugin)(req0)
+        self.assertEqual(resp0["X-Collector-Commands"], "0")
+        etag = resp0["ETag"]
+
+        create_resp = self.api(ReaderCreateView, method="post", data={"name": "Rack Pi"}, user=self.user)
+        self.assertEqual(create_resp.status_code, 202)
+        self.assertTrue(create_resp.data["issued_token"].startswith("bcr_"))
+
+        req304 = APIRequestFactory().get("/config/", HTTP_X_COLLECTOR_KEY=key.fingerprint, HTTP_IF_NONE_MATCH=etag)
+        force_authenticate(req304, user=self.collector)
+        resp304 = CollectorConfigView.as_view(plugin=self.plugin)(req304)
+        self.assertEqual(resp304.status_code, 304)
+        self.assertEqual(resp304["X-Collector-Commands"], "1")
+
+        # Operational settings validation
+        saved = {}
+        with mock.patch.object(self.plugin, "set_setting", side_effect=lambda k, v: saved.__setitem__(k, v)):
+            updated = self.api(
+                CollectorSettingsUpdateView, method="post",
+                data={"auto_remaining": False, "pushall_minutes": 20}, user=self.user,
+            )
+            bad = self.api(CollectorSettingsUpdateView, method="post", data={"unknown_key": 1}, user=self.user)
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(saved["BAMBU_PUSHALL_MINUTES"], 20)
+        self.assertEqual(bad.status_code, 400)

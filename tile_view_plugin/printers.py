@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 from datetime import timedelta, timezone as dt_timezone
 from decimal import Decimal
 
@@ -26,6 +27,7 @@ from .models import (
     AmsAttachment,
     AmsUnit,
     AutoRemainingExclusion,
+    CollectorCommand,
     CollectorKey,
     DiscoveredPrinter,
     FilamentReel,
@@ -39,6 +41,7 @@ from .models import (
 )
 from .scope import (
     AUTO_REMAINING,
+    AUTO_SLOT_LOCATIONS,
     COLLECTOR_USER,
     DISCOVERY,
     FRESH_MINUTES,
@@ -46,6 +49,8 @@ from .scope import (
     PUSHALL_MINUTES,
     REMINDER_HOURS,
     RETENTION_DAYS,
+    RETIRE_PERCENT,
+    UNLOADED_REMINDER_HOURS,
     remaining_thresholds,
 )
 from .reels import (
@@ -62,6 +67,8 @@ UUID_NS = "bambu-uuid"
 TAG_NS = "bambu-tag"
 NAMESPACES = (UUID_NS, TAG_NS)
 COLLECTOR_OFFLINE = timedelta(minutes=3)
+COMMAND_REDISPATCH = timedelta(seconds=60)
+READER_ONLINE = timedelta(minutes=2)
 FUTURE_SKEW = timedelta(minutes=2)
 MIN_KEY_BITS = 3072
 HEX = re.compile(r"^[0-9A-F]{8,64}$")
@@ -69,6 +76,30 @@ COLOR_HEX = re.compile(r"^[0-9A-F]{6}([0-9A-F]{2})?$")
 SERIAL = re.compile(r"^[0-9A-Z]{6,40}$")
 HOST = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,255}$")
 ACCESS_CODE = re.compile(r"^[A-Za-z0-9]{6,32}$")
+READER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
+PAIRING_CODE_RE = re.compile(r"^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$")
+READER_STATUSES = ("pending", "approved", "revoked")
+COLLECTOR_SETTING_DEFS = [
+    ("auto_remaining", AUTO_REMAINING, bool, "Printer remaining estimates",
+     "Save remaining estimates reported by Bambu printers for RFID-linked reels."),
+    ("discovery", DISCOVERY, bool, "Printer discovery",
+     "Let the collector report Bambu printers discovered on the local network."),
+    ("auto_slot_locations", AUTO_SLOT_LOCATIONS, bool, "Move reels with printer slots",
+     "Keep stock locations for each printer, AMS and slot and move reels automatically."),
+    ("fresh_minutes", FRESH_MINUTES, int, "Data freshness (minutes)",
+     "Observations older than this are shown as stale and never saved as estimates."),
+    ("pushall_minutes", PUSHALL_MINUTES, int, "Full refresh interval (minutes)",
+     "How often the collector requests a full status report from each printer (min 5)."),
+    ("retire_percent", RETIRE_PERCENT, int, "Suggest retiring at (%)",
+     "Suggest retiring a reel when its printer estimate is at or below this percentage."),
+    ("reminder_hours", REMINDER_HOURS, int, "Unlinked tag reminder (hours)",
+     "Repeat unlinked-tag notifications after this many hours (0 = once per insertion)."),
+    ("unloaded_reminder_hours", UNLOADED_REMINDER_HOURS, int, "Shelving reminder (hours)",
+     "Notify when reels wait this long in Unloaded (0 = never)."),
+    ("retention_days", RETENTION_DAYS, int, "Event retention (days)",
+     "Delete routine non-audit printer events after this many days."),
+]
+ALLOWED_SERVICE_COMMANDS = ("readers_sync", "printers_reconnect")
 PROBLEM_STATES = {
     "auth_failed": "rejected the access code",
     "unreachable": "is unreachable",
@@ -287,12 +318,115 @@ def parse_time(value, field):
     return parsed if settings.USE_TZ else timezone.make_naive(parsed)
 
 
+def _clean_readers(raw):
+    """Sanitize reader inventory reported by the collector. Never retains hashes or secrets."""
+    if not isinstance(raw, list):
+        return None
+    cleaned = []
+    seen = set()
+    for item in raw[:200]:
+        if not isinstance(item, dict):
+            continue
+        rid = str(item.get("reader_id") or "").strip()
+        if not READER_ID_RE.match(rid) or rid in seen:
+            continue
+        seen.add(rid)
+        status = str(item.get("status") or "").strip().lower()
+        if status not in READER_STATUSES:
+            continue
+        raw_code = str(item.get("pairing_code") or "").strip().upper()
+        pairing_code = raw_code if PAIRING_CODE_RE.match(raw_code) else None
+        cleaned.append({
+            "reader_id": rid,
+            "name": re.sub(r"\s+", " ", str(item.get("name") or rid)).strip()[:80] or rid,
+            "status": status,
+            "pairing_code": pairing_code if status == "pending" else None,
+            "token_claimed": bool(item.get("token_claimed")),
+            "app_version": str(item.get("app_version") or "")[:40],
+            "created_at": str(item.get("created_at") or "")[:40] or None,
+            "approved_at": str(item.get("approved_at") or "")[:40] or None,
+            "revoked_at": str(item.get("revoked_at") or "")[:40] or None,
+            "last_seen_at": str(item.get("last_seen_at") or "")[:40] or None,
+            "last_ip": str(item.get("last_ip") or "")[:64],
+        })
+    return cleaned
+
+
+def pending_command_count(key):
+    if key is None or key.status != CollectorKey.Status.APPROVED:
+        return 0
+    return CollectorCommand.objects.filter(
+        collector_key=key,
+        status__in=(CollectorCommand.Status.PENDING, CollectorCommand.Status.DISPATCHED),
+    ).count()
+
+
+def _command_dict(cmd):
+    payload = cmd.payload if isinstance(cmd.payload, dict) else {}
+    safe_payload = {k: v for k, v in payload.items() if k != "token_hash"}
+    return {
+        "id": cmd.pk,
+        "kind": cmd.kind,
+        "payload": safe_payload,
+        "status": cmd.status,
+        "error": cmd.error,
+        "created_at": stamp(cmd.created_at),
+        "created_by": cmd.created_by_name,
+        "dispatched_at": stamp(cmd.dispatched_at),
+        "completed_at": stamp(cmd.completed_at),
+    }
+
+
+def _apply_command_results(key, results, now):
+    if not isinstance(results, list):
+        return
+    ids = []
+    for item in results[:50]:
+        if isinstance(item, dict) and isinstance(item.get("id"), int):
+            ids.append(item["id"])
+    if not ids:
+        return
+    commands = {
+        cmd.pk: cmd
+        for cmd in CollectorCommand.objects.select_for_update().filter(collector_key=key, pk__in=ids)
+    }
+    for item in results[:50]:
+        if not isinstance(item, dict) or item.get("id") not in commands:
+            continue
+        cmd = commands[item["id"]]
+        if cmd.status in (CollectorCommand.Status.DONE, CollectorCommand.Status.FAILED):
+            continue
+        outcome = "done" if item.get("status") == "done" else "failed"
+        cmd.status = outcome
+        cmd.completed_at = now
+        cmd.error = str(item.get("error") or "")[:250] if outcome == "failed" else ""
+        if isinstance(item.get("result"), dict):
+            cmd.result = {k: v for k, v in item["result"].items() if k != "token"}
+        cmd.save(update_fields=["status", "completed_at", "error", "result"])
+        rid = (cmd.payload or {}).get("reader_id") or ""
+        if outcome == "done":
+            label = {
+                "reader_approve": f"Approved Pi scanner {rid}",
+                "reader_revoke": f"Revoked Pi scanner {rid}",
+                "reader_delete": f"Deleted Pi scanner {rid}",
+                "reader_rename": f"Renamed Pi scanner {rid}",
+                "reader_create": f"Created pre-issued Pi scanner {rid}",
+                "readers_sync": "Synced Pi scanner inventory",
+                "printers_reconnect": "Reconnected all printer links",
+            }.get(cmd.kind, f"Completed collector command {cmd.kind}")
+            event(cmd.kind, audit=cmd.kind != "readers_sync", message=label, command_id=cmd.pk, reader_id=rid)
+        else:
+            event(f"{cmd.kind}_failed", audit=True, message=f"Collector command {cmd.kind} failed: {cmd.error}",
+                  command_id=cmd.pk, reader_id=rid, error=cmd.error)
+
+
 @transaction.atomic
 def heartbeat(plugin, key, data):
     if key is None:
         raise PermissionDenied("Enroll the collector key first.")
     now = timezone.now()
     key = CollectorKey.objects.select_for_update().get(pk=key.pk)
+    previous_hb = key.heartbeat if isinstance(key.heartbeat, dict) else {}
     states = data.get("printers") if isinstance(data.get("printers"), dict) else {}
     key.last_seen_at = now
     key.collector_version = str(data.get("version") or key.collector_version)[:40]
@@ -300,11 +434,28 @@ def heartbeat(plugin, key, data):
         depth = max(0, int(data.get("queue_depth") or 0))
     except (TypeError, ValueError):
         raise ValidationError({"queue_depth": "Send a whole number."})
-    key.heartbeat = {
+    hb = {
         "queue_depth": depth,
         "started_at": data.get("started_at"),
         "discovery": data.get("discovery"),
     }
+    cleaned_readers = _clean_readers(data.get("readers")) if "readers" in data else None
+    if cleaned_readers is not None:
+        prev_pending = {
+            (row.get("reader_id"), row.get("pairing_code"))
+            for row in (previous_hb.get("readers") or [])
+            if isinstance(row, dict) and row.get("status") == "pending"
+        }
+        for row in cleaned_readers:
+            if row["status"] == "pending" and (row["reader_id"], row["pairing_code"]) not in prev_pending:
+                event("reader_registered", audit=True, reader_id=row["reader_id"], pairing_code=row["pairing_code"],
+                      message=f"Pi scanner {row['name']} waiting for approval (code {row['pairing_code']})")
+        hb["readers"] = cleaned_readers
+        hb["readers_updated_at"] = stamp(now)
+    elif "readers" in previous_hb:
+        hb["readers"] = previous_hb["readers"]
+        hb["readers_updated_at"] = previous_hb.get("readers_updated_at")
+    key.heartbeat = hb
     prune = key.last_pruned_at is None or now - key.last_pruned_at > timedelta(days=1)
     if prune:
         key.last_pruned_at = now
@@ -326,9 +477,25 @@ def heartbeat(plugin, key, data):
         if state.get("firmware"):
             printer.firmware = str(state["firmware"])[:40]
         printer.save()
+    commands_out = []
+    if key.status == CollectorKey.Status.APPROVED:
+        if "command_results" in data:
+            _apply_command_results(key, data.get("command_results"), now)
+        cutoff = now - COMMAND_REDISPATCH
+        pending_cmds = list(
+            CollectorCommand.objects.select_for_update()
+            .filter(collector_key=key)
+            .filter(Q(status=CollectorCommand.Status.PENDING) | Q(status=CollectorCommand.Status.DISPATCHED, dispatched_at__lt=cutoff))
+            .order_by("created_at", "pk")[:20]
+        )
+        for cmd in pending_cmds:
+            cmd.status = CollectorCommand.Status.DISPATCHED
+            cmd.dispatched_at = now
+            cmd.save(update_fields=["status", "dispatched_at"])
+            commands_out.append({"id": cmd.pk, "kind": cmd.kind, "payload": cmd.payload})
     if prune:
         prune_history(plugin, now)
-    return {"status": key.status}
+    return {"status": key.status, "commands": commands_out}
 
 
 def prune_history(plugin, now=None):
@@ -1584,3 +1751,238 @@ def reader_lookup(plugin, data):
             chain = [item["part"]] + [pk for pk in (fil["members"] if fil else []) if pk != item["part"]]
             suggestions.append({**item, "thumbnail_part_pk": _thumbnail_part_pk(chain)})
     return {"match_state": "unlinked", "reel": None, "suggestions": suggestions, "thumbnail_part_pk": None, "mismatch": None}
+
+
+# ── Settings view, Pi scanners & collector commands (staff) ─────────────────
+
+def _clean_reader_id(value):
+    rid = str(value or "").strip()
+    if not READER_ID_RE.match(rid):
+        raise ValidationError({"reader_id": "Enter a valid reader ID (3-64 letters, digits, '.', '_' or '-')."})
+    return rid
+
+
+def _clean_reader_name(value, required=True):
+    text = re.sub(r"\s+", " ", str(value or "")).strip()[:80]
+    if required and not text:
+        raise ValidationError({"name": "Enter a scanner name."})
+    return text
+
+
+def _clean_pairing_code(value):
+    if value in (None, ""):
+        return None
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", str(value)).upper()
+    if len(cleaned) != 6:
+        raise ValidationError({"pairing_code": "Pairing code must be 6 characters (e.g. ABC-DEF)."})
+    return f"{cleaned[:3]}-{cleaned[3:]}"
+
+
+def _require_approved_key():
+    key = approved_key()
+    if key is None:
+        raise ValidationError({"detail": "Approve the Bambu collector key before sending commands."})
+    return key
+
+
+@transaction.atomic
+def queue_command(user, kind, payload, *, message=""):
+    key = _require_approved_key()
+    cmd = CollectorCommand.objects.create(
+        collector_key=key,
+        kind=kind,
+        payload=payload,
+        created_by=user,
+        created_by_name=user_name(user),
+    )
+    if message:
+        event(f"{kind}_queued", audit=kind != "readers_sync", user=user, command_id=cmd.pk, message=message)
+    return _command_dict(cmd)
+
+
+def queue_reader_approve(user, data):
+    rid = _clean_reader_id(data.get("reader_id"))
+    pairing_code = _clean_pairing_code(data.get("pairing_code"))
+    name = _clean_reader_name(data.get("name"), required=False) if "name" in data and data.get("name") not in (None, "") else None
+    payload = {"reader_id": rid}
+    if pairing_code:
+        payload["pairing_code"] = pairing_code
+    if name:
+        payload["name"] = name
+    return queue_command(user, "reader_approve", payload, message=f"Queued approval for Pi scanner {rid}")
+
+
+def queue_reader_revoke(user, data):
+    rid = _clean_reader_id(data.get("reader_id"))
+    return queue_command(user, "reader_revoke", {"reader_id": rid}, message=f"Queued revoke for Pi scanner {rid}")
+
+
+def queue_reader_delete(user, data):
+    rid = _clean_reader_id(data.get("reader_id"))
+    return queue_command(user, "reader_delete", {"reader_id": rid}, message=f"Queued delete for Pi scanner {rid}")
+
+
+def queue_reader_rename(user, data):
+    rid = _clean_reader_id(data.get("reader_id"))
+    name = _clean_reader_name(data.get("name"), required=True)
+    return queue_command(user, "reader_rename", {"reader_id": rid, "name": name}, message=f"Queued rename for Pi scanner {rid} to '{name}'")
+
+
+def queue_reader_create(user, data):
+    name = _clean_reader_name(data.get("name"), required=True)
+    raw_rid = str(data.get("reader_id") or "").strip()
+    rid = _clean_reader_id(raw_rid) if raw_rid else f"reader-{secrets.token_hex(4)}"
+    token = f"bcr_{secrets.token_urlsafe(32)}"
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cmd = queue_command(
+        user,
+        "reader_create",
+        {"reader_id": rid, "name": name, "token_hash": token_hash},
+        message=f"Queued pre-issued Pi scanner {rid} ({name})",
+    )
+    return cmd, token, {"reader_id": rid, "name": name}
+
+
+def queue_service_command(user, data):
+    kind = str(data.get("kind") or "").strip()
+    if kind not in ALLOWED_SERVICE_COMMANDS:
+        raise ValidationError({"kind": f"Unknown collector command '{kind}'."})
+    label = {
+        "readers_sync": "Requested scanner inventory sync",
+        "printers_reconnect": "Queued reconnect for all printers",
+    }[kind]
+    return queue_command(user, kind, {}, message=label)
+
+
+def pending_settings_counts(user):
+    if not (user and user.is_staff):
+        return {"pending_readers": 0, "pending_collector_key": False, "pending_tls": 0, "total": 0}
+    key = approved_key()
+    hb = key.heartbeat if key and isinstance(key.heartbeat, dict) else {}
+    readers = hb.get("readers") if isinstance(hb.get("readers"), list) else []
+    pending_readers = sum(1 for row in readers if isinstance(row, dict) and row.get("status") == "pending")
+    pending_key = CollectorKey.objects.filter(status=CollectorKey.Status.PENDING).exists()
+    pending_tls = Printer.objects.exclude(tls_offered_sha256="").count()
+    return {
+        "pending_readers": pending_readers,
+        "pending_collector_key": pending_key,
+        "pending_tls": pending_tls,
+        "total": pending_readers + (1 if pending_key else 0) + pending_tls,
+    }
+
+
+def _reader_online(last_seen_at, now):
+    if not last_seen_at:
+        return False
+    try:
+        parsed = parse_time(last_seen_at, "last_seen_at")
+    except ValidationError:
+        return False
+    return now - parsed <= READER_ONLINE
+
+
+def collector_settings_payload(plugin):
+    items = []
+    for field, key, typ, label, help_text in COLLECTOR_SETTING_DEFS:
+        default = plugin.SETTINGS.get(key, {}).get("default")
+        value = setting(plugin, key, default if default is not None else (False if typ is bool else 0))
+        items.append({
+            "key": field,
+            "type": "bool" if typ is bool else "int",
+            "label": label,
+            "help": help_text,
+            "value": value,
+        })
+    return items
+
+
+def update_collector_settings(plugin, user, data):
+    from django.core.exceptions import ValidationError as DjangoValidationError
+
+    if not isinstance(data, dict):
+        raise ValidationError({"detail": "Send a JSON object of settings."})
+    def_map = {field: (key, typ, label) for field, key, typ, label, _ in COLLECTOR_SETTING_DEFS}
+    changed = []
+    errors = {}
+    validated = []
+    for field, raw_value in data.items():
+        if field not in def_map:
+            errors[field] = "Unknown or non-editable setting."
+            continue
+        setting_key, typ, label = def_map[field]
+        if typ is bool:
+            if not isinstance(raw_value, bool):
+                errors[field] = "Send true or false."
+                continue
+            value = raw_value
+        else:
+            if isinstance(raw_value, bool):
+                errors[field] = "Enter a whole number."
+                continue
+            try:
+                value = int(raw_value)
+            except (TypeError, ValueError):
+                errors[field] = "Enter a whole number."
+                continue
+        validators = plugin.SETTINGS.get(setting_key, {}).get("validator") or []
+        if not isinstance(validators, list):
+            validators = [validators]
+        try:
+            for validator in validators:
+                validator(value)
+        except (DjangoValidationError, ValueError) as exc:
+            errors[field] = str(exc)
+            continue
+        validated.append((field, setting_key, label, value))
+    if errors:
+        raise ValidationError(errors)
+    for field, setting_key, label, value in validated:
+        current = setting(plugin, setting_key, plugin.SETTINGS.get(setting_key, {}).get("default"))
+        if current != value:
+            plugin.set_setting(setting_key, value)
+            changed.append(f"{label}={value}")
+    if changed:
+        event("collector_settings", audit=True, user=user, changes=changed,
+              message=f"Updated collector settings: {', '.join(changed)}")
+    return changed
+
+
+def settings_overview(plugin, user):
+    """Unified payload for the Filament Dashboard Settings tab (staff only)."""
+    now = timezone.now()
+    data = overview(plugin, user)
+    key = approved_key()
+    hb = key.heartbeat if key and isinstance(key.heartbeat, dict) else {}
+    raw_readers = hb.get("readers") if isinstance(hb.get("readers"), list) else []
+    recent_cmds = list(CollectorCommand.objects.filter(collector_key=key).order_by("-created_at", "-pk")[:25]) if key else []
+    active_by_reader = {}
+    for cmd in recent_cmds:
+        if cmd.status in (CollectorCommand.Status.PENDING, CollectorCommand.Status.DISPATCHED):
+            rid = (cmd.payload or {}).get("reader_id")
+            if rid and rid not in active_by_reader:
+                active_by_reader[rid] = _command_dict(cmd)
+    readers = []
+    for row in raw_readers:
+        if not isinstance(row, dict) or not row.get("reader_id"):
+            continue
+        rid = row["reader_id"]
+        readers.append({
+            **row,
+            "online": _reader_online(row.get("last_seen_at"), now),
+            "pending_command": active_by_reader.get(rid),
+        })
+    status_rank = {"pending": 0, "approved": 1, "revoked": 2}
+    readers.sort(key=lambda r: (status_rank.get(r.get("status"), 9), r.get("name", "").lower(), r.get("reader_id", "")))
+    if data.get("collector"):
+        data["collector"]["online"] = bool(
+            key and key.last_seen_at is not None and now - key.last_seen_at <= COLLECTOR_OFFLINE
+        )
+    data["readers"] = readers
+    data["readers_updated_at"] = hb.get("readers_updated_at")
+    data["commands"] = [_command_dict(cmd) for cmd in recent_cmds]
+    data["has_active_commands"] = any(
+        cmd.status in (CollectorCommand.Status.PENDING, CollectorCommand.Status.DISPATCHED) for cmd in recent_cmds
+    )
+    data["collector_settings"] = collector_settings_payload(plugin)
+    data["settings_attention"] = pending_settings_counts(user)
+    return data

@@ -1459,7 +1459,7 @@ def variant_retirements(scope, part, offset=0):
     }
 
 
-def attention(scope):
+def attention(scope, user=None):
     """Active reels with stock exceptions, and open low-remaining alerts, across the filament scope."""
     index = PartIndex(scope)
     snapshot = Snapshot(scope, index.parts.keys())
@@ -1511,6 +1511,7 @@ def attention(scope):
         "retire_suggestions": retire,
         "low_percent": scope.low_percent,
         "printer_health": printers.health(scope.plugin),
+        "settings_attention": printers.pending_settings_counts(user),
         "to_shelve": to_shelve,
         "reels_needing_attention": len(attention_reels),
     }

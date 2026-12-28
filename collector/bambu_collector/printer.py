@@ -80,6 +80,9 @@ class PrinterLink(threading.Thread):
         else:
             self.config = config
 
+    def reconnect(self):
+        self.changed.set()
+
     def stop(self):
         self.stopping = True
         self.changed.set()

@@ -247,6 +247,31 @@ class CollectorKey(models.Model):
         ]
 
 
+class CollectorCommand(models.Model):
+    """Audited command queued by staff for the approved collector to execute on its next heartbeat."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        DISPATCHED = "dispatched", "Dispatched"
+        DONE = "done", "Done"
+        FAILED = "failed", "Failed"
+
+    collector_key = models.ForeignKey(CollectorKey, on_delete=models.CASCADE, related_name="commands")
+    kind = models.CharField(max_length=32, db_index=True)
+    payload = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING, db_index=True)
+    result = models.JSONField(default=dict, blank=True)
+    error = models.CharField(max_length=250, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    created_by_name = models.CharField(max_length=150, blank=True)
+    dispatched_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+
+
 class Printer(models.Model):
     serial = models.CharField(max_length=40, unique=True)
     name = models.CharField(max_length=100)

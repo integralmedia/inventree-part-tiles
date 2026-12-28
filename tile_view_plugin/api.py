@@ -106,7 +106,7 @@ class VariantRetirementsView(FilamentView):
 class AttentionView(FilamentView):
     def get(self, request):
         self.check_view(request)
-        return Response(dashboard.attention(self.scope()))
+        return Response(dashboard.attention(self.scope(), request.user))
 
 
 class LocationsView(FilamentView):
@@ -323,13 +323,15 @@ class CollectorEnrollView(CollectorView):
 
 class CollectorConfigView(CollectorView):
     def get(self, request):
-        payload, etag = printers.collector_config(self.plugin, self.collector_key(request))
+        key = self.collector_key(request)
+        payload, etag = printers.collector_config(self.plugin, key)
         if request.headers.get("If-None-Match") == etag:
             response = Response(status=304)
         else:
             response = Response(payload)
         response["ETag"] = etag
         response["Cache-Control"] = "no-store"
+        response["X-Collector-Commands"] = str(printers.pending_command_count(key))
         return response
 
 
@@ -542,6 +544,68 @@ class LocationSyncView(PrinterAdminView):
         return Response(locations.sync(self.plugin, request.user, dry_run=bool(request.data.get("dry_run"))))
 
 
+class SettingsView(FilamentView):
+    def get(self, request):
+        self.check_view(request)
+        if not request.user.is_staff:
+            raise PermissionDenied("Only staff can view settings.")
+        return Response(printers.settings_overview(self.plugin, request.user), headers={"Cache-Control": "no-store"})
+
+
+class SettingsAdminView(PrinterAdminView):
+    staff_message = "Only staff can change settings."
+
+    def settings_response(self, request, status=200, extra=None):
+        payload = printers.settings_overview(self.plugin, request.user)
+        if extra:
+            payload.update(extra)
+        return Response(payload, status=status, headers={"Cache-Control": "no-store"})
+
+
+class CollectorSettingsUpdateView(SettingsAdminView):
+    def post(self, request):
+        printers.update_collector_settings(self.plugin, request.user, request.data)
+        return self.settings_response(request)
+
+
+class CollectorCommandView(SettingsAdminView):
+    def post(self, request):
+        printers.queue_service_command(request.user, request.data)
+        return self.settings_response(request, 202)
+
+
+class ReaderApproveView(SettingsAdminView):
+    def post(self, request):
+        printers.queue_reader_approve(request.user, request.data)
+        return self.settings_response(request, 202)
+
+
+class ReaderRevokeView(SettingsAdminView):
+    def post(self, request):
+        printers.queue_reader_revoke(request.user, request.data)
+        return self.settings_response(request, 202)
+
+
+class ReaderDeleteView(SettingsAdminView):
+    def post(self, request):
+        printers.queue_reader_delete(request.user, request.data)
+        return self.settings_response(request, 202)
+
+
+class ReaderRenameView(SettingsAdminView):
+    def post(self, request):
+        printers.queue_reader_rename(request.user, request.data)
+        return self.settings_response(request, 202)
+
+
+class ReaderCreateView(SettingsAdminView):
+    def post(self, request):
+        _, token, issued_reader = printers.queue_reader_create(request.user, request.data)
+        return self.settings_response(
+            request, 202, extra={"issued_token": token, "issued_reader": issued_reader},
+        )
+
+
 VIEWS = {
     "summary": SummaryView,
     "group": GroupView,
@@ -587,6 +651,14 @@ VIEWS = {
     "shelf-create": ShelfCreateView,
     "reel-to-slot": ReelToSlotView,
     "location-sync": LocationSyncView,
+    "settings": SettingsView,
+    "collector-settings-update": CollectorSettingsUpdateView,
+    "collector-command": CollectorCommandView,
+    "reader-approve": ReaderApproveView,
+    "reader-revoke": ReaderRevokeView,
+    "reader-delete": ReaderDeleteView,
+    "reader-rename": ReaderRenameView,
+    "reader-create": ReaderCreateView,
     "collector-enroll": CollectorEnrollView,
     "collector-config": CollectorConfigView,
     "collector-heartbeat": CollectorHeartbeatView,

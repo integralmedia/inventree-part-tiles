@@ -27,6 +27,7 @@ class InvenTree:
         self.version = version
         self.timeout = timeout
         self.context = None if verify else ssl._create_unverified_context()
+        self.last_pending_commands = 0
 
     def request(self, method, path, data=None, headers=None):
         body = json.dumps(data).encode() if data is not None else None
@@ -56,6 +57,10 @@ class InvenTree:
 
     def config(self, etag=None):
         status, data, headers = self.request("GET", "config/", headers={"If-None-Match": etag} if etag else None)
+        try:
+            self.last_pending_commands = max(0, int(headers.get("X-Collector-Commands") or 0))
+        except (TypeError, ValueError):
+            self.last_pending_commands = 0
         return (None if status == 304 else data), headers.get("ETag")
 
     def heartbeat(self, data):

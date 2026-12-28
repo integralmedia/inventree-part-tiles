@@ -210,11 +210,15 @@ class ReaderRegistry:
                 return None
             if reader_id and row["reader_id"] != str(reader_id).strip():
                 return None
+            clean_ip = str(ip or "")[:64]
             self.db.execute(
                 "UPDATE readers SET last_seen_at = ?, last_ip = ? WHERE reader_id = ?",
-                (now, str(ip or "")[:64], row["reader_id"]),
+                (now, clean_ip, row["reader_id"]),
             )
-            return self._public_row(row)
+            out = self._public_row(row)
+            out["last_seen_at"] = now
+            out["last_ip"] = clean_ip
+            return out
 
     def _find_locked(self, target):
         raw = str(target or "").strip()
@@ -228,20 +232,42 @@ class ReaderRegistry:
             return self.db.execute("SELECT * FROM readers WHERE pairing_code = ?", (code,)).fetchone()
         return None
 
-    def approve(self, target):
+    def approve(self, target, expected_code=None, name=None):
         now = _now()
+        expected = _normalize_code(expected_code) if expected_code is not None and str(expected_code).strip() else None
+        if expected_code is not None and str(expected_code).strip() and expected is None:
+            raise ValueError("Invalid pairing code format.")
         with self.lock:
             row = self._find_locked(target)
             if row is None:
                 return None
             if row["status"] == "approved":
                 return self._public_row(row)
+            if expected is not None and (row["pairing_code"] or "") != expected:
+                raise ValueError("Pairing code no longer matches this pending reader.")
+            new_name = clean_name(name, fallback=row["name"]) if name is not None else row["name"]
             self.db.execute(
-                "UPDATE readers SET status = 'approved', approved_at = ?, revoked_at = NULL WHERE reader_id = ?",
-                (now, row["reader_id"]),
+                "UPDATE readers SET status = 'approved', name = ?, approved_at = ?, revoked_at = NULL WHERE reader_id = ?",
+                (new_name, now, row["reader_id"]),
             )
             updated = self.db.execute("SELECT * FROM readers WHERE reader_id = ?", (row["reader_id"],)).fetchone()
             return self._public_row(updated)
+
+    def rename(self, target, name):
+        new_name = clean_name(name)
+        if not new_name:
+            raise ValueError("Reader name cannot be empty.")
+        with self.lock:
+            row = self._find_locked(target)
+            if row is None:
+                return None
+            self.db.execute("UPDATE readers SET name = ? WHERE reader_id = ?", (new_name, row["reader_id"]))
+            updated = self.db.execute("SELECT * FROM readers WHERE reader_id = ?", (row["reader_id"],)).fetchone()
+            return self._public_row(updated)
+
+    def has_pending(self):
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM readers WHERE status = 'pending' LIMIT 1").fetchone() is not None
 
     def revoke(self, target):
         now = _now()
@@ -270,6 +296,16 @@ class ReaderRegistry:
         rid = clean_reader_id(reader_id) if reader_id else f"reader-{secrets.token_hex(4)}"
         display = clean_name(name, fallback=rid)
         token = f"bcr_{secrets.token_urlsafe(32)}"
+        row = self.create_preissued_with_hash(display, _sha256(token), reader_id=rid)
+        return row, token
+
+    def create_preissued_with_hash(self, name, token_hash, reader_id=None):
+        """Create an immediately approved reader from a pre-computed SHA-256 token hash."""
+        digest = str(token_hash or "").strip().lower()
+        if not re.match(r"^[0-9a-f]{64}$", digest):
+            raise ValueError("token_hash must be a 64-character lowercase SHA-256 hex digest.")
+        rid = clean_reader_id(reader_id) if reader_id else f"reader-{secrets.token_hex(4)}"
+        display = clean_name(name, fallback=rid)
         now = _now()
         with self.lock:
             exists = self.db.execute("SELECT 1 FROM readers WHERE reader_id = ?", (rid,)).fetchone()
@@ -280,10 +316,10 @@ class ReaderRegistry:
                 "(reader_id, name, status, pairing_code, claim_secret_hash, token_hash, token_claimed, "
                 " app_version, created_at, approved_at, last_ip) "
                 "VALUES (?, ?, 'approved', NULL, '', ?, 1, 'manual', ?, ?, '')",
-                (rid, display, _sha256(token), now, now),
+                (rid, display, digest, now, now),
             )
             row = self.db.execute("SELECT * FROM readers WHERE reader_id = ?", (rid,)).fetchone()
-            return self._public_row(row), token
+            return self._public_row(row)
 
     def list_readers(self):
         with self.lock:

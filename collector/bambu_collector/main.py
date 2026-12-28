@@ -6,6 +6,7 @@ import os
 import signal
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -22,6 +23,7 @@ log = logging.getLogger("bambu_collector")
 
 CONFIG_SECONDS = 15
 HEARTBEAT_SECONDS = 30
+FAST_HEARTBEAT_SECONDS = 3
 DISCOVERY_SECONDS = 600
 HEALTHY_SECONDS = 120
 
@@ -60,6 +62,19 @@ class Collector:
         self.last_config_ok = 0.0
         self.last_inventree_latency_ms = None
         self.stopping = threading.Event()
+        self.wake_event = threading.Event()
+        self.force_heartbeat = threading.Event()
+        self.command_lock = threading.Lock()
+        self.command_results = []
+        self.executed_command_ids = deque(maxlen=200)
+
+    def request_heartbeat(self):
+        self.force_heartbeat.set()
+        self.wake_event.set()
+
+    def stop(self):
+        self.stopping.set()
+        self.wake_event.set()
 
     # ── Enrollment and config ───────────────────────────────────────────
 
@@ -85,6 +100,8 @@ class Collector:
         config, etag = self.api.config(self.etag)
         self.last_inventree_latency_ms = int((time.monotonic() - started) * 1000)
         self.last_config_ok = time.monotonic()
+        if getattr(self.api, "last_pending_commands", 0) > 0:
+            self.request_heartbeat()
         if config is None:
             return
         self.etag = etag
@@ -138,14 +155,95 @@ class Collector:
                 log.error("InvenTree rejected a snapshot for %s, dropping it: %s", item["printer"], error)
             self.outbox.done(item["printer"], item["observed_at"])
 
+    def execute_command(self, cmd):
+        cmd_id = cmd.get("id")
+        kind = str(cmd.get("kind") or "")
+        payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
+        try:
+            if kind == "reader_approve":
+                row = self.readers.approve(
+                    payload.get("reader_id"),
+                    expected_code=payload.get("pairing_code"),
+                    name=payload.get("name"),
+                )
+                if row is None:
+                    raise ValueError(f"No reader matching '{payload.get('reader_id')}'.")
+                log.info("Approved reader %s (%s) via InvenTree", row["reader_id"], row["name"])
+                return {"id": cmd_id, "status": "done", "result": {"reader": row}}
+            if kind == "reader_revoke":
+                row = self.readers.revoke(payload.get("reader_id"))
+                if row is None:
+                    raise ValueError(f"No reader matching '{payload.get('reader_id')}'.")
+                log.info("Revoked reader %s (%s) via InvenTree", row["reader_id"], row["name"])
+                return {"id": cmd_id, "status": "done", "result": {"reader": row}}
+            if kind == "reader_delete":
+                rid = payload.get("reader_id")
+                if not self.readers.delete(rid):
+                    raise ValueError(f"No reader matching '{rid}'.")
+                log.info("Deleted reader %s via InvenTree", rid)
+                return {"id": cmd_id, "status": "done", "result": {"reader_id": rid, "deleted": True}}
+            if kind == "reader_rename":
+                row = self.readers.rename(payload.get("reader_id"), payload.get("name"))
+                if row is None:
+                    raise ValueError(f"No reader matching '{payload.get('reader_id')}'.")
+                log.info("Renamed reader %s to '%s' via InvenTree", row["reader_id"], row["name"])
+                return {"id": cmd_id, "status": "done", "result": {"reader": row}}
+            if kind == "reader_create":
+                row = self.readers.create_preissued_with_hash(
+                    payload.get("name"), payload.get("token_hash"), reader_id=payload.get("reader_id"),
+                )
+                log.info("Created pre-issued reader %s (%s) via InvenTree", row["reader_id"], row["name"])
+                return {"id": cmd_id, "status": "done", "result": {"reader": row}}
+            if kind == "readers_sync":
+                return {"id": cmd_id, "status": "done", "result": {"synced": True}}
+            if kind == "printers_reconnect":
+                links = list(self.links.values())
+                for link in links:
+                    link.reconnect()
+                log.info("Requested reconnect for %d printer link(s) via InvenTree", len(links))
+                return {"id": cmd_id, "status": "done", "result": {"reconnected": len(links)}}
+            raise ValueError(f"Unknown command '{kind}'.")
+        except Exception as error:
+            log.warning("Collector command %s (%s) failed: %s", cmd_id, kind, error)
+            return {"id": cmd_id, "status": "failed", "error": str(error)[:250]}
+
     def heartbeat(self):
-        self.api.heartbeat({
+        with self.command_lock:
+            results_batch = self.command_results[:50]
+            del self.command_results[:len(results_batch)]
+        payload = {
             "version": __version__,
             "started_at": self.started_at,
             "queue_depth": self.outbox.depth(),
             "discovery": None if self.discovery is None else (self.discovery.error or "listening"),
             "printers": {serial: link.heartbeat() for serial, link in self.links.items()},
-        })
+            "readers": self.readers.list_readers(),
+        }
+        if results_batch:
+            payload["command_results"] = results_batch
+        try:
+            response = self.api.heartbeat(payload)
+        except ApiError:
+            if results_batch:
+                with self.command_lock:
+                    self.command_results = results_batch + self.command_results
+            raise
+        commands = response.get("commands") if isinstance(response, dict) else None
+        if not isinstance(commands, list) or not commands:
+            return
+        new_results = []
+        for cmd in commands:
+            if not isinstance(cmd, dict) or cmd.get("id") is None:
+                continue
+            cmd_id = cmd["id"]
+            if cmd_id in self.executed_command_ids:
+                continue
+            self.executed_command_ids.append(cmd_id)
+            new_results.append(self.execute_command(cmd))
+        if new_results:
+            with self.command_lock:
+                self.command_results.extend(new_results)
+            self.request_heartbeat()
 
     # ── Main loop ───────────────────────────────────────────────────────
 
@@ -156,7 +254,8 @@ class Collector:
                 break
             except ApiError as error:
                 log.warning("Cannot reach InvenTree to enroll: %s", error)
-                self.stopping.wait(30)
+                self.wake_event.wait(30)
+                self.wake_event.clear()
         next_config = next_heartbeat = next_discovery = 0.0
         while not self.stopping.is_set():
             clock = time.monotonic()
@@ -169,9 +268,13 @@ class Collector:
                     next_config = clock + CONFIG_SECONDS
                     self.refresh_config()
                 self.deliver()
-                if clock >= next_heartbeat:
-                    next_heartbeat = clock + HEARTBEAT_SECONDS
+                if self.force_heartbeat.is_set() or clock >= next_heartbeat:
+                    self.force_heartbeat.clear()
                     self.heartbeat()
+                    with self.command_lock:
+                        has_results = bool(self.command_results)
+                    interval = FAST_HEARTBEAT_SECONDS if (has_results or self.readers.has_pending()) else HEARTBEAT_SECONDS
+                    next_heartbeat = time.monotonic() + interval
                 if self.discovery is not None:
                     found = self.discovery.take(force=clock >= next_discovery)
                     if found:
@@ -179,9 +282,11 @@ class Collector:
                         self.api.discovered(found)
             except ApiError as error:
                 log.warning("InvenTree request failed: %s", error)
+                next_heartbeat = time.monotonic() + FAST_HEARTBEAT_SECONDS
             except Exception:
                 log.exception("Collector loop error")
-            self.stopping.wait(1)
+            self.wake_event.wait(1)
+            self.wake_event.clear()
         for link in self.links.values():
             link.stop()
         if self.discovery is not None:
@@ -282,7 +387,7 @@ def main(argv=None):
         reader_host = os.environ.get("READER_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
         reader_server = serve_reader_api(collector, collector.readers, reader_host, int(reader_port))
     for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: collector.stopping.set())
+        signal.signal(sig, lambda *_: collector.stop())
     log.info("Part Tiles Bambu collector %s, key %s", __version__, collector.key.fingerprint[:16])
     try:
         collector.run()

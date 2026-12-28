@@ -141,5 +141,94 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIsNone(parse_notify(b"M-SEARCH * HTTP/1.1\r\n\r\n", "x"))
 
 
+class CollectorCommandTests(unittest.TestCase):
+    def test_heartbeat_sends_readers_executes_commands_and_retries_results(self):
+        import hashlib
+        import threading
+        from collections import deque
+
+        from bambu_collector.api import ApiError
+        from bambu_collector.main import Collector
+        from bambu_collector.readers import ReaderRegistry
+
+        class FakeLink:
+            def __init__(self):
+                self.reconnected = 0
+
+            def heartbeat(self):
+                return {"state": "connected", "detail": "", "last_message_at": None, "firmware": "01.00"}
+
+            def reconnect(self):
+                self.reconnected += 1
+
+        class FakeOutbox:
+            def depth(self):
+                return 0
+
+        class FakeApi:
+            def __init__(self):
+                self.payloads = []
+                self.responses = []
+
+            def heartbeat(self, data):
+                self.payloads.append(data)
+                outcome = self.responses.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+        with tempfile.TemporaryDirectory() as folder:
+            col = Collector.__new__(Collector)
+            col.started_at = "2026-12-27T00:00:00+00:00"
+            col.outbox = FakeOutbox()
+            col.discovery = None
+            col.readers = ReaderRegistry(os.path.join(folder, "readers.sqlite"))
+            col.links = {"SER1": FakeLink()}
+            col.api = FakeApi()
+            col.command_lock = threading.Lock()
+            col.command_results = []
+            col.executed_command_ids = deque(maxlen=200)
+            col.force_heartbeat = threading.Event()
+            col.wake_event = threading.Event()
+
+            try:
+                reg = col.readers.register("pi-cmd-1", name="Cmd Pi", app_version="0.1.0", ip="10.0.0.10")
+                tok_hash = hashlib.sha256(b"bcr_secret_token_987").hexdigest()
+                col.api.responses = [
+                    {"status": "approved", "commands": [
+                        {"id": 1, "kind": "reader_approve", "payload": {"reader_id": "pi-cmd-1", "pairing_code": reg["pairing_code"], "name": "Renamed"}},
+                        {"id": 2, "kind": "reader_create", "payload": {"reader_id": "pi-pre-1", "name": "Pre", "token_hash": tok_hash}},
+                        {"id": 3, "kind": "printers_reconnect", "payload": {}},
+                        {"id": 1, "kind": "reader_approve", "payload": {"reader_id": "pi-cmd-1"}},  # duplicate ID ignored
+                    ]},
+                    ApiError(502, "temporary"),
+                    {"status": "approved", "commands": []},
+                ]
+
+                col.heartbeat()
+                self.assertEqual(len(col.api.payloads[0]["readers"]), 1)
+                self.assertTrue(col.force_heartbeat.is_set())
+                self.assertEqual(col.links["SER1"].reconnected, 1)
+                self.assertEqual(len(col.command_results), 3)
+
+                # Failed follow-up heartbeat restores results
+                with self.assertRaises(ApiError):
+                    col.heartbeat()
+                self.assertEqual(len(col.command_results), 3)
+
+                # Next heartbeat delivers restored results and updated readers
+                col.heartbeat()
+                self.assertEqual(len(col.command_results), 0)
+                sent = col.api.payloads[2]
+                self.assertEqual([r["id"] for r in sent["command_results"]], [1, 2, 3])
+                self.assertTrue(all(r["status"] == "done" for r in sent["command_results"]))
+                by_id = {r["reader_id"]: r for r in sent["readers"]}
+                self.assertEqual(by_id["pi-cmd-1"]["status"], "approved")
+                self.assertEqual(by_id["pi-cmd-1"]["name"], "Renamed")
+                self.assertEqual(by_id["pi-pre-1"]["status"], "approved")
+            finally:
+                col.readers.close()
+
+
 if __name__ == "__main__":
     unittest.main()

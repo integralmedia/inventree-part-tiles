@@ -320,10 +320,19 @@ def _compile_scan_response(upstream_data, tag_out, *, cached=False):
     }
 
 
-def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate_limiter=None):
+def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate_limiter=None, on_reader_change=None):
     scan_cache = scan_cache or ScanCache()
     thumb_cache = thumb_cache or ThumbnailCache()
     rate_limiter = rate_limiter or RateLimiter()
+    if on_reader_change is None:
+        on_reader_change = getattr(collector, "request_heartbeat", None)
+
+    def _notify_reader_change():
+        if on_reader_change is not None:
+            try:
+                on_reader_change()
+            except Exception:
+                log.exception("Failed to trigger collector heartbeat after reader update")
 
     class ReaderAPIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -464,6 +473,8 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                 if result["status"] == "revoked":
                     self._send_json(403, {"error": "Reader has been revoked.", "code": "revoked"})
                     return
+                if result["status"] == "pending":
+                    _notify_reader_change()
                 status = 200 if result["status"] == "approved" else 201
                 self._send_json(status, result)
                 return
@@ -480,6 +491,8 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc), "code": "invalid_request"})
                     return
+                if status == 200 and result.get("token"):
+                    _notify_reader_change()
                 self._send_json(status, result)
                 return
 
@@ -529,8 +542,8 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
     return ReaderAPIHandler
 
 
-def serve_reader_api(collector, registry, host, port):
-    handler = make_handler(collector, registry)
+def serve_reader_api(collector, registry, host, port, *, on_reader_change=None):
+    handler = make_handler(collector, registry, on_reader_change=on_reader_change)
     server = ThreadingHTTPServer((host, port), handler)
     threading.Thread(target=server.serve_forever, name="reader-api", daemon=True).start()
     log.info("Reader API listening on http://%s:%d/api/v1/", host, port)

@@ -13,6 +13,12 @@ const FD_REVIEW_FILTER = 'needs_review';
 const FD_DASHBOARD_FILTERS = [FD_OPENED_FILTER, FD_REVIEW_FILTER];
 const FD_LAST_LOCATION_KEY = 'inventree_filament_open_location';
 const FD_TAB_KEY = 'inventree_filament_dashboard_tab';
+const FD_SETTINGS_SECTION_KEY = 'inventree_filament_settings_section';
+const FD_SETTINGS_SECTIONS = [
+  { key: 'collector', label: 'Bambu Collector', icon: 'printer', help: 'Service health, key approval, settings & actions' },
+  { key: 'scanners', label: 'Pi Scanners', icon: 'scanner', help: 'Pairing approvals & registered RFID readers' },
+  { key: 'printers', label: 'Printers & Slots', icon: 'layers', help: 'Discovered printers, AMS units & slot locations' },
+];
 const FD_LAST_SHELF_KEY = 'inventree_filament_last_shelf';
 const FD_SPECTRUM_COLLAPSED_KEY = 'inventree_filament_spectrum_collapsed';
 const FD_SPECTRUM_MODE_KEY = 'inventree_filament_spectrum_mode';
@@ -89,6 +95,9 @@ const FD_ICONS = {
   printer: '<path d="M19 8H5c-1.66 0-3 1.34-3 3v6h4v4h12v-4h4v-6c0-1.66-1.34-3-3-3zm-3 11H8v-5h8v5zm3-7c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1zm-1-9H6v4h12V3z"/>',
   lock: '<path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/>',
   spool: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm0-11a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm0 4.5a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/>',
+  settings: '<path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.49.49 0 0 0-.49-.41h-3.84a.49.49 0 0 0-.49.41l-.36 2.54c-.58.23-1.12.54-1.62.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.31.6.22l2.39-.96c.5.4 1.04.71 1.62.94l.36 2.54c.05.24.25.41.49.41h3.84c.24 0 .44-.17.49-.41l.36-2.54c.58-.23 1.12-.54 1.62-.94l2.39.96c.22.09.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.6A3.6 3.6 0 1 1 15.6 12 3.6 3.6 0 0 1 12 15.6z"/>',
+  scanner: '<path d="M4 4h6v2H6v4H4V4zm10 0h6v6h-2V6h-4V4zM4 14h2v4h4v2H4v-6zm14 4v-4h2v6h-6v-2h4zM7 11h10v2H7v-2z"/>',
+  copy: '<path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h11v14z"/>',
 };
 const fdPanels = new WeakMap();
 
@@ -1587,6 +1596,15 @@ class FilamentDashboard {
       status: 'all', search: '', type: '', collapsed: new Set(), picked: new Set(), focusCode: null,
       lastShelf: '', shelvingData: null, request: 0, stale: true,
     };
+    let savedSection = 'collector';
+    try {
+      const candidate = localStorage.getItem(FD_SETTINGS_SECTION_KEY);
+      if (FD_SETTINGS_SECTIONS.some(item => item.key === candidate)) savedSection = candidate;
+    } catch { /* storage unavailable */ }
+    this.settings = {
+      section: savedSection, data: null, loading: false, version: 0, timer: null, error: '',
+      draftNames: new Map(),
+    };
     this.attentionRequest = 0;
     this.details = new Map();
     this.locations = null;
@@ -1600,6 +1618,7 @@ class FilamentDashboard {
 
   dispose() {
     this.disposed = true;
+    this.stopSettingsPoll();
     this.variantModal?.close();
     fdReelPopover.hideWithin(this.target);
     fdSpectrumPopover.hide();
@@ -1654,9 +1673,12 @@ class FilamentDashboard {
     this.root.appendChild(this.tabsEl);
     this.filamentPage = fdEl('div', 'fd-page');
     this.reelsPage = fdEl('div', 'fd-page');
-    this.root.append(this.filamentPage, this.reelsPage);
+    this.settingsPage = fdEl('div', 'fd-page');
+    this.root.append(this.filamentPage, this.reelsPage, this.settingsPage);
     this.tabButtons = {};
-    for (const [key, label, page] of [['filament', 'Filament', this.filamentPage], ['reels', 'Reels', this.reelsPage]]) {
+    const tabDefs = [['filament', 'Filament', this.filamentPage], ['reels', 'Reels', this.reelsPage]];
+    if (this.isStaff) tabDefs.push(['settings', 'Settings', this.settingsPage]);
+    for (const [key, label, page] of tabDefs) {
       const button = fdButton(label, () => this.showTab(key), { variant: 'fd-tab' });
       button.setAttribute('role', 'tab');
       button.id = `fd-tab-${key}`;
@@ -1688,16 +1710,23 @@ class FilamentDashboard {
     this.pagerEl = fdEl('div', 'fd-pager');
     this.filamentPage.appendChild(this.pagerEl);
     this.buildReelsPage();
+    if (this.isStaff) this.buildSettingsPage();
+    else this.settingsPage.hidden = true;
 
     document.addEventListener('click', this.closeMenus);
     let tab = 'filament';
-    try { tab = localStorage.getItem(FD_TAB_KEY) === 'reels' ? 'reels' : 'filament'; } catch { /* storage unavailable */ }
+    try {
+      const saved = localStorage.getItem(FD_TAB_KEY);
+      if (saved === 'reels') tab = 'reels';
+      else if (saved === 'settings' && this.isStaff) tab = 'settings';
+    } catch { /* storage unavailable */ }
     this.showTab(tab);
     this.load();
     this.loadAttention();
   }
 
   showTab(key) {
+    if (key === 'settings' && !this.isStaff) key = 'filament';
     this.tab = key;
     for (const [name, button] of Object.entries(this.tabButtons)) {
       const on = name === key;
@@ -1706,8 +1735,21 @@ class FilamentDashboard {
     }
     this.filamentPage.hidden = key !== 'filament';
     this.reelsPage.hidden = key !== 'reels';
+    this.settingsPage.hidden = key !== 'settings';
     try { localStorage.setItem(FD_TAB_KEY, key); } catch { /* storage unavailable */ }
     if (key === 'reels' && this.reels.stale) this.loadReels();
+    if (key === 'settings') this.loadSettings();
+    else this.stopSettingsPoll();
+  }
+
+  openSettings(section = 'collector') {
+    if (!this.isStaff) return;
+    if (FD_SETTINGS_SECTIONS.some(item => item.key === section)) {
+      this.settings.section = section;
+      try { localStorage.setItem(FD_SETTINGS_SECTION_KEY, section); } catch { /* storage unavailable */ }
+    }
+    this.showTab('settings');
+    if (this.settings.data) this.renderSettings();
   }
 
   closeMenus(event) {
@@ -1999,7 +2041,11 @@ class FilamentDashboard {
     this.locations = null;
     this.reels.stale = true;
     return Promise.all([
-      this.load(), this.loadAttention(), this.variantModal?.refresh(), this.tab === 'reels' ? this.loadReels() : null,
+      this.load(),
+      this.loadAttention(),
+      this.variantModal?.refresh(),
+      this.tab === 'reels' ? this.loadReels() : null,
+      this.tab === 'settings' && this.isStaff ? this.loadSettings() : null,
     ]);
   }
 
@@ -2058,6 +2104,18 @@ class FilamentDashboard {
       badge.setAttribute('aria-hidden', 'true');
       tab.appendChild(badge);
       tab.setAttribute('aria-label', `Reels, ${fdPlural(count, 'reel')} needing attention`);
+    }
+    const settingsTab = this.tabButtons.settings;
+    if (settingsTab) {
+      const settingsCount = this.attention?.settings_attention?.total || 0;
+      settingsTab.textContent = 'Settings';
+      settingsTab.removeAttribute('aria-label');
+      if (settingsCount > 0) {
+        const badge = fdEl('span', 'fd-reels-attention', String(settingsCount));
+        badge.setAttribute('aria-hidden', 'true');
+        settingsTab.appendChild(badge);
+        settingsTab.setAttribute('aria-label', `Settings, ${fdPlural(settingsCount, 'item')} waiting for approval`);
+      }
     }
     this.renderOverview();
   }
@@ -2159,6 +2217,27 @@ class FilamentDashboard {
       if (health.problems.length > 4) text.appendChild(fdEl('div', 'fd-dim', `and ${health.problems.length - 4} more`));
       banner.appendChild(text);
       banner.appendChild(fdButton('Printers', () => this.showPrinters(), { variant: 'fd-btn-subtle fd-btn-sm' }));
+      this.bannerEl.appendChild(banner);
+    }
+    const sa = this.isStaff ? this.attention?.settings_attention : null;
+    if (sa?.pending_collector_key) {
+      const banner = fdEl('div', 'fd-alert fd-alert-yellow fd-printer-banner');
+      banner.setAttribute('role', 'status');
+      const text = fdEl('div', 'fd-banner-text');
+      text.appendChild(fdEl('strong', '', 'Bambu collector waiting for approval'));
+      text.appendChild(fdEl('div', '', 'Verify its RSA key fingerprint in Settings before approving.'));
+      banner.appendChild(text);
+      banner.appendChild(fdButton('Review collector', () => this.openSettings('collector'), { variant: 'fd-btn-primary fd-btn-sm' }));
+      this.bannerEl.appendChild(banner);
+    }
+    if (sa?.pending_readers > 0) {
+      const banner = fdEl('div', 'fd-alert fd-alert-yellow fd-printer-banner');
+      banner.setAttribute('role', 'status');
+      const text = fdEl('div', 'fd-banner-text');
+      text.appendChild(fdEl('strong', '', `${fdPlural(sa.pending_readers, 'Pi scanner')} waiting for approval`));
+      text.appendChild(fdEl('div', '', 'Compare the pairing code shown on the scanner screen and approve it in Settings.'));
+      banner.appendChild(text);
+      banner.appendChild(fdButton('Approve scanners', () => this.openSettings('scanners'), { variant: 'fd-btn-primary fd-btn-sm' }));
       this.bannerEl.appendChild(banner);
     }
   }
@@ -4472,21 +4551,28 @@ class FilamentDashboard {
 
   // ── Printers ───────────────────────────────────────────────────────────────
 
-  /** Live AMS slots and unlinked tags for everyone; collector trust and printer registry for staff. */
+  /** Live AMS slots and unlinked tags; staff can jump directly to the Settings tab. */
   async showPrinters(initialTab = 'live', focusSlot = null) {
+    if (initialTab === 'settings' && this.isStaff) {
+      this.openSettings('printers');
+      return;
+    }
     let timer = null;
     const modal = fdModal({
       title: 'Printers', subtitle: 'Bambu Lab printers, AMS slots and RFID tags', width: 1000,
       onClose: () => clearInterval(timer),
     });
-    modal.setFooter(fdButton('Close', () => modal.close(), { variant: 'fd-btn-subtle' }));
-    const tabs = fdEl('div', 'fd-tabs');
-    tabs.setAttribute('role', 'tablist');
-    tabs.hidden = true;
+    const footerButtons = [fdButton('Close', () => modal.close(), { variant: 'fd-btn-subtle' })];
+    if (this.isStaff) {
+      footerButtons.unshift(fdButton('Settings\u2026', () => {
+        modal.close();
+        this.openSettings('printers');
+      }, { icon: 'settings', variant: 'fd-btn-subtle' }));
+    }
+    modal.setFooter(...footerButtons);
     const content = fdEl('div', 'fd-printers');
     content.appendChild(fdEl('div', 'fd-dim fd-detail-loading', 'Loading printers\u2026'));
-    modal.body.append(tabs, content);
-    let tab = initialTab;
+    modal.body.append(content);
     let data = null;
     let version = 0;
     let loading = false;
@@ -4518,19 +4604,8 @@ class FilamentDashboard {
     const render = () => {
       if (!modal.dialog.open || !data) return;
       if (content.querySelector('.fd-meter-pop:not([hidden])')) fdOpenMeterPopover?.();
-      const available = [['live', 'Slots & tags']];
-      if (data.is_staff) available.push(['settings', 'Settings']);
-      if (!available.some(([key]) => key === tab)) tab = 'live';
-      tabs.replaceChildren();
-      for (const [key, label] of available) {
-        const button = fdButton(label, () => { tab = key; render(); }, { variant: `fd-tab${tab === key ? ' fd-tab-on' : ''}` });
-        button.setAttribute('role', 'tab');
-        button.setAttribute('aria-selected', String(tab === key));
-        tabs.appendChild(button);
-      }
-      tabs.hidden = available.length < 2;
-      content.replaceChildren(tab === 'settings' ? this.printerSettings(data, send) : this.printerLive(data, send));
-      if (focusSlot != null && tab === 'live') {
+      content.replaceChildren(this.printerLive(data, send));
+      if (focusSlot != null) {
         const card = content.querySelector(`[data-slot-pk="${Number(focusSlot)}"]`);
         if (card) {
           card.classList.add('fd-slot-focus');
@@ -4548,7 +4623,7 @@ class FilamentDashboard {
       try {
         const next = await fdFetch(`${FD_API}printers/`);
         if (requestVersion !== version || !modal.dialog.open) return;
-        const meterOnly = data && tab === 'live' && fdOverviewMeterShape(data) === fdOverviewMeterShape(next);
+        const meterOnly = data && fdOverviewMeterShape(data) === fdOverviewMeterShape(next);
         data = next;
         fdRememberPrinters(data);
         if (meterOnly) patchMeters(data);
@@ -4580,7 +4655,7 @@ class FilamentDashboard {
     if (!modal.dialog.open) return;
     timer = setInterval(() => {
       const top = [...document.querySelectorAll('dialog.fd-modal[open]')].pop();
-      if (!document.hidden && !loading && tab === 'live' && top === modal.dialog) load();
+      if (!document.hidden && !loading && top === modal.dialog) load();
     }, 20000);
   }
 
@@ -5103,7 +5178,7 @@ class FilamentDashboard {
     reason.focus();
   }
 
-  printerSettings(data, send) {
+  printerSettings(data, send, { includeCollector = true, includeEvents = true } = {}) {
     const wrap = fdEl('div', 'fd-printer-settings');
     const section = (title, help, ...headButtons) => {
       const box = fdEl('section', 'fd-section');
@@ -5122,43 +5197,45 @@ class FilamentDashboard {
       return inner;
     };
 
-    const collector = data.collector;
-    const cbox = section('Collector', 'The collector container keeps the printer connections');
-    const cbody = padded(cbox);
-    if (!collector.user_configured) {
-      cbody.appendChild(fdEl('div', 'fd-alert fd-alert-yellow', 'Choose the "Printer collector user" in the plugin settings, create an API token for that user and give it to the collector container (see the README).'));
-    }
-    if (collector.pending) {
-      const alert = fdEl('div', 'fd-alert fd-alert-yellow');
-      alert.appendChild(fdEl('strong', '', 'A collector is waiting for approval'));
-      alert.appendChild(fdEl('div', '', `Compare this fingerprint with the one in the collector log before approving${collector.pending.version ? ` (collector ${collector.pending.version})` : ''}:`));
-      alert.appendChild(fdEl('code', 'fd-mono fd-fingerprint', fdFingerprint(collector.pending.fingerprint)));
-      const buttons = fdEl('div', 'fd-modal-actions');
-      buttons.appendChild(fdAction('Approve', () => send('collector/approve/', { fingerprint: collector.pending.fingerprint }, 'Collector approved'), { variant: 'fd-btn-primary fd-btn-sm' }));
-      buttons.appendChild(fdAction('Reject', () => {
-        if (!window.confirm('Reject this collector key?')) return null;
-        return send('collector/revoke/', { fingerprint: collector.pending.fingerprint }, 'Collector key rejected');
-      }, { variant: 'fd-btn-subtle fd-btn-sm' }));
-      alert.appendChild(buttons);
-      cbody.appendChild(alert);
-    }
-    if (collector.approved) {
-      const key = collector.approved;
-      const facts = fdEl('dl', 'fd-facts');
-      const fact = (label, value) => { facts.append(fdEl('dt', '', label), fdEl('dd', '', value)); };
-      fact('Fingerprint', fdFingerprint(key.fingerprint));
-      fact('Approved', `${fdDate(key.approved_at, true)}${key.by ? ` by ${key.by}` : ''}`);
-      fact('Last contact', key.last_seen_at ? fdDate(key.last_seen_at, true) : 'Never');
-      fact('Version', key.version || '\u2014');
-      fact('Undelivered updates', String(key.heartbeat?.queue_depth ?? 0));
-      if (key.heartbeat?.discovery) fact('Discovery', String(key.heartbeat.discovery));
-      cbody.appendChild(facts);
-      cbody.appendChild(fdAction('Revoke key\u2026', () => {
-        if (!window.confirm('Revoke the collector key? Printer connections stop and every access code must be entered again after a new key is approved.')) return null;
-        return send('collector/revoke/', { fingerprint: key.fingerprint }, 'Collector key revoked');
-      }, { variant: 'fd-btn-sm fd-btn-danger-subtle' }));
-    } else if (!collector.pending) {
-      cbody.appendChild(fdEl('div', 'fd-dim', 'No collector has enrolled yet. Start it with: docker compose --profile bambu up -d bambu-collector'));
+    if (includeCollector) {
+      const collector = data.collector;
+      const cbox = section('Collector', 'The collector container keeps the printer connections');
+      const cbody = padded(cbox);
+      if (!collector.user_configured) {
+        cbody.appendChild(fdEl('div', 'fd-alert fd-alert-yellow', 'Choose the "Printer collector user" in the plugin settings, create an API token for that user and give it to the collector container (see the README).'));
+      }
+      if (collector.pending) {
+        const alert = fdEl('div', 'fd-alert fd-alert-yellow');
+        alert.appendChild(fdEl('strong', '', 'A collector is waiting for approval'));
+        alert.appendChild(fdEl('div', '', `Compare this fingerprint with the one in the collector log before approving${collector.pending.version ? ` (collector ${collector.pending.version})` : ''}:`));
+        alert.appendChild(fdEl('code', 'fd-mono fd-fingerprint', fdFingerprint(collector.pending.fingerprint)));
+        const buttons = fdEl('div', 'fd-modal-actions');
+        buttons.appendChild(fdAction('Approve', () => send('collector/approve/', { fingerprint: collector.pending.fingerprint }, 'Collector approved'), { variant: 'fd-btn-primary fd-btn-sm' }));
+        buttons.appendChild(fdAction('Reject', () => {
+          if (!window.confirm('Reject this collector key?')) return null;
+          return send('collector/revoke/', { fingerprint: collector.pending.fingerprint }, 'Collector key rejected');
+        }, { variant: 'fd-btn-subtle fd-btn-sm' }));
+        alert.appendChild(buttons);
+        cbody.appendChild(alert);
+      }
+      if (collector.approved) {
+        const key = collector.approved;
+        const facts = fdEl('dl', 'fd-facts');
+        const fact = (label, value) => { facts.append(fdEl('dt', '', label), fdEl('dd', '', value)); };
+        fact('Fingerprint', fdFingerprint(key.fingerprint));
+        fact('Approved', `${fdDate(key.approved_at, true)}${key.by ? ` by ${key.by}` : ''}`);
+        fact('Last contact', key.last_seen_at ? fdDate(key.last_seen_at, true) : 'Never');
+        fact('Version', key.version || '\u2014');
+        fact('Undelivered updates', String(key.heartbeat?.queue_depth ?? 0));
+        if (key.heartbeat?.discovery) fact('Discovery', String(key.heartbeat.discovery));
+        cbody.appendChild(facts);
+        cbody.appendChild(fdAction('Revoke key\u2026', () => {
+          if (!window.confirm('Revoke the collector key? Printer connections stop and every access code must be entered again after a new key is approved.')) return null;
+          return send('collector/revoke/', { fingerprint: key.fingerprint }, 'Collector key revoked');
+        }, { variant: 'fd-btn-sm fd-btn-danger-subtle' }));
+      } else if (!collector.pending) {
+        cbody.appendChild(fdEl('div', 'fd-dim', 'No collector has enrolled yet. Start it with: docker compose --profile bambu up -d bambu-collector'));
+      }
     }
 
     if (data.discovered.length) {
@@ -5211,7 +5288,7 @@ class FilamentDashboard {
       for (const unit of data.detached_ams) box.appendChild(this.amsSettingsRow(unit, send));
     }
 
-    if (data.events?.length) {
+    if (includeEvents && data.events?.length) {
       const box = section('Recent printer activity');
       const list = fdEl('ol', 'fd-timeline');
       for (const item of data.events) {
@@ -5762,6 +5839,558 @@ class FilamentDashboard {
     } catch (error) {
       fdToast(error.message, true);
     }
+  }
+
+  // ── Settings (staff) ───────────────────────────────────────────────────────
+
+  buildSettingsPage() {
+    this.settingsPage.replaceChildren();
+    const layout = fdEl('div', 'fd-settings-layout');
+    const nav = fdEl('nav', 'fd-settings-nav');
+    nav.setAttribute('aria-label', 'Settings sections');
+    this.settingsNavButtons = {};
+    for (const def of FD_SETTINGS_SECTIONS) {
+      const btn = fdButton('', () => {
+        this.settings.section = def.key;
+        try { localStorage.setItem(FD_SETTINGS_SECTION_KEY, def.key); } catch { /* storage unavailable */ }
+        this.renderSettings();
+      }, { variant: 'fd-settings-nav-btn' });
+      btn.appendChild(fdIcon(def.icon, 16));
+      const labelWrap = fdEl('span', 'fd-settings-nav-text');
+      const titleRow = fdEl('span', 'fd-settings-nav-title', def.label);
+      const badge = fdEl('span', 'fd-reels-attention fd-settings-nav-badge');
+      badge.hidden = true;
+      titleRow.appendChild(badge);
+      labelWrap.appendChild(titleRow);
+      labelWrap.appendChild(fdEl('span', 'fd-settings-nav-help', def.help));
+      btn.appendChild(labelWrap);
+      this.settingsNavButtons[def.key] = { btn, badge };
+      nav.appendChild(btn);
+    }
+    this.settingsContentEl = fdEl('div', 'fd-settings-content');
+    this.settingsContentEl.appendChild(fdEl('div', 'fd-dim fd-detail-loading', 'Loading settings\u2026'));
+    layout.append(nav, this.settingsContentEl);
+    this.settingsPage.appendChild(layout);
+  }
+
+  stopSettingsPoll() {
+    if (this.settings.timer) {
+      clearTimeout(this.settings.timer);
+      this.settings.timer = null;
+    }
+  }
+
+  scheduleSettingsPoll() {
+    this.stopSettingsPoll();
+    if (this.disposed || this.tab !== 'settings' || !this.isStaff) return;
+    const data = this.settings.data;
+    const urgent = Boolean(
+      data?.has_active_commands
+      || (data?.readers || []).some(row => row.status === 'pending'),
+    );
+    const delay = urgent ? 3000 : 15000;
+    this.settings.timer = setTimeout(() => {
+      if (!document.hidden && this.tab === 'settings' && !this.settings.loading) {
+        this.loadSettings({ silent: true });
+      } else {
+        this.scheduleSettingsPoll();
+      }
+    }, delay);
+  }
+
+  async loadSettings({ silent = false } = {}) {
+    if (!this.isStaff) return;
+    const version = ++this.settings.version;
+    this.settings.loading = true;
+    try {
+      const next = await fdFetch(`${FD_API}settings/`);
+      if (this.disposed || version !== this.settings.version) return;
+      this.settings.data = next;
+      this.settings.error = '';
+      fdRememberPrinters(next);
+      this.updateSettingsBadges(next.settings_attention);
+      if (!silent || !this.settingsContentEl.querySelector('input:focus, textarea:focus, select:focus')) {
+        this.renderSettings();
+      }
+    } catch (error) {
+      if (this.disposed || version !== this.settings.version) return;
+      this.settings.error = error.message;
+      if (!this.settings.data) {
+        this.settingsContentEl.replaceChildren(fdInlineError(`Could not load settings: ${error.message}`));
+      }
+    } finally {
+      if (version === this.settings.version) {
+        this.settings.loading = false;
+        this.scheduleSettingsPoll();
+      }
+    }
+  }
+
+  updateSettingsBadges(sa) {
+    if (!this.settingsNavButtons) return;
+    const counts = {
+      collector: sa?.pending_collector_key ? 1 : 0,
+      scanners: sa?.pending_readers || 0,
+      printers: sa?.pending_tls || 0,
+    };
+    for (const [key, { badge }] of Object.entries(this.settingsNavButtons)) {
+      const count = counts[key] || 0;
+      badge.hidden = count < 1;
+      badge.textContent = String(count);
+    }
+    const tabBtn = this.tabButtons?.settings;
+    if (tabBtn && sa) {
+      const total = sa.total || 0;
+      tabBtn.textContent = 'Settings';
+      tabBtn.removeAttribute('aria-label');
+      if (total > 0) {
+        const b = fdEl('span', 'fd-reels-attention', String(total));
+        b.setAttribute('aria-hidden', 'true');
+        tabBtn.appendChild(b);
+        tabBtn.setAttribute('aria-label', `Settings, ${fdPlural(total, 'item')} waiting for approval`);
+      }
+    }
+  }
+
+  settingsActionSend() {
+    const send = async (path, body, message, { base = 'settings/' } = {}) => {
+      const next = await fdSend(`${FD_API}${base}${path}`, 'POST', body);
+      this.settings.version++;
+      this.settings.loading = false;
+      if (Array.isArray(next?.readers)) {
+        this.settings.data = next;
+        fdRememberPrinters(next);
+        this.updateSettingsBadges(next.settings_attention);
+        this.renderSettings();
+      } else {
+        await this.loadSettings();
+      }
+      if (message) fdToast(message);
+      this.loadAttention();
+      this.scheduleSettingsPoll();
+      return next;
+    };
+    send.reload = () => this.loadSettings();
+    return send;
+  }
+
+  renderSettings() {
+    if (!this.isStaff || !this.settingsContentEl) return;
+    const data = this.settings.data;
+    for (const [key, { btn }] of Object.entries(this.settingsNavButtons || {})) {
+      const on = key === this.settings.section;
+      btn.classList.toggle('fd-settings-nav-on', on);
+      btn.setAttribute('aria-current', on ? 'page' : 'false');
+    }
+    if (!data) {
+      if (this.settings.error) {
+        this.settingsContentEl.replaceChildren(fdInlineError(`Could not load settings: ${this.settings.error}`));
+      } else {
+        this.settingsContentEl.replaceChildren(fdEl('div', 'fd-dim fd-detail-loading', 'Loading settings\u2026'));
+      }
+      return;
+    }
+    const send = this.settingsActionSend();
+    const printerSend = async (path, body, message) => send(path, body, message, { base: 'printers/' });
+    printerSend.reload = () => this.loadSettings();
+
+    let view;
+    if (this.settings.section === 'scanners') view = this.renderScannerSettings(data, send);
+    else if (this.settings.section === 'printers') view = this.renderPrintersSettings(data, printerSend);
+    else view = this.renderCollectorSettings(data, send, printerSend);
+    this.settingsContentEl.replaceChildren(view);
+  }
+
+  renderCollectorSettings(data, send, printerSend) {
+    const wrap = fdEl('div', 'fd-settings-pane');
+    const collector = data.collector || {};
+    const section = (title, help, ...buttons) => {
+      const box = fdEl('section', 'fd-section');
+      const head = fdEl('div', 'fd-section-head');
+      head.appendChild(fdEl('h3', 'fd-section-title', title));
+      if (help) head.appendChild(fdEl('span', 'fd-section-help', help));
+      for (const b of buttons) head.appendChild(b);
+      box.appendChild(head);
+      wrap.appendChild(box);
+      return box;
+    };
+    const padded = (box, ...children) => {
+      const inner = fdEl('div', 'fd-section-body');
+      inner.append(...children);
+      box.appendChild(inner);
+      return inner;
+    };
+
+    const statusBadge = !collector.user_configured
+      ? fdBadge('User not configured', 'fd-badge-yellow')
+      : collector.pending && !collector.approved
+        ? fdBadge('Pending approval', 'fd-badge-yellow')
+        : !collector.approved
+          ? fdBadge('Not enrolled', 'fd-badge-variant')
+          : collector.online
+            ? fdBadge('Online', 'fd-badge-green')
+            : fdBadge('Offline', 'fd-badge-orange');
+
+    const headBox = section(
+      'Bambu Collector service',
+      'Maintains printer MQTT links and proxies Pi RFID scanners',
+      statusBadge,
+      fdButton('Refresh', () => this.loadSettings(), { icon: 'refresh', variant: 'fd-btn-sm fd-btn-subtle' }),
+    );
+    const body = padded(headBox);
+
+    if (!collector.user_configured) {
+      body.appendChild(fdEl('div', 'fd-alert fd-alert-yellow',
+        'Select the "Printer collector user" in InvenTree Admin > Plugins > Part Tile View, create an API token for that user, and pass it to the bambu-collector container.'));
+    }
+    if (collector.pending) {
+      const alert = fdEl('div', 'fd-alert fd-alert-yellow');
+      alert.appendChild(fdEl('strong', '', 'A collector key is waiting for approval'));
+      alert.appendChild(fdEl('div', '', `Compare this fingerprint with the collector log before approving${collector.pending.version ? ` (collector ${collector.pending.version})` : ''}:`));
+      alert.appendChild(fdEl('code', 'fd-mono fd-fingerprint', fdFingerprint(collector.pending.fingerprint)));
+      const btns = fdEl('div', 'fd-modal-actions');
+      btns.appendChild(fdAction('Approve key', () => printerSend('collector/approve/', { fingerprint: collector.pending.fingerprint }, 'Collector key approved'), { variant: 'fd-btn-primary fd-btn-sm' }));
+      btns.appendChild(fdAction('Reject', () => {
+        if (!window.confirm('Reject this collector key?')) return null;
+        return printerSend('collector/revoke/', { fingerprint: collector.pending.fingerprint }, 'Collector key rejected');
+      }, { variant: 'fd-btn-subtle fd-btn-sm' }));
+      alert.appendChild(btns);
+      body.appendChild(alert);
+    }
+
+    if (collector.approved) {
+      const key = collector.approved;
+      const facts = fdEl('dl', 'fd-facts');
+      const fact = (label, value) => { facts.append(fdEl('dt', '', label), fdEl('dd', '', value)); };
+      fact('Fingerprint', fdFingerprint(key.fingerprint));
+      fact('Approved', `${fdDate(key.approved_at, true)}${key.by ? ` by ${key.by}` : ''}`);
+      fact('Last contact', key.last_seen_at ? `${fdDate(key.last_seen_at, true)} (${fdAgo(key.last_seen_at)})` : 'Never');
+      fact('Version', key.version || '\u2014');
+      fact('Started', key.heartbeat?.started_at ? fdDate(key.heartbeat.started_at, true) : '\u2014');
+      fact('Undelivered updates', String(key.heartbeat?.queue_depth ?? 0));
+      fact('Discovery', key.heartbeat?.discovery || 'off');
+      fact('Pi scanners', `${(data.readers || []).filter(r => r.status === 'approved').length} approved`
+        + `${(data.readers || []).some(r => r.status === 'pending') ? ` \u00b7 ${(data.readers || []).filter(r => r.status === 'pending').length} pending` : ''}`);
+      body.appendChild(facts);
+
+      const actions = fdEl('div', 'fd-modal-actions fd-settings-actions');
+      actions.appendChild(fdAction('Sync scanners now', () => send('collector/command/', { kind: 'readers_sync' }, 'Requested scanner inventory sync'), { variant: 'fd-btn-sm' }));
+      actions.appendChild(fdAction('Reconnect all printers', () => send('collector/command/', { kind: 'printers_reconnect' }, 'Queued reconnect for all printers'), { variant: 'fd-btn-sm' }));
+      actions.appendChild(fdAction('Revoke key\u2026', () => {
+        if (!window.confirm('Revoke the collector key? Printer connections stop and every access code must be entered again after a new key is approved.')) return null;
+        return printerSend('collector/revoke/', { fingerprint: key.fingerprint }, 'Collector key revoked');
+      }, { variant: 'fd-btn-sm fd-btn-danger-subtle' }));
+      body.appendChild(actions);
+    } else if (!collector.pending) {
+      body.appendChild(fdEl('div', 'fd-dim', 'No collector has enrolled yet.'));
+    }
+
+    if (!collector.approved || !collector.online) {
+      const cli = fdEl('div', 'fd-settings-cli');
+      cli.appendChild(fdEl('div', 'fd-dim', 'Host container command (run on the Docker host):'));
+      const codeRow = fdEl('div', 'fd-token-row');
+      const cmdText = 'docker compose --profile bambu up -d --build bambu-collector';
+      const code = fdEl('code', 'fd-mono fd-code-block', cmdText);
+      const copy = fdButton('Copy', () => fdCopy(cmdText, copy), { icon: 'copy', variant: 'fd-btn-sm fd-btn-subtle' });
+      codeRow.append(code, copy);
+      cli.appendChild(codeRow);
+      body.appendChild(cli);
+    }
+
+    const commandStrip = this.renderCommandStrip(data.commands || []);
+    if (commandStrip) body.appendChild(commandStrip);
+
+    // Editable operational settings
+    if (data.collector_settings?.length) {
+      const sbox = section('Operational settings', 'Applied immediately in InvenTree and picked up by the collector on its next poll');
+      const form = fdEl('form', 'fd-settings-form');
+      const controls = [];
+      for (const item of data.collector_settings) {
+        if (item.type === 'bool') {
+          const wrapRow = fdEl('label', 'fd-settings-bool');
+          const box = document.createElement('input');
+          box.type = 'checkbox';
+          box.className = 'fd-check';
+          box.checked = Boolean(item.value);
+          const text = fdEl('span', 'fd-settings-bool-text');
+          text.append(fdEl('strong', '', item.label), fdEl('span', 'fd-dim', item.help));
+          wrapRow.append(box, text);
+          form.appendChild(wrapRow);
+          controls.push({ item, read: () => box.checked });
+        } else {
+          const input = fdInput('number', { value: item.value, step: 1, required: true });
+          input.classList.add('fd-settings-num');
+          form.appendChild(fdField(item.label, input, item.help));
+          controls.push({ item, read: () => Number(input.value) });
+        }
+      }
+      const err = fdErrorBox();
+      const saveRow = fdEl('div', 'fd-modal-actions');
+      const saveBtn = fdButton('Save settings', async () => {
+        err.hidden = true;
+        if (!form.reportValidity()) return;
+        const payload = {};
+        for (const c of controls) payload[c.item.key] = c.read();
+        saveBtn.disabled = true;
+        try {
+          await send('collector/', payload, 'Collector settings saved');
+        } catch (error) {
+          err.textContent = error.message;
+          err.hidden = false;
+        } finally {
+          saveBtn.disabled = false;
+        }
+      }, { variant: 'fd-btn-primary fd-btn-sm' });
+      saveRow.appendChild(saveBtn);
+      form.append(err, saveRow);
+      form.addEventListener('submit', event => { event.preventDefault(); saveBtn.click(); });
+      padded(sbox, form);
+    }
+
+    if (data.events?.length) {
+      const ebox = section('Recent activity', 'Collector, Pi scanner and printer audit log');
+      const list = fdEl('ol', 'fd-timeline');
+      for (const item of data.events) {
+        const entry = fdEl('li');
+        entry.appendChild(fdEl('div', 'fd-timeline-title', item.message || item.kind));
+        entry.appendChild(fdEl('div', 'fd-dim', `${fdDate(item.at, true)}${item.by ? ` \u00b7 ${item.by}` : ''}${item.audit ? ' \u00b7 audit' : ''}`));
+        list.appendChild(entry);
+      }
+      padded(ebox, list);
+    }
+    return wrap;
+  }
+
+  renderCommandStrip(commands) {
+    const active = commands.filter(c => c.status === 'pending' || c.status === 'dispatched');
+    const recentFailed = commands.filter(c => c.status === 'failed').slice(0, 2);
+    if (!active.length && !recentFailed.length) return null;
+    const box = fdEl('div', 'fd-settings-cmds');
+    for (const cmd of active) {
+      const row = fdEl('div', 'fd-alert fd-alert-blue fd-cmd-row');
+      const label = cmd.kind.replace(/_/g, ' ');
+      const target = cmd.payload?.reader_id ? ` (${cmd.payload.reader_id})` : '';
+      row.appendChild(fdEl('span', '', `${cmd.status === 'pending' ? 'Queued' : 'Sent to collector'}: ${label}${target}\u2026`));
+      box.appendChild(row);
+    }
+    for (const cmd of recentFailed) {
+      const row = fdEl('div', 'fd-alert fd-alert-red fd-cmd-row');
+      row.appendChild(fdEl('span', '', `Failed: ${cmd.kind.replace(/_/g, ' ')} \u2014 ${cmd.error || 'Unknown error'}`));
+      box.appendChild(row);
+    }
+    return box;
+  }
+
+  renderScannerSettings(data, send) {
+    const wrap = fdEl('div', 'fd-settings-pane');
+    const collector = data.collector || {};
+    const readers = data.readers || [];
+    const pending = readers.filter(r => r.status === 'pending');
+    const approved = readers.filter(r => r.status === 'approved');
+    const revoked = readers.filter(r => r.status === 'revoked');
+
+    const section = (title, help, ...buttons) => {
+      const box = fdEl('section', 'fd-section');
+      const head = fdEl('div', 'fd-section-head');
+      head.appendChild(fdEl('h3', 'fd-section-title', title));
+      if (help) head.appendChild(fdEl('span', 'fd-section-help', help));
+      for (const b of buttons) head.appendChild(b);
+      box.appendChild(head);
+      wrap.appendChild(box);
+      return box;
+    };
+    const padded = (box, ...children) => {
+      const inner = fdEl('div', 'fd-section-body');
+      inner.append(...children);
+      box.appendChild(inner);
+      return inner;
+    };
+
+    const topBox = section(
+      'Pi Scanners',
+      data.readers_updated_at ? `Synced ${fdAgo(data.readers_updated_at)}` : 'Waiting for first heartbeat from collector',
+      fdAction('Sync now', () => send('collector/command/', { kind: 'readers_sync' }, 'Requested scanner sync'), { variant: 'fd-btn-sm fd-btn-subtle', disabled: !collector.approved }),
+      fdButton('Add scanner\u2026', () => this.createScannerDialog(send), { variant: 'fd-btn-sm fd-btn-primary', disabled: !collector.approved }),
+    );
+    const topBody = padded(topBox);
+
+    if (!collector.approved) {
+      topBody.appendChild(fdEl('div', 'fd-alert fd-alert-yellow', 'Approve the Bambu collector key first before managing Pi scanners.'));
+    } else if (!collector.online) {
+      topBody.appendChild(fdEl('div', 'fd-alert fd-alert-orange', 'The Bambu collector is currently offline. Actions will be queued and executed when it reconnects.'));
+    }
+
+    const commandStrip = this.renderCommandStrip(data.commands || []);
+    if (commandStrip) topBody.appendChild(commandStrip);
+
+    if (pending.length) {
+      const pbox = section('Waiting for approval', 'Verify the 6-character pairing code shown on the Pi screen before approving');
+      const pbody = padded(pbox);
+      for (const reader of pending) {
+        const card = fdEl('div', 'fd-alert fd-alert-yellow fd-pairing-card');
+        const main = fdEl('div', 'fd-pairing-main');
+        const codeCol = fdEl('div', 'fd-pairing-code-wrap');
+        codeCol.appendChild(fdEl('div', 'fd-dim fd-pairing-label', 'Pairing code'));
+        codeCol.appendChild(fdEl('div', 'fd-mono fd-pairing-code', reader.pairing_code || '\u2014'));
+        main.appendChild(codeCol);
+
+        const infoCol = fdEl('div', 'fd-pairing-info');
+        const draftKey = reader.reader_id;
+        const nameInput = fdInput('text', {
+          maxLength: 80,
+          value: this.settings.draftNames.has(draftKey) ? this.settings.draftNames.get(draftKey) : reader.name,
+          placeholder: 'Scanner name',
+        });
+        nameInput.setAttribute('aria-label', `Name for ${reader.reader_id}`);
+        nameInput.addEventListener('input', () => this.settings.draftNames.set(draftKey, nameInput.value));
+        infoCol.appendChild(fdField('Display name', nameInput));
+        infoCol.appendChild(fdEl('div', 'fd-item-meta', [
+          reader.reader_id,
+          reader.last_ip || 'unknown IP',
+          reader.app_version ? `v${reader.app_version}` : null,
+          reader.last_seen_at ? `seen ${fdAgo(reader.last_seen_at)}` : null,
+        ].filter(Boolean).join(' \u00b7 ')));
+        main.appendChild(infoCol);
+
+        const actions = fdEl('div', 'fd-pairing-actions');
+        const busy = Boolean(reader.pending_command);
+        if (busy) {
+          actions.appendChild(fdBadge('Working\u2026', 'fd-badge-blue'));
+        } else {
+          actions.appendChild(fdAction('Approve', async () => {
+            const name = nameInput.value.trim();
+            await send('readers/approve/', {
+              reader_id: reader.reader_id,
+              pairing_code: reader.pairing_code,
+              name: name || undefined,
+            }, `Approval queued for ${name || reader.reader_id}`);
+            this.settings.draftNames.delete(draftKey);
+          }, { variant: 'fd-btn-primary fd-btn-sm' }));
+          actions.appendChild(fdAction('Reject', () => {
+            if (!window.confirm(`Reject pairing request from ${reader.name} (${reader.pairing_code})?`)) return null;
+            this.settings.draftNames.delete(draftKey);
+            return send('readers/delete/', { reader_id: reader.reader_id }, `Rejected ${reader.name}`);
+          }, { variant: 'fd-btn-subtle fd-btn-sm' }));
+        }
+        main.appendChild(actions);
+        card.appendChild(main);
+        pbody.appendChild(card);
+      }
+    }
+
+    const rbox = section('Registered scanners', approved.length ? `${fdPlural(approved.length, 'approved scanner')}` : 'No approved scanners yet');
+    if (!approved.length && !revoked.length) {
+      padded(rbox, fdEl('div', 'fd-dim', 'No Pi scanners registered yet. Tap Register on the Pi touchscreen, or click Add scanner\u2026 to create a pre-issued token.'));
+    }
+    const renderRow = (reader) => {
+      const row = fdEl('div', 'fd-item fd-scanner-row');
+      const info = fdEl('div', 'fd-item-info');
+      const title = fdEl('div', 'fd-item-title');
+      if (reader.status === 'approved') {
+        const dot = fdEl('span', `fd-status-dot ${reader.online ? 'fd-dot-on' : 'fd-dot-off'}`);
+        dot.title = reader.online ? 'Online (seen recently)' : 'Offline';
+        title.appendChild(dot);
+      }
+      title.appendChild(document.createTextNode(reader.name));
+      title.appendChild(fdBadge(
+        reader.status === 'approved' ? (reader.online ? 'online' : 'approved') : 'revoked',
+        reader.status === 'approved' ? (reader.online ? 'fd-badge-green' : 'fd-badge-blue') : 'fd-badge-orange',
+      ));
+      if (reader.pending_command) title.appendChild(fdBadge(`${reader.pending_command.kind.replace('reader_', '')}\u2026`, 'fd-badge-blue'));
+      if (reader.status === 'approved' && !reader.token_claimed) {
+        title.appendChild(fdBadge('Waiting to claim token', 'fd-badge-yellow'));
+      }
+      info.appendChild(title);
+      info.appendChild(fdEl('div', 'fd-item-meta', [
+        reader.reader_id,
+        reader.last_ip || 'no IP',
+        reader.app_version ? `v${reader.app_version}` : null,
+        reader.last_seen_at ? `last seen ${fdDate(reader.last_seen_at, true)}` : 'never seen',
+      ].filter(Boolean).join(' \u00b7 ')));
+      row.appendChild(info);
+      const actions = fdEl('div', 'fd-item-actions');
+      const disabled = Boolean(reader.pending_command);
+      actions.appendChild(fdButton('Rename\u2026', () => this.renameScannerDialog(reader, send), { variant: 'fd-btn-sm', disabled }));
+      if (reader.status === 'approved') {
+        actions.appendChild(fdAction('Revoke', () => {
+          if (!window.confirm(`Revoke ${reader.name}? Its Bearer token stops working immediately.`)) return null;
+          return send('readers/revoke/', { reader_id: reader.reader_id }, `Revoke queued for ${reader.name}`);
+        }, { variant: 'fd-btn-sm fd-btn-danger-subtle', disabled }));
+      } else {
+        actions.appendChild(fdAction('Delete', () => {
+          if (!window.confirm(`Delete revoked scanner ${reader.name}?`)) return null;
+          return send('readers/delete/', { reader_id: reader.reader_id }, `Delete queued for ${reader.name}`);
+        }, { variant: 'fd-btn-sm fd-btn-danger-subtle', disabled }));
+      }
+      row.appendChild(actions);
+      return row;
+    };
+    for (const reader of approved) rbox.appendChild(renderRow(reader));
+    if (revoked.length) {
+      const revBox = section('Revoked scanners', 'Blocked from authenticating until deleted');
+      for (const reader of revoked) revBox.appendChild(renderRow(reader));
+    }
+    return wrap;
+  }
+
+  renameScannerDialog(reader, send) {
+    const modal = fdModal({ title: 'Rename scanner', subtitle: reader.reader_id });
+    const form = fdEl('form', 'fd-form');
+    const name = fdInput('text', { required: true, maxLength: 80, value: reader.name });
+    form.appendChild(fdField('Display name', name));
+    const error = fdErrorBox();
+    form.appendChild(error);
+    modal.body.appendChild(form);
+    const submit = fdSubmit('Save', modal, error, async () => {
+      if (!form.reportValidity()) return;
+      await send('readers/rename/', { reader_id: reader.reader_id, name: name.value.trim() }, 'Rename queued');
+      modal.close();
+    });
+    form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
+    name.focus();
+  }
+
+  createScannerDialog(send) {
+    const modal = fdModal({ title: 'Add scanner (pre-issued token)', subtitle: 'Generate a token once without pairing codes' });
+    const form = fdEl('form', 'fd-form');
+    form.appendChild(fdEl('p', 'fd-intro', 'The token is generated securely and returned once. Only its SHA-256 hash is sent to the collector — it is never stored in plaintext.'));
+    const name = fdInput('text', { required: true, maxLength: 80, placeholder: 'e.g. Bench Pi Scanner' });
+    const readerId = fdInput('text', { maxLength: 64, placeholder: 'Optional (auto-generated if blank)' });
+    form.appendChild(fdField('Scanner name', name));
+    form.appendChild(fdField('Reader ID', readerId, '3\u201364 letters, digits, dots, underscores or hyphens.'));
+    const error = fdErrorBox();
+    form.appendChild(error);
+    modal.body.appendChild(form);
+    const submit = fdSubmit('Create token', modal, error, async () => {
+      if (!form.reportValidity()) return;
+      const body = { name: name.value.trim() };
+      if (readerId.value.trim()) body.reader_id = readerId.value.trim();
+      const result = await send('readers/create/', body, 'Scanner created');
+      const token = result?.issued_token;
+      const issued = result?.issued_reader || {};
+      const wrap = fdEl('div', 'fd-form');
+      wrap.appendChild(fdEl('div', 'fd-alert fd-alert-yellow', 'Copy this token now. It cannot be shown again once you close this dialog.'));
+      const facts = fdEl('dl', 'fd-facts');
+      facts.append(fdEl('dt', '', 'Scanner'), fdEl('dd', '', issued.name || body.name));
+      facts.append(fdEl('dt', '', 'Reader ID'), fdEl('dd', 'fd-mono', issued.reader_id || '\u2014'));
+      wrap.appendChild(facts);
+      const tokenRow = fdEl('div', 'fd-token-row');
+      const code = fdEl('code', 'fd-mono fd-code-block', token || '');
+      const copy = fdButton('Copy', () => fdCopy(token || '', copy), { icon: 'copy', variant: 'fd-btn-primary fd-btn-sm' });
+      tokenRow.append(code, copy);
+      wrap.appendChild(tokenRow);
+      wrap.appendChild(fdEl('div', 'fd-dim', 'It will become active on the collector on its next heartbeat (usually within a few seconds).'));
+      modal.body.replaceChildren(wrap);
+      modal.setFooter(fdButton('Done', () => modal.close(), { variant: 'fd-btn-primary' }));
+    });
+    form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
+    name.focus();
+  }
+
+  renderPrintersSettings(data, printerSend) {
+    return this.printerSettings(data, printerSend, { includeCollector: false, includeEvents: false });
   }
 
   // ── Attention & help ───────────────────────────────────────────────────────
@@ -6670,6 +7299,61 @@ function fdInjectStyles() {
 
     @media (prefers-reduced-motion: reduce) {
       .fd-sp-stack, .fd-sp-bar, .fd-sp-empty, .fd-sp-pop-glide, .fd-sp-title-btn .fd-icon { transition: none !important; }
+    }
+
+    /* Settings view (staff) */
+    .fd-settings-layout { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 16px; align-items: start; }
+    .fd-settings-nav { display: flex; flex-direction: column; gap: 4px; position: sticky; top: 12px; }
+    .fd-settings-nav-btn {
+      display: flex; align-items: flex-start; gap: 10px; width: 100%; text-align: left;
+      padding: 10px 12px; border-radius: 6px; border: 1px solid transparent; background: transparent;
+      color: var(--mantine-color-text); cursor: pointer;
+    }
+    .fd-settings-nav-btn:hover { background: var(--mantine-color-default-hover); }
+    .fd-settings-nav-on {
+      background: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 12%, transparent);
+      border-color: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 35%, transparent);
+    }
+    .fd-settings-nav-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+    .fd-settings-nav-title { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 0.88rem; }
+    .fd-settings-nav-help { font-size: 0.72rem; color: var(--mantine-color-dimmed); line-height: 1.25; }
+    .fd-settings-nav-badge { margin-left: auto; }
+    .fd-settings-pane { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+    .fd-settings-actions { margin-top: 10px; justify-content: flex-start; }
+    .fd-settings-cli { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+    .fd-settings-cmds { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+    .fd-cmd-row { padding: 8px 12px; font-size: 0.82rem; }
+    .fd-alert-blue {
+      background: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 12%, transparent);
+      border-color: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 35%, transparent);
+    }
+    .fd-settings-form { display: flex; flex-direction: column; gap: 10px; max-width: 620px; }
+    .fd-settings-bool { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+    .fd-settings-bool-text { display: flex; flex-direction: column; gap: 2px; font-size: 0.84rem; }
+    .fd-settings-num { max-width: 140px; }
+    .fd-token-row { display: flex; gap: 8px; align-items: center; }
+    .fd-code-block {
+      flex: 1; min-width: 0; overflow-x: auto; padding: 8px 10px; border-radius: 4px;
+      border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-body);
+      font-size: 0.8rem; user-select: all;
+    }
+    .fd-pairing-card { padding: 12px 14px; }
+    .fd-pairing-card + .fd-pairing-card { margin-top: 10px; }
+    .fd-pairing-main { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+    .fd-pairing-code-wrap { flex: 0 0 auto; min-width: 132px; text-align: center; padding: 8px 12px; border-radius: 6px; border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-body); }
+    .fd-pairing-label { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.06em; }
+    .fd-pairing-code { font-size: 1.35rem; font-weight: 700; letter-spacing: 0.1em; }
+    .fd-pairing-info { flex: 1 1 220px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .fd-pairing-actions { display: flex; gap: 8px; align-items: center; }
+    .fd-scanner-row .fd-item-title { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .fd-status-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; }
+    .fd-dot-on { background: var(--mantine-color-green-6, #40c057); box-shadow: 0 0 0 2px color-mix(in srgb, var(--mantine-color-green-6, #40c057) 25%, transparent); }
+    .fd-dot-off { background: var(--mantine-color-gray-5, #868e96); }
+    @media (max-width: 760px) {
+      .fd-settings-layout { grid-template-columns: minmax(0, 1fr); }
+      .fd-settings-nav { flex-direction: row; overflow-x: auto; position: static; }
+      .fd-settings-nav-btn { width: auto; flex: 0 0 auto; }
+      .fd-settings-nav-help { display: none; }
     }
   `;
   document.head.appendChild(style);
