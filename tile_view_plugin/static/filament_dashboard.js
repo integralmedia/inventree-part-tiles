@@ -7054,10 +7054,38 @@ function fdInjectStyles() {
       .fd-dock-select { flex: 1 1 180px; max-width: none; }
     }
     .fd-text-green { color: var(--mantine-color-green-text, #2b8a3e); }
-    .fd-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--mantine-color-default-border); margin-bottom: 12px; }
-    .fd-tab { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; }
-    .fd-tab-on { border-bottom-color: var(--mantine-color-blue-filled); font-weight: 600; }
-    .fd-page-tabs { padding: 0 12px; margin-bottom: 0; }
+    .fd-tabs {
+      display: flex; align-items: center; gap: 6px;
+      border-bottom: 1px solid var(--mantine-color-default-border);
+      margin-top: 4px; margin-bottom: 16px;
+    }
+    .fd-tab {
+      position: relative; padding: 9px 18px; font-weight: 500; font-size: 0.9rem;
+      color: var(--mantine-color-dimmed);
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    }
+    .fd-tab:hover {
+      color: var(--mantine-color-text);
+      background: var(--mantine-color-default-hover);
+      border-color: var(--mantine-color-default-border);
+    }
+    .fd-tab-on {
+      color: var(--mantine-color-blue-light-color, var(--mantine-color-blue-text, #4dabf7));
+      font-weight: 600;
+      background: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 14%, transparent);
+      border-color: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 40%, transparent);
+      box-shadow: inset 0 -2px 0 var(--mantine-color-blue-filled, #228be6);
+    }
+    .fd-page-tabs {
+      display: inline-flex; width: fit-content; max-width: 100%; flex-wrap: wrap;
+      gap: 6px; padding: 6px; margin: 10px 12px 22px;
+      border: 1px solid var(--mantine-color-default-border);
+      border-radius: 12px;
+      background: color-mix(in srgb, var(--mantine-color-default-hover) 55%, var(--mantine-color-body));
+    }
     .fd-page[hidden] { display: none; }
     .fd-reels-body { display: flex; flex-direction: column; gap: 12px; padding: 12px; }
     .fd-reel-filters { flex-wrap: wrap; }
@@ -7302,21 +7330,21 @@ function fdInjectStyles() {
     }
 
     /* Settings view (staff) */
-    .fd-settings-layout { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 16px; align-items: start; }
-    .fd-settings-nav { display: flex; flex-direction: column; gap: 4px; position: sticky; top: 12px; }
+    .fd-settings-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 18px; align-items: start; margin-top: 4px; }
+    .fd-settings-nav { display: flex; flex-direction: column; gap: 4px; position: sticky; top: 12px; min-width: 0; overflow: hidden; }
     .fd-settings-nav-btn {
-      display: flex; align-items: flex-start; gap: 10px; width: 100%; text-align: left;
+      display: flex; align-items: flex-start; gap: 10px; width: 100%; max-width: 100%; min-width: 0; text-align: left;
       padding: 10px 12px; border-radius: 6px; border: 1px solid transparent; background: transparent;
-      color: var(--mantine-color-text); cursor: pointer;
+      color: var(--mantine-color-text); cursor: pointer; white-space: normal; box-sizing: border-box;
     }
     .fd-settings-nav-btn:hover { background: var(--mantine-color-default-hover); }
     .fd-settings-nav-on {
       background: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 12%, transparent);
       border-color: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 35%, transparent);
     }
-    .fd-settings-nav-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
-    .fd-settings-nav-title { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 0.88rem; }
-    .fd-settings-nav-help { font-size: 0.72rem; color: var(--mantine-color-dimmed); line-height: 1.25; }
+    .fd-settings-nav-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; white-space: normal; }
+    .fd-settings-nav-title { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 0.88rem; white-space: normal; }
+    .fd-settings-nav-help { font-size: 0.72rem; color: var(--mantine-color-dimmed); line-height: 1.3; white-space: normal; overflow-wrap: break-word; }
     .fd-settings-nav-badge { margin-left: auto; }
     .fd-settings-pane { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
     .fd-settings-actions { margin-top: 10px; justify-content: flex-start; }

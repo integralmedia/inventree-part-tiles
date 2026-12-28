@@ -19,6 +19,8 @@ from .scope import (
     FRESH_MINUTES,
     NOTIFY_GROUP,
     PUSHALL_MINUTES,
+    READER_ALLOW_DEREGISTER,
+    READER_ALLOW_FACTORY_RESET,
     REMINDER_HOURS,
     RETENTION_DAYS,
     RETIRE_PERCENT,
@@ -202,6 +204,18 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             "name": "Printer discovery",
             "description": "Let the collector report Bambu printers it discovers on the local network.",
             "default": True,
+            "validator": bool,
+        },
+        READER_ALLOW_FACTORY_RESET: {
+            "name": "Allow Pi reader factory reset",
+            "description": "Permit Pi RFID readers to show and use the Factory Reset option to wipe local settings and cache.",
+            "default": False,
+            "validator": bool,
+        },
+        READER_ALLOW_DEREGISTER: {
+            "name": "Allow Pi reader self-deregister",
+            "description": "Permit approved Pi RFID readers to deregister themselves from their touchscreen UI.",
+            "default": False,
             "validator": bool,
         },
     }

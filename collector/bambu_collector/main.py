@@ -58,6 +58,8 @@ class Collector:
         self.discovery = None
         self.discovery_port = int(os.environ.get("DISCOVERY_PORT", "2021"))
         self.pushall_seconds = 900
+        self.reader_allow_factory_reset = False
+        self.reader_allow_deregister = False
         self.started_at = datetime.now(timezone.utc).isoformat()
         self.last_config_ok = 0.0
         self.last_inventree_latency_ms = None
@@ -113,6 +115,8 @@ class Collector:
             self.enroll()
             self.etag = None
         self.pushall_seconds = max(5, int(config.get("pushall_minutes") or 15)) * 60
+        self.reader_allow_factory_reset = bool(config.get("reader_allow_factory_reset", False))
+        self.reader_allow_deregister = bool(config.get("reader_allow_deregister", False))
         self.set_discovery(bool(config.get("discovery")))
         wanted = {item["serial"]: item for item in config.get("printers", [])}
         if status != "approved":
@@ -293,6 +297,12 @@ class Collector:
             self.discovery.stop()
         self.outbox.close()
         self.readers.close()
+
+    def reader_policy(self):
+        return {
+            "allow_factory_reset": bool(self.reader_allow_factory_reset),
+            "allow_deregister": bool(self.reader_allow_deregister),
+        }
 
     def healthy(self):
         return time.monotonic() - self.last_config_ok < HEALTHY_SECONDS

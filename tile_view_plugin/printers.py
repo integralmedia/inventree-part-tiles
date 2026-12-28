@@ -47,6 +47,8 @@ from .scope import (
     FRESH_MINUTES,
     NOTIFY_GROUP,
     PUSHALL_MINUTES,
+    READER_ALLOW_DEREGISTER,
+    READER_ALLOW_FACTORY_RESET,
     REMINDER_HOURS,
     RETENTION_DAYS,
     RETIRE_PERCENT,
@@ -84,6 +86,10 @@ COLLECTOR_SETTING_DEFS = [
      "Save remaining estimates reported by Bambu printers for RFID-linked reels."),
     ("discovery", DISCOVERY, bool, "Printer discovery",
      "Let the collector report Bambu printers discovered on the local network."),
+    ("reader_allow_factory_reset", READER_ALLOW_FACTORY_RESET, bool, "Allow Pi reader factory reset",
+     "Show and permit the Factory Reset option on connected Pi RFID readers."),
+    ("reader_allow_deregister", READER_ALLOW_DEREGISTER, bool, "Allow Pi reader self-deregister",
+     "Allow approved Pi RFID readers to deregister themselves from the touchscreen UI."),
     ("auto_slot_locations", AUTO_SLOT_LOCATIONS, bool, "Move reels with printer slots",
      "Keep stock locations for each printer, AMS and slot and move reels automatically."),
     ("fresh_minutes", FRESH_MINUTES, int, "Data freshness (minutes)",
@@ -302,6 +308,8 @@ def collector_config(plugin, key):
         "key_status": key.status if key else "unknown",
         "discovery": setting(plugin, DISCOVERY, True),
         "pushall_minutes": max(5, setting(plugin, PUSHALL_MINUTES, 15)),
+        "reader_allow_factory_reset": setting(plugin, READER_ALLOW_FACTORY_RESET, False),
+        "reader_allow_deregister": setting(plugin, READER_ALLOW_DEREGISTER, False),
         "printers": printers,
     }
     etag = '"' + hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:32] + '"'

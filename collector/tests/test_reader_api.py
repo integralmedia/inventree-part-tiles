@@ -88,6 +88,14 @@ class FakeCollector:
         self.links = {"P1": FakeLink("connected"), "P2": FakeLink("offline")}
         self.last_inventree_latency_ms = 11
         self._healthy = True
+        self.reader_allow_factory_reset = False
+        self.reader_allow_deregister = False
+
+    def reader_policy(self):
+        return {
+            "allow_factory_reset": self.reader_allow_factory_reset,
+            "allow_deregister": self.reader_allow_deregister,
+        }
 
     def healthy(self):
         return self._healthy
@@ -305,6 +313,71 @@ class ReaderAPITests(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertIn("token", claimed)
             self.assertEqual(len(events), 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_reader_policy_and_self_deregister_gate(self):
+        events = []
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(self.collector, self.registry, on_reader_change=lambda: events.append("changed")),
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def req(method, path, data=None, token=None, reader_id=None):
+                body = json.dumps(data).encode() if data is not None else None
+                r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, method=method)
+                if body is not None:
+                    r.add_header("Content-Type", "application/json")
+                if token:
+                    r.add_header("Authorization", f"Bearer {token}")
+                if reader_id:
+                    r.add_header("X-Reader-Id", reader_id)
+                try:
+                    with urllib.request.urlopen(r, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode())
+                except urllib.error.HTTPError as err:
+                    return err.code, json.loads(err.read().decode())
+
+            row, token = self.registry.create_preissued("Self-Service Pi", "pi-self-1")
+            rid = row["reader_id"]
+
+            # Default policy prohibits both factory reset and deregister
+            st, ping = req("GET", "/api/v1/ping")
+            self.assertEqual(st, 200)
+            self.assertEqual(ping["reader_policy"], {"allow_factory_reset": False, "allow_deregister": False})
+
+            st, health = req("GET", "/api/v1/health", token=token, reader_id=rid)
+            self.assertEqual(st, 200)
+            self.assertEqual(health["reader_policy"], {"allow_factory_reset": False, "allow_deregister": False})
+
+            # Deregister rejected when gate is closed
+            st, err = req("POST", "/api/v1/readers/deregister", {}, token=token, reader_id=rid)
+            self.assertEqual((st, err["code"]), (403, "deregister_disabled"))
+            self.assertIsNotNone(self.registry.verify(token, reader_id=rid))
+
+            # Unauthenticated deregister rejected even when enabled
+            self.collector.reader_allow_factory_reset = True
+            self.collector.reader_allow_deregister = True
+            st, _ = req("POST", "/api/v1/readers/deregister", {})
+            self.assertEqual(st, 401)
+
+            st, health = req("GET", "/api/v1/health", token=token, reader_id=rid)
+            self.assertEqual(health["reader_policy"], {"allow_factory_reset": True, "allow_deregister": True})
+
+            # Deregister succeeds when permitted: deletes reader, notifies collector, invalidates token
+            st, res = req("POST", "/api/v1/readers/deregister", {}, token=token, reader_id=rid)
+            self.assertEqual(st, 200)
+            self.assertEqual(res, {"reader_id": rid, "status": "deregistered"})
+            self.assertEqual(len(events), 1)
+            self.assertIsNone(self.registry.verify(token, reader_id=rid))
+
+            # Same reader_id can cleanly re-register afterwards
+            st, reg = req("POST", "/api/v1/readers/register", {"reader_id": rid, "name": "Re-paired"})
+            self.assertEqual((st, reg["status"]), (201, "pending"))
         finally:
             server.shutdown()
             server.server_close()

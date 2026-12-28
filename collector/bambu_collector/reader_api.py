@@ -320,6 +320,21 @@ def _compile_scan_response(upstream_data, tag_out, *, cached=False):
     }
 
 
+def _reader_policy(collector):
+    getter = getattr(collector, "reader_policy", None)
+    if callable(getter):
+        raw = getter()
+        if isinstance(raw, dict):
+            return {
+                "allow_factory_reset": bool(raw.get("allow_factory_reset", False)),
+                "allow_deregister": bool(raw.get("allow_deregister", False)),
+            }
+    return {
+        "allow_factory_reset": bool(getattr(collector, "reader_allow_factory_reset", False)),
+        "allow_deregister": bool(getattr(collector, "reader_allow_deregister", False)),
+    }
+
+
 def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate_limiter=None, on_reader_change=None):
     scan_cache = scan_cache or ScanCache()
     thumb_cache = thumb_cache or ThumbnailCache()
@@ -390,6 +405,7 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                     "service": "bambu-collector-reader-api",
                     "collector_version": __version__,
                     "auth_required": True,
+                    "reader_policy": _reader_policy(collector),
                     "timestamp": _utc_now(),
                 })
                 return
@@ -409,6 +425,7 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                     "inventree_latency_ms": getattr(collector, "last_inventree_latency_ms", None),
                     "auth_required": True,
                     "reader": {"reader_id": reader["reader_id"], "name": reader["name"]},
+                    "reader_policy": _reader_policy(collector),
                     "printers_connected": printers_connected,
                     "timestamp": _utc_now(),
                 })
@@ -494,6 +511,24 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                 if status == 200 and result.get("token"):
                     _notify_reader_change()
                 self._send_json(status, result)
+                return
+
+            if path == "/api/v1/readers/deregister":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                policy = _reader_policy(collector)
+                if not policy["allow_deregister"]:
+                    self._send_json(403, {
+                        "error": "Reader deregistration is disabled by collector policy.",
+                        "code": "deregister_disabled",
+                    })
+                    return
+                rid = reader["reader_id"]
+                registry.delete(rid)
+                log.info("Reader %s (%s) deregistered itself from %s", rid, reader["name"], self._client_ip())
+                _notify_reader_change()
+                self._send_json(200, {"reader_id": rid, "status": "deregistered"})
                 return
 
             if path == "/api/v1/scan":

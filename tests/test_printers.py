@@ -962,9 +962,25 @@ class SlotLocationTests(PrinterBase):
         with mock.patch.object(self.plugin, "set_setting", side_effect=lambda k, v: saved.__setitem__(k, v)):
             updated = self.api(
                 CollectorSettingsUpdateView, method="post",
-                data={"auto_remaining": False, "pushall_minutes": 20}, user=self.user,
+                data={
+                    "auto_remaining": False,
+                    "pushall_minutes": 20,
+                    "reader_allow_factory_reset": True,
+                    "reader_allow_deregister": True,
+                },
+                user=self.user,
             )
             bad = self.api(CollectorSettingsUpdateView, method="post", data={"unknown_key": 1}, user=self.user)
         self.assertEqual(updated.status_code, 200)
         self.assertEqual(saved["BAMBU_PUSHALL_MINUTES"], 20)
+        self.assertTrue(saved["READER_ALLOW_FACTORY_RESET"])
+        self.assertTrue(saved["READER_ALLOW_DEREGISTER"])
         self.assertEqual(bad.status_code, 400)
+
+        cfg, _ = printers.collector_config(self.plugin, key)
+        self.assertFalse(cfg["reader_allow_factory_reset"])
+        self.assertFalse(cfg["reader_allow_deregister"])
+        self.use_settings(READER_ALLOW_FACTORY_RESET=True, READER_ALLOW_DEREGISTER=True)
+        cfg2, _ = printers.collector_config(self.plugin, key)
+        self.assertTrue(cfg2["reader_allow_factory_reset"])
+        self.assertTrue(cfg2["reader_allow_deregister"])
