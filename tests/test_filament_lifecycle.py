@@ -275,3 +275,31 @@ class FilamentLifecycleTests(FilamentBase):
         res2 = printers.reader_dismiss_unknown(self.plugin, self.user, reg.code, {})
         self.assertEqual(res2["reel"]["unknown_remaining_alert"], "dismissed")
         self.assertFalse(reg.readings.exists())
+
+    def test_reel_inventory_filters_retired_and_voided_hidden_from_all(self):
+        ret_item = self.stock(self.refill, self.drawer, 1)
+        retired = self.register(ret_item)
+        self.retire(retired, reason="consumed")
+
+        void_item = self.stock(self.refill, self.drawer, 1)
+        voided = self.register(void_item)
+        reels.void_reel(self.scope, self.user, code=voided.code, reason="Duplicate", location=self.sealed.pk)
+
+        def codes(inv):
+            return {
+                (r["stock"]["reel"]["code"] if r["stock"] and r["stock"]["reel"] else r["unavailable_reel"]["code"])
+                for g in inv["groups"] for s in g["sections"] for r in s["rows"]
+                if (r["stock"] and r["stock"]["reel"]) or r["unavailable_reel"]
+            }
+
+        all_inv = dashboard.reel_inventory(self.scope, {"status": "all"})
+        self.assertNotIn(retired.code, codes(all_inv))
+        self.assertNotIn(voided.code, codes(all_inv))
+        self.assertEqual(all_inv["counts"]["retired"], 1)
+        self.assertEqual(all_inv["counts"]["voided"], 1)
+
+        ret_inv = dashboard.reel_inventory(self.scope, {"status": "retired", "search": retired.code})
+        self.assertEqual(codes(ret_inv), {retired.code})
+
+        void_inv = dashboard.reel_inventory(self.scope, {"status": "voided", "search": voided.code})
+        self.assertEqual(codes(void_inv), {voided.code})

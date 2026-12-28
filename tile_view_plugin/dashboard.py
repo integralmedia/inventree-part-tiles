@@ -1085,12 +1085,14 @@ def stock_payload(snapshot, item):
     }
 
 
-INVENTORY_FILTERS = ("all", "opened", "sealed", "unidentified", "review", "shelving")
-INVENTORY_SECTIONS = ("review", "unidentified", "opened", "sealed_labelled", "sealed")
+INVENTORY_FILTERS = ("all", "opened", "sealed", "unidentified", "review", "shelving", "retired", "voided")
+INVENTORY_SECTIONS = ("review", "unidentified", "opened", "sealed_labelled", "sealed", "retired", "voided")
 
 
 def inventory_section(state, reel, review):
     """The one status section a stock entry or reel is listed under."""
+    if state in ("retired", "voided"):
+        return state
     if review:
         return "review"
     if state == "opened":
@@ -1113,7 +1115,14 @@ def reel_inventory(scope, params):
     parameters = info_parameters(index.parts.keys()) if terms else {}
     item_parts = {item.part_id for item in snapshot.items}
     reel_parts = {reel.stock_item.part_id if reel.stock_item else reel.part_pk for reel in snapshot.reels}
-    heads = {part: index.head(part) for part in item_parts | reel_parts | parameters.keys()}
+    closed_reels = [
+        reel for reel in FilamentReel.objects.filter(
+            status__in=(FilamentReel.Status.RETIRED, FilamentReel.Status.VOIDED),
+        ).select_related("stock_item__part", "stock_item__location")
+        if (reel.stock_item.part_id if reel.stock_item else reel.part_pk) in index.parts
+    ]
+    closed_parts = {reel.stock_item.part_id if reel.stock_item else reel.part_pk for reel in closed_reels}
+    heads = {part: index.head(part) for part in item_parts | reel_parts | closed_parts | parameters.keys()}
     types = dict(PartCategory.objects.filter(pk__in=scope.category_ids).order_by("tree_id", "lft").values_list("pk", "name"))
     group_codes = defaultdict(set)
     for part, info in parameters.items():
@@ -1159,15 +1168,24 @@ def reel_inventory(scope, params):
         if reel.stock_item_id not in snapshot.in_stock_ids:
             part = reel.stock_item.part_id if reel.stock_item else reel.part_pk
             add(part, None, reel, "unavailable", True)
+    for reel in closed_reels:
+        part = reel.stock_item.part_id if reel.stock_item else reel.part_pk
+        add(part, None, reel, reel.status, False)
 
     def matches(row, key):
-        return key == "all" or key == row["state"] or (key == "review" and row["review"]) or (
+        if key == "all":
+            return row["state"] not in ("retired", "voided")
+        return key == row["state"] or (key == "review" and row["review"]) or (
             key == "shelving" and row["shelving"]) or (
             key == "unidentified" and row["state"] == "opened" and not row["reel"])
 
     present = defaultdict(int)
     for row in rows:
-        present[row["type"]] += 1
+        if status in ("retired", "voided"):
+            if row["state"] == status:
+                present[row["type"]] += 1
+        elif row["state"] not in ("retired", "voided"):
+            present[row["type"]] += 1
     if chosen_type is not None:
         rows = [row for row in rows if row["type"] == chosen_type]
     counts = {key: sum(1 for row in rows if matches(row, key)) for key in INVENTORY_FILTERS}
@@ -1194,7 +1212,11 @@ def reel_inventory(scope, params):
             "state": row["state"], "needs_review": row["review"],
             "needs_shelving": row["shelving"],
             "stock": stock_payload(snapshot, row["item"]) if row["item"] else None,
-            "unavailable_reel": snapshot_reel_payload(snapshot, row["reel"]) if not row["item"] else None,
+            "unavailable_reel": (
+                reel_payload(row["reel"], snapshot.scope, available=False, hex_colour=snapshot.reel_colours.get(row["reel"].part_pk))
+                if row["state"] in ("retired", "voided")
+                else (snapshot_reel_payload(snapshot, row["reel"]) if not row["item"] else None)
+            ),
         })
     return {
         "entries": len(rows),

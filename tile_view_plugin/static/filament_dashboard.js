@@ -27,7 +27,7 @@ const FD_MULTI_RE = /\b(rainbow|gradient|multi[\s-]?colou?r|dual[\s-]?colou?r|du
 const FD_RAINBOW_GRADIENT = 'linear-gradient(135deg, #ff595e, #ffca3a, #8ac926, #1982c4, #6a4c93)';
 const FD_REEL_FILTERS = [
   ['all', 'All'], ['opened', 'Opened'], ['sealed', 'Sealed'], ['unidentified', 'Opened without ID'], ['review', 'Needs review'],
-  ['shelving', 'Needs shelving'],
+  ['shelving', 'Needs shelving'], ['retired', 'Retired'], ['voided', 'Voided'],
 ];
 const FD_REEL_SECTIONS = {
   review: ['Needs review', 'No location, or the stock changed outside the dashboard'],
@@ -35,6 +35,8 @@ const FD_REEL_SECTIONS = {
   opened: ['Opened', 'In use and tracked by reel ID'],
   sealed_labelled: ['Sealed \u00b7 labelled', 'Labelled with a reel ID, not opened yet'],
   sealed: ['Sealed', 'Unopened stock; open one package when you need it'],
+  retired: ['Retired', 'Permanently depleted, damaged, or otherwise closed'],
+  voided: ['Voided', 'Cancelled IDs (hidden from All by default)'],
 };
 const FD_PERIODS = [30, 90, 180, 365];
 const FD_CODE_HELP = '4 characters: letters A\u2013Z (no I or O) and digits 2\u20139.';
@@ -1223,6 +1225,36 @@ function fdSelect(options, value) {
   return select;
 }
 
+/** Searchable location picker: live filter input paired with a native select for validation and keyboard use. */
+function fdSearchableLocationPicker(options, value, { placeholder = 'Filter locations\u2026', required = false, onChange } = {}) {
+  const wrap = fdEl('div', 'fd-loc-picker');
+  const filter = fdInput('search', { placeholder });
+  filter.className = 'fd-input fd-loc-filter';
+  filter.setAttribute('aria-label', placeholder);
+  const select = fdSelect(options, value);
+  select.required = Boolean(required);
+
+  const rebuild = (keepValue) => {
+    const q = filter.value.trim().toLowerCase();
+    const cur = keepValue ? select.value : '';
+    const filtered = q
+      ? options.filter(([v, label]) => v === '' || label.toLowerCase().includes(q) || v === cur)
+      : options;
+    select.replaceChildren();
+    for (const [v, label] of filtered) {
+      select.appendChild(new Option(label, v, false, String(cur) === String(v)));
+    }
+    if (q && filtered.length === 2 && filtered[0][0] === '' && !select.value) {
+      select.value = filtered[1][0];
+    }
+    if (select.value !== cur) onChange?.(select.value);
+  };
+  filter.addEventListener('input', () => rebuild(true));
+  if (onChange) select.addEventListener('change', () => onChange(select.value));
+  wrap.append(filter, select);
+  return { element: wrap, filter, select, rebuild };
+}
+
 /** Radio cards: one choice per card, with an optional description and leading visual. */
 function fdChoices(name, items, value, onChange) {
   const group = fdEl('div', 'fd-choices');
@@ -1691,6 +1723,10 @@ class FilamentDashboard {
       this.tabButtons[key] = button;
       this.tabsEl.appendChild(button);
     }
+    const tabSpacer = fdEl('span', 'fd-tabs-spacer');
+    this.attentionBtn = fdButton('Attention', () => this.showAttention(), { variant: 'fd-btn-sm fd-tab-attention' });
+    this.attentionBtn.hidden = false;
+    this.tabsEl.append(tabSpacer, this.attentionBtn);
 
     this.buildToolbar();
     this.overviewEl = fdEl('div', 'fd-overview');
@@ -2191,6 +2227,11 @@ class FilamentDashboard {
       if (empty) {
         kpi(empty, empty === 1 ? 'reel to retire' : 'reels to retire', 'fd-tone-yellow', () => this.showAttention(),
           'Printers report these reels as nearly empty');
+      }
+      if (this.attentionBtn) {
+        const total = low + unknown + review + shelve + empty;
+        this.attentionBtn.textContent = total ? `Attention (${total})` : 'Attention';
+        this.attentionBtn.classList.toggle('fd-btn-warn', total > 0);
       }
     }
     el.appendChild(kpis);
@@ -3415,7 +3456,10 @@ class FilamentDashboard {
     summary.appendChild(fdEl('span', 'fd-reel-type-name', group.type.name));
     summary.appendChild(fdEl('span', 'fd-dim', fdPlural(group.entries, 'entry', 'entries')));
     const badges = fdEl('span', 'fd-reel-type-badges');
-    const tones = { review: 'fd-badge-orange', unidentified: 'fd-badge-yellow', opened: 'fd-badge-blue', sealed_labelled: 'fd-badge-green', sealed: 'fd-badge-green' };
+    const tones = {
+      review: 'fd-badge-orange', unidentified: 'fd-badge-yellow', opened: 'fd-badge-blue',
+      sealed_labelled: 'fd-badge-green', sealed: 'fd-badge-green', retired: 'fd-badge-red', voided: 'fd-badge-variant',
+    };
     for (const section of group.sections) {
       badges.appendChild(fdBadge(`${section.rows.length} ${FD_REEL_SECTIONS[section.status][0].toLowerCase().replace(/\bid\b/, 'ID')}`, tones[section.status]));
     }
@@ -3481,7 +3525,7 @@ class FilamentDashboard {
           shelvingCtx.sync();
         });
         row.prepend(pick);
-        shelvingCtx.entries.push({ key, checkbox: pick, row, groupKey });
+        shelvingCtx.entries.push({ key, checkbox: pick, row, groupKey, reel });
       }
       box.appendChild(row);
     }
@@ -3821,9 +3865,13 @@ class FilamentDashboard {
     };
     grid.appendChild(amountField);
     const remembered = localStorage.getItem(FD_LAST_LOCATION_KEY);
-    const location = fdSelect(locations.map(loc => [String(loc.pk), loc.name]),
-      locations.some(loc => String(loc.pk) === remembered) ? remembered : String(locations[0].pk));
-    grid.appendChild(fdField('Move to', location, 'Where you keep opened filament.'));
+    const locPicker = fdSearchableLocationPicker(
+      locations.map(loc => [String(loc.pk), loc.name]),
+      locations.some(loc => String(loc.pk) === remembered) ? remembered : String(locations[0].pk),
+      { placeholder: 'Filter opened locations\u2026', required: true },
+    );
+    const location = locPicker.select;
+    grid.appendChild(fdField('Move to', locPicker.element, 'Where you keep opened filament.'));
     form.appendChild(grid);
     const openLeft = fdRemainingInput({ kg: false, max: 100, label: 'How much is left? (optional)', required: false });
     form.appendChild(openLeft.element);
@@ -3928,8 +3976,12 @@ class FilamentDashboard {
     grid.appendChild(countField);
     const locationOptions = locations.map(loc => [String(loc.pk), loc.name]);
     if (stock.location_pk && !locations.some(loc => loc.pk === stock.location_pk)) locationOptions.unshift([String(stock.location_pk), stock.location || 'Current location']);
-    const location = fdSelect(locationOptions, stock.location_pk ?? locationOptions[0]?.[0]);
-    const locationField = fdField('Location', location, 'Defaults to where this opened stock is now.');
+    const locPicker = fdSearchableLocationPicker(
+      locationOptions, stock.location_pk ?? locationOptions[0]?.[0],
+      { placeholder: 'Filter locations\u2026', required: !sealed },
+    );
+    const location = locPicker.select;
+    const locationField = fdField('Location', locPicker.element, 'Defaults to where this opened stock is now.');
     locationField.hidden = sealed;
     grid.appendChild(locationField);
     form.appendChild(grid);
@@ -4276,8 +4328,12 @@ class FilamentDashboard {
     const current = reel.stock?.location_pk;
     const initial = locations.some(loc => loc.pk === current) ? String(current)
       : (locations.some(loc => String(loc.pk) === remembered) ? remembered : String(locations[0].pk));
-    const location = fdSelect(locations.map(loc => [String(loc.pk), loc.name]), initial);
-    form.appendChild(fdField('Move to', location, 'Where you keep opened filament.'));
+    const locPicker = fdSearchableLocationPicker(
+      locations.map(loc => [String(loc.pk), loc.name]), initial,
+      { placeholder: 'Filter opened locations\u2026', required: true },
+    );
+    const location = locPicker.select;
+    form.appendChild(fdField('Move to', locPicker.element, 'Where you keep opened filament.'));
     const left = fdRemainingInput({ kg: false, max: 100, label: 'How much is left? (optional)', required: false });
     form.appendChild(left.element);
     form.appendChild(fdEl('div', 'fd-field-help', 'Leave empty for a full, unused package.'));
@@ -4325,9 +4381,13 @@ class FilamentDashboard {
     }
     const suggested = full.sealed_from?.pk;
     const options = locations.map(loc => [String(loc.pk), loc.name]);
-    const location = fdSelect([['', 'Choose a location\u2026'], ...options], suggested && locations.some(loc => loc.pk === suggested) ? String(suggested) : '');
-    location.required = true;
-    form.appendChild(fdField('Store at', location, full.sealed_from ? `It came from ${full.sealed_from.name} when it was opened.` : 'Any location outside the opened filament location.'));
+    const locPicker = fdSearchableLocationPicker(
+      [['', 'Choose a location\u2026'], ...options],
+      suggested && locations.some(loc => loc.pk === suggested) ? String(suggested) : '',
+      { placeholder: 'Filter sealed locations\u2026', required: true },
+    );
+    const location = locPicker.select;
+    form.appendChild(fdField('Store at', locPicker.element, full.sealed_from ? `It came from ${full.sealed_from.name} when it was opened.` : 'Any location outside the opened filament location.'));
     const reason = fdInput('textarea', { placeholder: 'Optional; recorded in the reel history' });
     form.appendChild(fdField('Note', reason));
     const error = fdErrorBox();
@@ -4376,8 +4436,12 @@ class FilamentDashboard {
     let outcomeNote = null;
     if (info.has_live_stock) {
       const def = info.suggested_location?.pk ? String(info.suggested_location.pk) : '';
-      location = fdSelect([['', 'Choose where the stock goes\u2026'], ...allOptions], allOptions.some(([v]) => v === def) ? def : '');
-      location.required = true;
+      const locPicker = fdSearchableLocationPicker(
+        [['', 'Choose where the stock goes\u2026'], ...allOptions],
+        allOptions.some(([v]) => v === def) ? def : '',
+        { placeholder: 'Filter locations\u2026', required: true },
+      );
+      location = locPicker.select;
       outcomeNote = fdEl('div', 'fd-dim');
       const updateOutcome = () => {
         const val = location.value;
@@ -4392,11 +4456,11 @@ class FilamentDashboard {
         }
       };
       location.addEventListener('change', updateOutcome);
-      form.appendChild(fdField('Move stock to', location, info.suggested_location ? `Defaults to ${info.suggested_location.name}.` : 'Choose Sealed or Opened storage.'));
+      form.appendChild(fdField('Move stock to', locPicker.element, info.suggested_location ? `Defaults to ${info.suggested_location.name}.` : 'Choose Sealed or Opened storage.'));
       form.appendChild(outcomeNote);
       if (info.split_origin) {
-        const wrap = fdEl('label', 'fd-check');
-        mergeCheck = fdEl('input');
+        const wrap = fdEl('label', 'fd-check-row');
+        mergeCheck = fdEl('input', 'fd-check');
         mergeCheck.type = 'checkbox';
         mergeCheck.checked = location.value === String(info.split_origin.location_pk);
         const span = fdEl('span', '', `Merge back into original unlabelled sealed stock #${info.split_origin.pk} (${info.split_origin.quantity} ${full.unit || ''}) at ${info.split_origin.location_name}`);
@@ -4436,8 +4500,13 @@ class FilamentDashboard {
     if (!record.stock_exists) {
       try {
         const locations = await this.loadLocations();
-        location = fdSelect([['', `Original location${record.location ? ` (${record.location})` : ''}`], ...locations.map(loc => [String(loc.pk), loc.name])], '');
-        form.appendChild(fdField('Restore to', location));
+        const locPicker = fdSearchableLocationPicker(
+          [['', `Original location${record.location ? ` (${record.location})` : ''}`], ...locations.map(loc => [String(loc.pk), loc.name])],
+          '',
+          { placeholder: 'Filter restore locations\u2026' },
+        );
+        location = locPicker.select;
+        form.appendChild(fdField('Restore to', locPicker.element));
       } catch (error) {
         form.appendChild(fdInlineError(error.message));
       }
@@ -5837,8 +5906,21 @@ class FilamentDashboard {
       try {
         const codes = [...picked].filter(key => key.startsWith('r:')).map(key => key.slice(2));
         const items = [...picked].filter(key => key.startsWith('s:')).map(key => Number(key.slice(2)));
+        const shelfPk = Number(shelf.value);
+        const shelfLabel = shelf.selectedOptions?.[0]?.textContent || 'selected shelf';
         this.setLastShelf(shelf.value);
-        await this.shelve(codes, items, Number(shelf.value));
+        // When shelving a single reel without live printer telemetry, prompt for remaining first
+        if (codes.length === 1 && items.length === 0) {
+          const entry = entries.find(e => e.key === `r:${codes[0]}`);
+          const reel = entry?.reel;
+          if (reel && (!reel.has_telemetry || reel.unknown_remaining_alert === 'open')) {
+            saving = false;
+            sync();
+            this.shelveWithRemainingPrompt(reel, { pk: shelfPk, name: shelfLabel });
+            return;
+          }
+        }
+        await this.shelve(codes, items, shelfPk);
       } catch (failure) {
         error.textContent = failure.message;
         error.hidden = false;
@@ -6800,7 +6882,13 @@ function fdInjectStyles() {
     .fd-menu-select { padding: 3px 6px; border: 1px solid var(--mantine-color-default-border); border-radius: 5px;
       background: var(--mantine-color-default); color: var(--mantine-color-text); font-size: 0.78rem; font-family: inherit; cursor: pointer; }
     .fd-menu-empty { padding: 10px 14px; font-size: 0.82rem; color: var(--mantine-color-dimmed); }
-    .fd-check { width: 15px; height: 15px; accent-color: var(--mantine-color-blue-filled); margin: 0; }
+    .fd-check { width: 15px; height: 15px; accent-color: var(--mantine-color-blue-filled); margin: 0; flex-shrink: 0; }
+    .fd-check-row { display: flex; align-items: flex-start; gap: 8px; font-size: 0.86rem; line-height: 1.35; cursor: pointer; }
+    .fd-check-row .fd-check { margin-top: 2px; }
+    .fd-loc-picker { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+    .fd-loc-filter { font-size: 0.82rem; padding: 5px 9px; }
+    .fd-tabs-spacer { flex: 1; }
+    .fd-tab-attention { align-self: center; margin-bottom: 4px; }
     .fd-menu-item { justify-content: flex-start; border: none; border-radius: 0; border-bottom: 1px solid var(--mantine-color-default-border); background: none; padding: 8px 14px; width: 100%; }
     .fd-menu-item:last-child { border-bottom: none; }
 
