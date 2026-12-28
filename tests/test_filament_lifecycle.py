@@ -330,3 +330,149 @@ class FilamentLifecycleTests(FilamentBase):
         self.assertEqual(linked["reel"]["code"], reel.code)
         self.assertTrue(ReelTag.objects.filter(reel=reel, identifier="AABBCCDD11223344", active=True).exists())
         self.assertEqual(printers.reader_unlinked_tags(self.plugin)["count"], 0)
+
+    def test_reader_unlinked_tags_stable_order_and_matching_stock(self):
+        from datetime import timedelta
+        from django.contrib.contenttypes.models import ContentType
+        from django.utils import timezone
+        from common.models import Parameter, ParameterTemplate
+        from tile_view_plugin.models import ObservedTag, ReelTag
+
+        part_type = ContentType.objects.get_for_model(Part)
+        hex_tpl, _ = ParameterTemplate.objects.get_or_create(name="Filament HEX Code", model_type=part_type)
+        code_tpl, _ = ParameterTemplate.objects.get_or_create(name="Filament Code", model_type=part_type)
+        Parameter.objects.create(model_type=part_type, model_id=self.template.pk, template=hex_tpl, data="#000000")
+        Parameter.objects.create(model_type=part_type, model_id=self.template.pk, template=code_tpl, data="10101")
+
+        now = timezone.now()
+        older = ObservedTag.objects.create(
+            namespace="bambu-uuid",
+            identifier="1111111111111111",
+            first_seen_at=now - timedelta(minutes=10),
+            last_seen_at=now,  # Even with newer last_seen_at, older first_seen_at stays first
+            last_slot=self.slot,
+            metadata={
+                "material": "PLA",
+                "sub_brand": "PLA Basic",
+                "color": "000000FF",
+                "colors": ["000000FF", "050505FF"],
+                "tray_info_idx": "GFA00",
+                "weight": 1000,
+                "diameter": 1.75,
+                "remain_g": 650,
+                "nozzle_temp_min": 190,
+                "nozzle_temp_max": 230,
+                "tag_uid": "DEADBEEF0011",
+            },
+        )
+        newer = ObservedTag.objects.create(
+            namespace="bambu-uuid",
+            identifier="2222222222222222",
+            first_seen_at=now - timedelta(minutes=2),
+            last_seen_at=now - timedelta(minutes=2),
+            last_slot=self.slot,
+            metadata={"material": "PLA", "sub_brand": "PLA Basic", "color": "000000FF"},
+        )
+        # Update older's last_seen_at forward; queue order must remain [older, newer]
+        older.last_seen_at = now + timedelta(minutes=5)
+        older.save(update_fields=["last_seen_at"])
+
+        sealed_stock_item = self.stock(self.spool, self.sealed, 2)
+        opened_unlabelled = self.stock(self.spool, self.opened, 1)
+        opened_reel_stock = self.stock(self.spool, self.opened, 1)
+        opened_reel = reels.register_reels(
+            self.scope, self.user, stock_item=opened_reel_stock.pk,
+            expected_quantity="1", confirm_single=True, packages=[{}],
+        )[0]
+        sealed_reel_stock = self.stock(self.spool, self.sealed, 1)
+        sealed_reel = reels.register_reels(
+            self.scope, self.user, stock_item=sealed_reel_stock.pk,
+            expected_quantity="1", confirm_single=True, packages=[{}], sealed=True,
+        )[0]
+
+        queue = printers.reader_unlinked_tags(self.plugin)
+        self.assertEqual([t["identifier"] for t in queue["tags"]], [older.identifier, newer.identifier])
+        tag = queue["tags"][0]
+        self.assertEqual(tag["tray_info_idx"], "GFA00")
+        self.assertEqual(tag["weight"], 1000)
+        self.assertEqual(tag["diameter"], 1.75)
+        self.assertEqual(tag["remain_g"], 650)
+        self.assertEqual(tag["nozzle_temp_min"], 190)
+        self.assertEqual(tag["nozzle_temp_max"], 230)
+        self.assertEqual(tag["tag_uid"], "DEADBEEF0011")
+        self.assertEqual(tag["colors"], ["#000000", "#050505"])
+        self.assertIsNotNone(tag["best_match"])
+        self.assertEqual(tag["best_match"]["code"], "10101")
+        # Active untagged candidates ordered opened first, then sealed
+        self.assertEqual([c["code"] for c in tag["candidates"]], [opened_reel.code, sealed_reel.code])
+        self.assertFalse(tag["candidates"][0]["sealed"])
+        self.assertTrue(tag["candidates"][1]["sealed"])
+        # Matching unlabelled opened & sealed stock items are returned
+        self.assertEqual([s["stock_item_pk"] for s in tag["opened_stock"]], [opened_unlabelled.pk])
+        self.assertEqual([s["stock_item_pk"] for s in tag["sealed_stock"]], [sealed_stock_item.pk])
+
+        # Register & link the opened unlabelled stock item atomically
+        reg_resp = printers.reader_register_and_link_tag(self.plugin, self.user, {
+            "stock_item": opened_unlabelled.pk,
+            "expected_quantity": "1",
+            "namespace": "bambu-uuid",
+            "identifier": older.identifier,
+        })
+        self.assertTrue(reg_resp["created_new"])
+        new_code_1 = reg_resp["reel"]["code"]
+        self.assertTrue(ReelTag.objects.filter(reel__code=new_code_1, identifier=older.identifier, active=True).exists())
+
+        # Re-linking an already-linked tag must fail cleanly without creating a new reel
+        reel_count_before = FilamentReel.objects.count()
+        with self.assertRaises(Exception):
+            printers.reader_open_and_link_tag(self.plugin, self.user, {
+                "stock_item": sealed_stock_item.pk,
+                "location": self.opened.pk,
+                "quantity": "1",
+                "expected_quantity": "2",
+                "namespace": "bambu-uuid",
+                "identifier": older.identifier,
+            })
+        self.assertEqual(FilamentReel.objects.count(), reel_count_before)
+
+        # Open & link from sealed stock atomically for the second tag
+        open_resp = printers.reader_open_and_link_tag(self.plugin, self.user, {
+            "stock_item": sealed_stock_item.pk,
+            "location": self.opened.pk,
+            "quantity": "1",
+            "expected_quantity": "2",
+            "namespace": "bambu-uuid",
+            "identifier": newer.identifier,
+        })
+        self.assertTrue(open_resp["created_new"])
+        new_code_2 = open_resp["reel"]["code"]
+        self.assertTrue(ReelTag.objects.filter(reel__code=new_code_2, identifier=newer.identifier, active=True).exists())
+        self.assertEqual(printers.reader_unlinked_tags(self.plugin)["count"], 0)
+
+    def test_reader_alerts_low_reels_sync_with_dashboard_attention(self):
+        # Unloaded reel at/below threshold (20%) must appear in both web & Pi alerts
+        unloaded_low = self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
+        reels.record_remaining(self.scope, self.user, code=unloaded_low.code, value="0.15")
+
+        # Loaded reel at/below threshold
+        loaded_low = self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
+        reels.record_remaining(self.scope, self.user, code=loaded_low.code, value="0.10")
+        printers.place(self.slot, loaded_low, Slot.Source.MANUAL, self.slot.first_seen_at)
+        self.slot.save()
+
+        # Reel dismissed on web dashboard must NOT appear on Pi either
+        dismissed_low = self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
+        reels.record_remaining(self.scope, self.user, code=dismissed_low.code, value="0.10")
+        reels.dismiss_alert(self.scope, self.user, code=dismissed_low.code)
+
+        # Reel just above threshold (20.04% rounds to 20.0% in float display, but > 20% exact Decimal)
+        barely_ok = self.open(self.stock(self.spool, self.sealed, 1), quantity="1")
+        reels.record_remaining(self.scope, self.user, code=barely_ok.code, value="0.2004")
+
+        web_low = {r["code"] for r in dashboard.attention(self.scope)["low_alerts"]}
+        pi_alerts = printers.reader_alerts(self.plugin)
+        pi_low = {r["code"] for r in pi_alerts["loaded_low"]}
+
+        self.assertEqual(web_low, {unloaded_low.code, loaded_low.code})
+        self.assertEqual(pi_low, web_low)
+        self.assertEqual(pi_alerts["low_percent"], dashboard.attention(self.scope)["low_percent"])

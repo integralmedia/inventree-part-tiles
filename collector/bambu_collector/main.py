@@ -73,6 +73,7 @@ class Collector:
         self.executed_command_ids = deque(maxlen=200)
         self._last_tray_sigs = {}
         self._last_printer_push_at = {}
+        self._pending_printer_push = set()
 
     def request_heartbeat(self):
         self.force_heartbeat.set()
@@ -166,49 +167,61 @@ class Collector:
             self.outbox.done(item["printer"], item["observed_at"])
             self._maybe_publish_printer_update(item["printer"], item["payload"])
             self._maybe_publish_unlinked_tags(item["printer"], obs_resp)
+        self._flush_pending_printer_pushes()
 
     @staticmethod
     def _tray_signature(snapshot):
-        """Compact fingerprint of filament/AMS slot state only (ignores temps/progress noise)."""
+        """Compact fingerprint of schema-1 filament/AMS slot state (ignores temps/humidity/progress noise)."""
         if not isinstance(snapshot, dict):
             return ()
-        units = snapshot.get("ams") or []
+        slots = snapshot.get("slots")
+        if not isinstance(slots, list):
+            return ()
         sigs = []
-        for unit in units:
-            if not isinstance(unit, dict):
+        for slot in slots:
+            if not isinstance(slot, dict):
                 continue
-            uid = unit.get("id")
-            for tray in (unit.get("trays") or []):
-                if not isinstance(tray, dict):
-                    continue
-                sigs.append((
-                    uid,
-                    tray.get("id"),
-                    tray.get("present"),
-                    tray.get("tag_uid") or tray.get("tray_uuid") or "",
-                    tray.get("remain"),
-                    tray.get("color") or "",
-                    tray.get("tray_type") or "",
-                ))
-        ext = snapshot.get("external") or snapshot.get("vt_tray")
-        if isinstance(ext, dict):
-            sigs.append(("ext", ext.get("present"), ext.get("tag_uid") or ext.get("tray_uuid") or "", ext.get("remain"), ext.get("color") or ""))
-        return tuple(sigs)
+            sigs.append((
+                str(slot.get("kind") or ""),
+                slot.get("ams_index"),
+                slot.get("tray"),
+                bool(slot.get("present")),
+                str(slot.get("tag_uid") or ""),
+                str(slot.get("tray_uuid") or ""),
+                slot.get("remain"),
+                slot.get("remain_g"),
+                str(slot.get("remain_status") or ""),
+                str(slot.get("color") or ""),
+                tuple(slot.get("colors") or ()),
+                str(slot.get("material") or ""),
+                str(slot.get("sub_brand") or ""),
+            ))
+        return tuple(sorted(
+            sigs,
+            key=lambda row: (row[0], -1 if row[1] is None else int(row[1]), -1 if row[2] is None else int(row[2])),
+        ))
 
     def _maybe_publish_printer_update(self, printer_serial, payload):
         sig = self._tray_signature(payload)
         prev = self._last_tray_sigs.get(printer_serial)
-        now = time.monotonic()
         if prev == sig:
             return
         self._last_tray_sigs[printer_serial] = sig
         if prev is None:
             return
-        # Throttle pushes per printer to at most once every 5s so bursts don't flood readers.
-        if (now - self._last_printer_push_at.get(printer_serial, 0.0)) < 5.0:
+        self._pending_printer_push.add(printer_serial)
+        self._flush_pending_printer_pushes()
+
+    def _flush_pending_printer_pushes(self):
+        if not self._pending_printer_push:
             return
-        self._last_printer_push_at[printer_serial] = now
-        self.event_hub.publish("printer_updated", {"printer": printer_serial})
+        now = time.monotonic()
+        for serial in list(self._pending_printer_push):
+            if (now - self._last_printer_push_at.get(serial, 0.0)) < 5.0:
+                continue
+            self._pending_printer_push.discard(serial)
+            self._last_printer_push_at[serial] = now
+            self.event_hub.publish("printer_updated", {"printer": serial})
 
     def _maybe_publish_unlinked_tags(self, printer_serial, obs_resp):
         if not isinstance(obs_resp, dict):
@@ -342,6 +355,7 @@ class Collector:
                     next_config = clock + CONFIG_SECONDS
                     self.refresh_config()
                 self.deliver()
+                self._flush_pending_printer_pushes()
                 if self.force_heartbeat.is_set() or clock >= next_heartbeat:
                     self.force_heartbeat.clear()
                     self.heartbeat()

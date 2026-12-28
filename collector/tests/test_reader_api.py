@@ -636,6 +636,70 @@ class ReaderAPITests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_register_and_open_and_link_tag_endpoints(self):
+        from bambu_collector.reader_api import EventHub
+
+        recorded = []
+
+        def fake_register_and_link(payload):
+            recorded.append(("register", payload))
+            return {"created_new": True, "match_state": "code", "reel": {"code": "R1AB", "sealed": False, "stock": {"pk": 90}}}
+
+        def fake_open_and_link(payload):
+            recorded.append(("open", payload))
+            return {"created_new": True, "match_state": "code", "reel": {"code": "R2CD", "sealed": False, "stock": {"pk": 91}}}
+
+        self.collector.api.reader_register_and_link_tag = fake_register_and_link
+        self.collector.api.reader_open_and_link_tag = fake_open_and_link
+        hub = EventHub()
+        published = []
+        orig_pub = hub.publish
+        hub.publish = lambda ev, data=None: (published.append((ev, data)), orig_pub(ev, data))
+
+        row, token = self.registry.create_preissued("Tag Pi", "pi-tag-1")
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(self.collector, self.registry, event_hub=hub),
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def post(path, data):
+                r = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(data).encode(),
+                    method="POST",
+                )
+                r.add_header("Content-Type", "application/json")
+                r.add_header("Authorization", f"Bearer {token}")
+                r.add_header("X-Reader-Id", row["reader_id"])
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode())
+
+            st, body = post("/api/v1/tags/register-and-link", {
+                "stock_item": 90, "expected_quantity": "1", "namespace": "bambu-uuid", "identifier": "AABB",
+            })
+            self.assertEqual(st, 201)
+            self.assertTrue(body["created_new"])
+            self.assertEqual(body["reel"]["code"], "R1AB")
+
+            st, body = post("/api/v1/tags/open-and-link", {
+                "stock_item": 91, "location": 20, "quantity": "1", "expected_quantity": "2",
+                "namespace": "bambu-uuid", "identifier": "CCDD",
+            })
+            self.assertEqual(st, 201)
+            self.assertTrue(body["created_new"])
+            self.assertEqual(body["reel"]["code"], "R2CD")
+
+            ev_names = [ev for ev, _ in published]
+            self.assertEqual(ev_names, ["reel_updated", "unlinked_tag", "reel_updated", "unlinked_tag"])
+            self.assertEqual(recorded[0][0], "register")
+            self.assertEqual(recorded[1][0], "open")
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

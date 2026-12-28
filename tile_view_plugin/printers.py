@@ -2081,51 +2081,169 @@ def reader_register_sealed(plugin, user, data):
     return _reader_reel_response(scope, reel, created_new=True)
 
 
+def _clean_tag_and_check_unlinked(data):
+    namespace, identifier = clean_tag(data)
+    existing = ReelTag.objects.select_for_update().select_related("reel").filter(
+        namespace=namespace, identifier=identifier, active=True,
+    ).first()
+    if existing is not None:
+        raise ReelConflict(f"This tag is already linked to {existing.reel.code}. Unlink it first.")
+    return namespace, identifier
+
+
 def reader_unlinked_tags(plugin):
-    """Queue of printer-observed RFID tags not yet linked to any active/closed ReelTag."""
+    """Queue of printer-observed RFID tags not yet linked to any active/closed ReelTag.
+
+    Ordered stably by (first_seen_at, pk) so background slot updates never shuffle
+    existing queue items and newly observed tags join at the end.
+    """
+    from stock.models import StockItem
+    from . import reels
     from .scope import FilamentScope
 
     scope = FilamentScope(plugin)
     linked_pairs = set(ReelTag.objects.filter(active=True).values_list("namespace", "identifier"))
     matcher = Matcher(plugin)
+    tagged_reel_ids = set(ReelTag.objects.filter(active=True).values_list("reel_id", flat=True))
     out = []
-    for tag in ObservedTag.objects.select_related("last_slot__printer", "last_slot__ams").order_by("-last_seen_at")[:100]:
+    tags = list(
+        ObservedTag.objects.select_related("last_slot__printer", "last_slot__ams")
+        .order_by("first_seen_at", "pk")[:100]
+    )
+    for tag in tags:
         if (tag.namespace, tag.identifier) in linked_pairs:
             continue
         meta = tag.metadata or {}
         slot = tag.last_slot
         in_slot = bool(slot is not None and slot.present and slot.identity_ns == tag.namespace and slot.identity == tag.identifier)
         colors = clean_colors(meta.get("colors") or ([meta["color"]] if meta.get("color") else []))
+        hex_colors = [f"#{c[:6]}" for c in colors if c]
         suggestions = matcher.suggest(meta.get("material") or "", meta.get("sub_brand") or "", colors)
-        # Collect candidate active reels from matching filament parts (never auto-linked!)
-        part_pks = [s["part"] for s in suggestions[:5]]
+        # Expand each suggested filament template to all variant members (head + spool + refill).
+        member_pks = []
+        seen_pks = set()
+        part_to_head = {}
+        suggestions_out = []
+        for s in suggestions[:5]:
+            fil = matcher.by_part.get(s["part"])
+            pks = fil["members"] if fil else [s["part"]]
+            for pk in pks:
+                part_to_head.setdefault(pk, s["part"])
+                if pk not in seen_pks:
+                    seen_pks.add(pk)
+                    member_pks.append(pk)
+            suggestions_out.append({
+                "part": s.get("part"),
+                "name": s.get("name") or "",
+                "code": s.get("code") or "",
+                "colour": s.get("colour") or "",
+                "brand": s.get("brand") or "",
+                "hex": s.get("hex") or "",
+                "type": s.get("type") or "",
+                "distance": s.get("distance"),
+                "close": bool(s.get("close")),
+            })
+
         candidates = []
-        if part_pks:
-            tagged_reel_ids = set(ReelTag.objects.filter(active=True).values_list("reel_id", flat=True))
-            for reel in FilamentReel.objects.filter(
-                status=FilamentReel.Status.ACTIVE, part_pk__in=part_pks,
-            ).select_related("stock_item__location").order_by("code")[:12]:
-                if reel.pk in tagged_reel_ids:
-                    continue
+        opened_stock = []
+        sealed_stock = []
+        if member_pks:
+            active_reels = list(
+                FilamentReel.objects.filter(status=FilamentReel.Status.ACTIVE, part_pk__in=member_pks)
+                .select_related("stock_item__location", "stock_item__part")
+                .prefetch_related("readings")
+                .order_by("code")
+            )
+            active_item_ids = {r.stock_item_id for r in active_reels if r.stock_item_id}
+            # Opened active untagged reels first, then sealed active untagged reels.
+            untagged_reels = [r for r in active_reels if r.pk not in tagged_reel_ids]
+            untagged_reels.sort(key=lambda r: (1 if r.sealed else 0, r.code))
+            for reel in untagged_reels[:20]:
+                latest = None
+                for reading in reel.readings.all():
+                    latest = reading
+                rem_pct = round(float(latest.fraction) * 100, 1) if latest is not None else None
+                item = reel.stock_item
+                qty = reels.num(item.quantity) if item is not None else reels.num(reel.registered_quantity)
+                loc_name = item.location.name if (item and item.location) else reel.location_name
+                loc_pk = item.location_id if item else reel.location_pk
                 candidates.append({
+                    "entry_type": "reel",
+                    "match_part": part_to_head.get(reel.part_pk),
                     "code": reel.code,
                     "kind": reel.kind,
+                    "part_pk": reel.part_pk,
                     "part_name": reel.part_name,
                     "sealed": reel.sealed,
-                    "location": reel.stock_item.location.name if (reel.stock_item and reel.stock_item.location) else reel.location_name,
+                    "location": loc_name,
+                    "location_pk": loc_pk,
+                    "remaining_percent": rem_pct,
+                    "quantity": qty,
+                    "unit": reel.unit,
                 })
+
+            # Unlabelled stock items matching the suggested filaments (opened vs sealed).
+            stock_qs = (
+                StockItem.objects.filter(StockItem.IN_STOCK_FILTER, part_id__in=member_pks, serialized=False)
+                .exclude(pk__in=active_item_ids)
+                .select_related("part", "location")
+                .order_by("pk")
+            )
+            for item in stock_qs[:40]:
+                if item.location_id is None:
+                    continue
+                unalloc = reels.num(item.unallocated_quantity())
+                qty = reels.num(item.quantity)
+                entry = {
+                    "pk": item.pk,
+                    "stock_item_pk": item.pk,
+                    "match_part": part_to_head.get(item.part_id),
+                    "part": item.part_id,
+                    "part_pk": item.part_id,
+                    "part_name": item.part.full_name,
+                    "kind": reels.kind_of(item.part_id),
+                    "quantity": qty,
+                    "expected_quantity": qty,
+                    "unallocated": unalloc,
+                    "unit": item.part.units or "",
+                    "location": item.location.name,
+                    "location_path": item.location.pathstring or item.location.name,
+                    "location_pk": item.location_id,
+                    "counted": reels.counted(item.part.units),
+                }
+                if scope.is_opened(item.location_id):
+                    opened_stock.append({**entry, "entry_type": "opened_stock", "sealed": False})
+                else:
+                    sealed_stock.append({**entry, "entry_type": "sealed_stock", "sealed": True, "location": entry["location_path"]})
+
+        best_match = suggestions_out[0] if suggestions_out else None
+
         out.append({
             "namespace": tag.namespace,
             "identifier": tag.identifier,
+            "tag_uid": str(meta.get("tag_uid") or ""),
             "material": str(meta.get("material") or ""),
             "sub_brand": str(meta.get("sub_brand") or ""),
             "color": colors[0] if colors else "",
-            "hex": f"#{colors[0][:6]}" if colors else "",
+            "hex": hex_colors[0] if hex_colors else "",
+            "colors": hex_colors,
+            "tray_info_idx": str(meta.get("tray_info_idx") or ""),
+            "weight": meta.get("weight"),
+            "diameter": meta.get("diameter"),
+            "remain_g": meta.get("remain_g"),
+            "remain": slot.remain if (in_slot and slot and slot.remain is not None) else None,
+            "nozzle_temp_min": meta.get("nozzle_temp_min"),
+            "nozzle_temp_max": meta.get("nozzle_temp_max"),
             "slot_label": slot_label(slot) if slot else "",
             "printer": slot.printer.name if (slot and slot.printer) else "",
             "in_slot": in_slot,
+            "first_seen_at": stamp(tag.first_seen_at),
             "last_seen_at": stamp(tag.last_seen_at),
+            "best_match": best_match,
+            "suggestions": suggestions_out,
             "candidates": candidates,
+            "opened_stock": opened_stock[:20],
+            "sealed_stock": sealed_stock[:20],
         })
     return {"tags": out, "count": len(out), "fetched_at": stamp(timezone.now())}
 
@@ -2144,8 +2262,72 @@ def reader_link_tag(plugin, user, data):
     return _reader_reel_response(scope, link.reel)
 
 
+@transaction.atomic
+def reader_register_and_link_tag(plugin, user, data):
+    """Assign a new Reel ID to an already-opened unlabelled stock item and link the RFID tag atomically."""
+    from . import reels
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    namespace, identifier = _clean_tag_and_check_unlinked(data)
+    stock_item_pk = data.get("stock_item")
+    if stock_item_pk in (None, ""):
+        raise ValidationError({"stock_item": "Choose an opened stock item."})
+    loc_pk = data.get("location")
+    created = reels.register_reels(
+        scope, user,
+        stock_item=int(stock_item_pk),
+        expected_quantity=data.get("expected_quantity"),
+        confirm_single=True,
+        packages=[{"code": data.get("code"), "remaining": None}],
+        quantity=data.get("quantity") if data.get("quantity") not in (None, "") else None,
+        location=int(loc_pk) if loc_pk not in (None, "") else None,
+        source="pi_reader",
+        sealed=False,
+    )
+    reel = created[0]
+    link_tag(plugin, user, {"namespace": namespace, "identifier": identifier, "code": reel.code})
+    reel.refresh_from_db()
+    return _reader_reel_response(scope, reel, created_new=True)
+
+
+@transaction.atomic
+def reader_open_and_link_tag(plugin, user, data):
+    """Open a new reel from sealed stock, assign a Reel ID, and link the RFID tag atomically."""
+    from stock.models import StockLocation
+    from . import reels
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    namespace, identifier = _clean_tag_and_check_unlinked(data)
+    stock_item_pk = data.get("stock_item")
+    if stock_item_pk in (None, ""):
+        raise ValidationError({"stock_item": "Choose a sealed stock item."})
+    loc_pk = data.get("location")
+    if loc_pk in (None, ""):
+        opened = StockLocation.objects.filter(pk__in=scope.opened_ids, structural=False).order_by("pathstring").first()
+        loc_pk = opened.pk if opened else None
+    if loc_pk is None:
+        raise ValidationError({"location": "Choose an opened location."})
+    rem = data.get("remaining")
+    reel = reels.open_reel(
+        scope, user,
+        stock_item=int(stock_item_pk),
+        location=int(loc_pk),
+        quantity=data.get("quantity"),
+        expected_quantity=data.get("expected_quantity"),
+        confirm_single=True,
+        code=data.get("code"),
+        remaining=rem if rem not in (None, "") else None,
+        source="pi_reader",
+    )
+    link_tag(plugin, user, {"namespace": namespace, "identifier": identifier, "code": reel.code})
+    reel.refresh_from_db()
+    return _reader_reel_response(scope, reel, created_new=True)
+
+
 def reader_alerts(plugin):
-    """Compact read-only Reel Alerts for portable readers: needs shelving + loaded & running low."""
+    """Compact read-only Reel Alerts for portable readers, synced with dashboard.attention()."""
     from . import dashboard
     from .scope import FilamentScope
 
@@ -2173,11 +2355,11 @@ def reader_alerts(plugin):
         readings = snapshot.readings[reel.pk]
         latest = readings[-1] if readings else None
         rem_pct = round(float(latest.fraction) * 100, 1) if latest is not None else None
-        is_low = snapshot.alert(reel) == "open" or (
-            rem_pct is not None and rem_pct <= scope.low_percent
-        )
+        # Match dashboard.attention() exactly: same LOW_REMAINING_PERCENT Decimal check & dismissals.
+        is_low = snapshot.alert(reel) == "open"
         hex_colour = snapshot.reel_colours.get(reel.part_pk) or ""
         part_name = reel.stock_item.part.name if reel.stock_item else reel.part_name
+        loc_name = reel.stock_item.location.name if (reel.stock_item and reel.stock_item.location) else reel.location_name
 
         if loc_status["needed"]:
             needs_shelving.append({
@@ -2185,7 +2367,7 @@ def reader_alerts(plugin):
                 "kind": reel.kind,
                 "part_name": part_name,
                 "hex": hex_colour,
-                "location": reel.stock_item.location.name if (reel.stock_item and reel.stock_item.location) else reel.location_name,
+                "location": loc_name,
                 "home_shelf": (loc_status.get("home") or {}).get("name") or "",
                 "unloaded_since": loc_status.get("unloaded_since"),
                 "remaining_percent": rem_pct,
@@ -2194,7 +2376,7 @@ def reader_alerts(plugin):
                 "low": bool(is_low),
             })
 
-        if placement is not None and is_low:
+        if is_low:
             loaded_low.append({
                 "code": reel.code,
                 "kind": reel.kind,
@@ -2204,9 +2386,11 @@ def reader_alerts(plugin):
                 "remaining_source": latest.source if latest is not None else "",
                 "low_percent": scope.low_percent,
                 "retire_percent": scope.remaining_thresholds.get("retire_percent", 0),
-                "slot_label": placement.get("label") or "",
-                "seen": bool(placement.get("seen")),
-                "printer": placement.get("printer") or "",
+                "loaded": placement is not None,
+                "location": loc_name,
+                "slot_label": placement.get("label") if placement is not None else "",
+                "seen": bool(placement.get("seen")) if placement is not None else False,
+                "printer": (placement.get("printer") or "") if placement is not None else "",
             })
 
         if snapshot.unknown_alert(reel) == "open":

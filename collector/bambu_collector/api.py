@@ -93,6 +93,12 @@ class InvenTree:
     def reader_link_tag(self, payload):
         return self.request("POST", "reader/tags/link/", payload)[1]
 
+    def reader_register_and_link_tag(self, payload):
+        return self.request("POST", "reader/tags/register-and-link/", payload)[1]
+
+    def reader_open_and_link_tag(self, payload):
+        return self.request("POST", "reader/tags/open-and-link/", payload)[1]
+
     def reader_thumbnail(self, part_pk):
         request = urllib.request.Request(f"{self.url}{BASE}reader/thumbnail/{int(part_pk)}/", method="GET")
         request.add_header("Authorization", f"Token {self.token}")

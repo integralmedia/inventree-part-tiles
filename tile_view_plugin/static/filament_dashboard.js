@@ -895,9 +895,11 @@ function fdRemainingFilament(initial, { code, compact = false, nominal, backgrou
     const estimate = !consumed && reading?.source === 'printer' ? ' \u00b7 printer estimate' : '';
     amount.textContent = known
       ? `${status !== 'active' && !consumed ? 'Last estimate: ' : ''}${fdNumber(left, 1)}% left${kg}${estimate}`
-      : isSealed
-        ? `${nominal ? `${nominal} \u00b7 ` : ''}Full \u00b7 sealed`
-        : `${nominal ? `${nominal} \u00b7 ` : ''}Unknown remaining`;
+      : status !== 'active'
+        ? (status === 'voided' ? `${nominal ? `${nominal} \u00b7 ` : ''}Registration voided` : `${nominal ? `${nominal} \u00b7 ` : ''}Closed`)
+        : isSealed
+          ? `${nominal ? `${nominal} \u00b7 ` : ''}Full \u00b7 sealed`
+          : `${nominal ? `${nominal} \u00b7 ` : ''}Unknown remaining`;
     slot.hidden = Boolean(!stale && status !== 'active' && !placement);
     slot.textContent = stale ? 'Live update unavailable' : warningsStale ? 'Live reel warnings unavailable' : loaded
       ? (compact ? 'Seen in printer slot' : `Printer slot: ${placement.label} (seen)`)
@@ -3610,11 +3612,18 @@ class FilamentDashboard {
     const info = fdEl('div', 'fd-item-info');
     const partPk = reel.part.pk;
     const displayName = title || reel.part.name;
-    const titleEl = reel.part.exists
-      ? fdLink(displayName, fdPartUrl(partPk), 'fd-item-title')
-      : fdEl('span', 'fd-item-title', `${displayName} (deleted)`);
+    const titleEl = fdButton(
+      reel.part.exists ? displayName : `${displayName} (deleted)`,
+      () => this.showReel(reel.code),
+      { variant: 'fd-item-title fd-btn-link fd-reel-row-title' },
+    );
     if (title && title !== reel.part.name) titleEl.title = reel.part.name;
     info.appendChild(titleEl);
+    row.style.cursor = 'pointer';
+    row.addEventListener('click', event => {
+      if (event.target.closest('button, a, input, label, select, .fd-menu, .fd-menu-wrap')) return;
+      this.showReel(reel.code);
+    });
     const meta = fdEl('div', 'fd-item-meta');
     meta.appendChild(fdBadge(fdKindLabel(reel.kind), reel.kind === 'spool' ? 'fd-badge-blue' : 'fd-badge-variant'));
     meta.appendChild(fdEl('span', '', reel.stock?.location || reel.location || 'No location'));
@@ -3654,6 +3663,9 @@ class FilamentDashboard {
     row.appendChild(remaining);
 
     const actions = fdEl('div', 'fd-item-actions');
+    if (reel.part.exists) {
+      actions.appendChild(fdLink('Part \u2197', fdPartUrl(partPk), 'fd-btn fd-btn-sm fd-btn-subtle'));
+    }
     if (shelving) {
       if (reel.shelving.home) {
         const home = reel.shelving.home;
@@ -4673,8 +4685,12 @@ class FilamentDashboard {
       tags.appendChild(line);
     }
     if (!printerInfo.tags.length) {
-      tags.appendChild(document.createTextNode('Not linked. Load the spool in an AMS, then link it under '));
-      tags.appendChild(fdButton('Printers \u203a Unlinked tags', () => { modal.close(); this.showPrinters(); }, { variant: 'fd-btn-link' }));
+      if (reel.status === 'active') {
+        tags.appendChild(document.createTextNode('Not linked. Load the spool in an AMS, then link it under '));
+        tags.appendChild(fdButton('Printers \u203a Unlinked tags', () => { modal.close(); this.showPrinters(); }, { variant: 'fd-btn-link' }));
+      } else {
+        tags.appendChild(fdEl('span', 'fd-dim', 'None'));
+      }
     }
     fact('Bambu RFID', tags);
     if (reel.status === 'active') {
@@ -6889,6 +6905,7 @@ function fdInjectStyles() {
     .fd-loc-filter { font-size: 0.82rem; padding: 5px 9px; }
     .fd-tabs-spacer { flex: 1; }
     .fd-tab-attention { align-self: center; margin-bottom: 4px; }
+    .fd-reel-row-title { padding: 0; text-align: left; font-weight: 600; }
     .fd-menu-item { justify-content: flex-start; border: none; border-radius: 0; border-bottom: 1px solid var(--mantine-color-default-border); background: none; padding: 8px 14px; width: 100%; }
     .fd-menu-item:last-child { border-bottom: none; }
 

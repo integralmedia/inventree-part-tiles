@@ -865,7 +865,7 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                 self._send_json(200, {"reader_id": rid, "status": "deregistered"})
                 return
 
-            if path == "/api/v1/tags/link":
+            if path in ("/api/v1/tags/link", "/api/v1/tags/register-and-link", "/api/v1/tags/open-and-link"):
                 reader = self._require_auth()
                 if reader is None:
                     return
@@ -877,7 +877,18 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                     self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
                     return
                 try:
-                    upstream_data = collector.api.reader_link_tag(body) or {}
+                    if path == "/api/v1/tags/register-and-link":
+                        upstream_data = collector.api.reader_register_and_link_tag(body) or {}
+                        action_label = "tags/register-and-link"
+                        status_code = 201
+                    elif path == "/api/v1/tags/open-and-link":
+                        upstream_data = collector.api.reader_open_and_link_tag(body) or {}
+                        action_label = "tags/open-and-link"
+                        status_code = 201
+                    else:
+                        upstream_data = collector.api.reader_link_tag(body) or {}
+                        action_label = "tags/link"
+                        status_code = 200
                 except ApiError as error:
                     if error.status in (400, 404, 409):
                         self._send_json(error.status, {"error": str(error), "code": "action_error"})
@@ -888,10 +899,12 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                 scan_cache.clear()
                 alerts_cache.clear()
                 compiled = _compile_scan_response(upstream_data, {"decode_mode": "code"}, cached=False)
+                if upstream_data.get("created_new"):
+                    compiled["created_new"] = True
                 reel_code = (compiled.get("reel") or {}).get("code") or ""
-                event_hub.publish("reel_updated", {"code": reel_code, "action": "tags/link", "origin_reader_id": reader["reader_id"]})
+                event_hub.publish("reel_updated", {"code": reel_code, "action": action_label, "origin_reader_id": reader["reader_id"]})
                 event_hub.publish("unlinked_tag", {"origin_reader_id": reader["reader_id"], "refresh_only": True})
-                self._send_json(200, compiled)
+                self._send_json(status_code, compiled)
                 return
 
             if path == "/api/v1/reels/open":

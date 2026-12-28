@@ -230,5 +230,74 @@ class CollectorCommandTests(unittest.TestCase):
                 col.readers.close()
 
 
+class PrinterPushSignatureTests(unittest.TestCase):
+    def test_schema1_tray_signature_detects_remaining_change_and_trailing_push(self):
+        from unittest.mock import patch
+        from bambu_collector import main as main_mod
+
+        class _Hub:
+            def __init__(self):
+                self.events = []
+
+            def publish(self, event_type, data=None):
+                self.events.append((event_type, data))
+
+        col = main_mod.Collector.__new__(main_mod.Collector)
+        col.event_hub = _Hub()
+        col._last_tray_sigs = {}
+        col._last_printer_push_at = {}
+        col._pending_printer_push = set()
+
+        def snap(remain, remain_status="done", temp=24.5):
+            return {
+                "schema": 1,
+                "printer": "P1",
+                "ams": [{"index": 0, "serial": "AMS0", "kind": "ams", "humidity": 20, "temperature": temp}],
+                "slots": [
+                    {
+                        "kind": "ams",
+                        "ams_index": 0,
+                        "tray": 0,
+                        "present": True,
+                        "tag_uid": "AA",
+                        "tray_uuid": "BB",
+                        "remain": remain,
+                        "remain_g": None,
+                        "remain_status": remain_status,
+                        "color": "00AE42FF",
+                        "colors": ["00AE42FF"],
+                        "material": "PLA",
+                        "sub_brand": "PLA Basic",
+                    }
+                ],
+            }
+
+        # Initial baseline does not push
+        col._maybe_publish_printer_update("P1", snap(None, "no_data"))
+        self.assertEqual(col.event_hub.events, [])
+
+        # Temperature-only noise does not push
+        col._maybe_publish_printer_update("P1", snap(None, "no_data", temp=30.0))
+        self.assertEqual(col.event_hub.events, [])
+
+        with patch.object(main_mod.time, "monotonic") as mock_now:
+            # Start of re-read: publishes immediately
+            mock_now.return_value = 100.0
+            col._maybe_publish_printer_update("P1", snap(None, "refreshing"))
+            self.assertEqual(col.event_hub.events, [("printer_updated", {"printer": "P1"})])
+
+            # Final 1% arrives 2s later (inside 5s throttle): queued, NOT dropped
+            mock_now.return_value = 102.0
+            col._maybe_publish_printer_update("P1", snap(1, "done"))
+            self.assertEqual(len(col.event_hub.events), 1)
+            self.assertIn("P1", col._pending_printer_push)
+
+            # Once throttle elapses, trailing flush emits the 1% update
+            mock_now.return_value = 105.1
+            col._flush_pending_printer_pushes()
+            self.assertEqual(len(col.event_hub.events), 2)
+            self.assertNotIn("P1", col._pending_printer_push)
+
+
 if __name__ == "__main__":
     unittest.main()
