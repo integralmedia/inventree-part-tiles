@@ -2183,15 +2183,18 @@ def reader_unlinked_tags(plugin):
                 })
 
             # Unlabelled stock items matching the suggested filaments (opened vs sealed).
+            # Note: StockItem.serialized is a Python property (not a DB field), so filter in Python.
             stock_qs = (
-                StockItem.objects.filter(StockItem.IN_STOCK_FILTER, part_id__in=member_pks, serialized=False)
+                StockItem.objects.filter(StockItem.IN_STOCK_FILTER, part_id__in=member_pks)
                 .exclude(pk__in=active_item_ids)
                 .select_related("part", "location")
                 .order_by("pk")
             )
-            for item in stock_qs[:40]:
-                if item.location_id is None:
+            for item in stock_qs:
+                if item.serialized or item.location_id is None:
                     continue
+                if len(opened_stock) >= 20 and len(sealed_stock) >= 20:
+                    break
                 unalloc = reels.num(item.unallocated_quantity())
                 qty = reels.num(item.quantity)
                 entry = {
