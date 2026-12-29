@@ -696,6 +696,14 @@ function fdCanConfirmSingle(reel) {
   return fdCanSplit(reel) && reel.unit_bucket === 'kg' && reel.exceptions.some(problem => problem.code === 'multiple');
 }
 
+/** A recounted stock entry that no longer needs splitting can accept the live quantity directly. */
+function fdCanAcceptQuantity(reel) {
+  const blocked = new Set(['multiple', 'part_changed', 'unit_changed', 'unavailable', 'depleted', 'missing']);
+  return reel.status === 'active' && Boolean(reel.stock) && Number(reel.stock.quantity) > 0
+    && reel.exceptions.some(problem => problem.code === 'quantity_changed')
+    && !reel.exceptions.some(problem => blocked.has(problem.code));
+}
+
 /** Opened stock that probably holds several packages in one entry (more than 1 kg, or more than one counted package). */
 function fdUnsplit(stock) {
   return Number(stock.quantity) > 1 && (stock.unit_bucket === 'kg' || fdCounted(stock.unit_bucket));
@@ -3688,9 +3696,25 @@ class FilamentDashboard {
       actions.appendChild(fdButton('Remaining', () => this.updateRemaining(reel), { variant: 'fd-btn-sm', title: 'Record how much is left' }));
       actions.appendChild(fdButton('Retire', () => this.retireReel(reel), { variant: 'fd-btn-sm fd-btn-danger-subtle', disabled: !reel.stock, title: 'The reel is finished or no longer usable' }));
     } else if (fdCanSplit(reel)) {
-      actions.appendChild(fdButton('Split', () => this.splitReel(reel), { variant: 'fd-btn-sm fd-btn-warn', title: 'Keep one package on this reel; split the rest off without an ID' }));
+      if (fdCanAcceptQuantity(reel)) {
+        actions.appendChild(fdButton('Accept qty', () => this.acceptQuantity(reel), {
+          variant: 'fd-btn-sm fd-btn-warn',
+          title: `Accept the current stock quantity (${fdQty(reel.stock?.quantity, reel.unit_bucket)})`,
+        }));
+      }
+      actions.appendChild(fdButton('Split', () => this.splitReel(reel), { variant: fdCanAcceptQuantity(reel) ? 'fd-btn-sm' : 'fd-btn-sm fd-btn-warn', title: 'Keep one package on this reel; split the rest off without an ID' }));
       if (fdCanConfirmSingle(reel)) {
         actions.appendChild(fdButton('One reel', () => this.confirmSingle(reel), { variant: 'fd-btn-sm', title: 'This stock really is one large reel' }));
+      }
+    } else if (fdCanAcceptQuantity(reel)) {
+      actions.appendChild(fdButton('Accept qty', () => this.acceptQuantity(reel), {
+        variant: 'fd-btn-sm fd-btn-warn',
+        title: `Accept the current stock quantity (${fdQty(reel.stock?.quantity, reel.unit_bucket)})`,
+      }));
+      if (fdCanRetire(reel)) {
+        actions.appendChild(fdButton('Retire', () => this.retireReel(reel), { variant: 'fd-btn-sm fd-btn-danger-subtle', title: 'Close this reel ID' }));
+      } else {
+        actions.appendChild(fdButton('Review', () => this.showReel(reel.code), { variant: 'fd-btn-sm fd-btn-warn' }));
       }
     } else if (fdCanRetire(reel)) {
       actions.appendChild(fdButton('Review', () => this.showReel(reel.code), { variant: 'fd-btn-sm fd-btn-warn' }));
@@ -3715,6 +3739,7 @@ class FilamentDashboard {
     if (reel.unknown_remaining_alert === 'open') item('Clear unknown-remaining alert', () => this.dismissUnknownAlert(reel));
     if (fdCanSplit(reel)) item('Split reel\u2026', () => this.splitReel(reel));
     if (fdCanConfirmSingle(reel)) item('Confirm one reel\u2026', () => this.confirmSingle(reel));
+    if (fdCanAcceptQuantity(reel)) item('Accept new quantity\u2026', () => this.acceptQuantity(reel));
     if (reel.status === 'active' && reel.sealed) item('Open\u2026', () => this.openSealed(reel));
     if (reel.status === 'active' && reel.sealed === false && !reel.printer?.placement) item('Mark as still sealed\u2026', () => this.markSealed(reel));
     if (this.isStaff && reel.status === 'active') {
@@ -4173,6 +4198,29 @@ class FilamentDashboard {
     modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
   }
 
+  acceptQuantity(reel, onDone) {
+    const modal = this.reelModal(reel, 'Accept new quantity', 520);
+    const recorded = fdQty(reel.registered_quantity, reel.unit_bucket);
+    const live = fdQty(reel.stock?.quantity, reel.unit_bucket);
+    const form = fdEl('form', 'fd-form');
+    form.appendChild(fdEl('p', 'fd-intro', `InvenTree stock for ${reel.code} changed from ${recorded} to ${live}. Accept ${live} as this reel's recorded quantity? No stock is changed in InvenTree.`));
+    const reason = fdInput('textarea', { placeholder: 'Optional; recorded in the reel history' });
+    reason.rows = 2;
+    form.appendChild(fdField('Note', reason));
+    const error = fdErrorBox();
+    form.appendChild(error);
+    modal.body.appendChild(form);
+    const submit = fdSubmit(`Accept ${live}`, modal, error, async () => {
+      await fdSend(`${FD_API}reels/${reel.code}/accept-quantity/`, 'POST', {
+        expected_quantity: reel.stock?.quantity,
+        reason: reason.value.trim(),
+      });
+      await this.done(modal, `Accepted ${live} for ${reel.code}`, onDone);
+    });
+    form.addEventListener('submit', event => { event.preventDefault(); submit.click(); });
+    modal.setFooter(fdButton('Cancel', () => modal.close(), { variant: 'fd-btn-subtle' }), submit);
+  }
+
   // ── Reel actions ───────────────────────────────────────────────────────────
 
   reelModal(reel, title, width) {
@@ -4623,7 +4671,11 @@ class FilamentDashboard {
       const fixes = [];
       if (fdCanSplit(reel)) {
         fixes.push(`Split the reel so each package gets its own ID${fdCanConfirmSingle(reel) ? ', or confirm it is one reel' : ''}; this accepts the current stock quantity.`);
-      } else if (fdCanRetire(reel)) {
+      }
+      if (fdCanAcceptQuantity(reel)) {
+        fixes.push(`Accept the current stock quantity (${fdQty(reel.stock?.quantity, reel.unit_bucket)}) if the recount in InvenTree is correct.`);
+      }
+      if (!fdCanSplit(reel) && fdCanRetire(reel)) {
         fixes.push('Retire the reel if it is finished.');
       }
       if (reel.exceptions.some(problem => problem.code === 'sealed_opened')) {
@@ -4726,6 +4778,7 @@ class FilamentDashboard {
       if (reel.unknown_remaining_alert === 'open') actions.appendChild(fdButton('Clear unknown alert', () => this.dismissUnknownAlert(reel, refresh), { variant: 'fd-btn-subtle' }));
       if (fdCanSplit(reel)) actions.appendChild(fdButton('Split reel\u2026', () => { modal.close(); this.splitReel(reel, () => this.showReel(reel.code)); }, { variant: reel.exceptions.length ? 'fd-btn-warn' : 'fd-btn-subtle' }));
       if (fdCanConfirmSingle(reel)) actions.appendChild(fdButton('Confirm one reel\u2026', () => { modal.close(); this.confirmSingle(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-subtle' }));
+      if (fdCanAcceptQuantity(reel)) actions.appendChild(fdButton('Accept quantity\u2026', () => { modal.close(); this.acceptQuantity(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-warn' }));
       if (this.isStaff) {
         actions.appendChild(fdButton('Relink\u2026', () => { modal.close(); this.relinkReel(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-subtle' }));
         actions.appendChild(fdButton('Void ID\u2026', () => { modal.close(); this.voidReel(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-subtle fd-text-red' }));

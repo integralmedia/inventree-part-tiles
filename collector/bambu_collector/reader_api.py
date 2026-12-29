@@ -31,7 +31,7 @@ REGISTER_WINDOW_S = 60.0
 
 THUMB_PATH_RE = re.compile(r"^/api/v1/thumbnails/(\d+)$")
 REEL_PATH_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})$", re.IGNORECASE)
-REEL_ACTION_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})/(remaining|retire|unretire|shelve|open-sealed|mark-sealed|dismiss-unknown)$", re.IGNORECASE)
+REEL_ACTION_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})/(remaining|retire|unretire|shelve|open-sealed|mark-sealed|dismiss-unknown|accept-quantity)$", re.IGNORECASE)
 HEX_RE = re.compile(r"^[0-9A-F]{4,64}$")
 CODE_RE = re.compile(r"^[A-HJ-NP-Z2-9]{4}$")
 
@@ -314,7 +314,12 @@ def _compile_scan_response(upstream_data, tag_out, *, cached=False):
                 if isinstance(t, dict)
             ],
             "exceptions": [
-                {"code": exc.get("code"), "label": exc.get("label")}
+                {
+                    "code": exc.get("code"),
+                    "label": exc.get("label"),
+                    "recorded": exc.get("recorded"),
+                    "live": exc.get("live"),
+                }
                 for exc in (reel_raw.get("exceptions") or [])
             ],
             "mismatch": upstream_data.get("mismatch"),
@@ -697,18 +702,21 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                     return
                 compiled = {
                     "api_version": API_VERSION,
+                    "needs_review": list(data.get("needs_review") or []),
                     "needs_shelving": list(data.get("needs_shelving") or []),
                     "loaded_low": list(data.get("loaded_low") or []),
                     "unknown_remaining": list(data.get("unknown_remaining") or []),
                     "unlinked_tags": list(data.get("unlinked_tags") or []),
                     "low_percent": data.get("low_percent", 20),
                     "counts": data.get("counts") or {
+                        "needs_review": len(data.get("needs_review") or []),
                         "needs_shelving": len(data.get("needs_shelving") or []),
                         "loaded_low": len(data.get("loaded_low") or []),
                         "unknown_remaining": len(data.get("unknown_remaining") or []),
                         "unlinked_tags": len(data.get("unlinked_tags") or []),
                         "total": (
-                            len(data.get("needs_shelving") or [])
+                            len(data.get("needs_review") or [])
+                            + len(data.get("needs_shelving") or [])
                             + len(data.get("loaded_low") or [])
                             + len(data.get("unknown_remaining") or [])
                             + len(data.get("unlinked_tags") or [])

@@ -18,7 +18,7 @@ from stock.models import StockItem, StockLocation
 
 from tile_view_plugin import dashboard, reels
 from tile_view_plugin.api import (
-    AttentionView, LookupView, OnePackageView, ReelInventoryView, RegisterView, RelinkView,
+    AcceptQuantityView, AttentionView, LookupView, OnePackageView, ReelInventoryView, RegisterView, RelinkView,
     RetireView, SplitView, SummaryView, VariantRetirementsView,
 )
 from tile_view_plugin.models import CODE_ALPHABET, FilamentReel, ReelEvent, ReelRetirement
@@ -550,6 +550,53 @@ class NativeStockOperationTests(FilamentBase):
             else:
                 reels.confirm_single_package(self.scope, self.user, code=reel.code, expected_quantity="2")
             self.assertEqual(self.problems(reel), [])
+
+    def test_accept_quantity_clears_recounted_single_reel(self):
+        item = self.stock(self.spool, self.drawer, 2)
+        reel = self.register(item)
+        StockItem.objects.filter(pk=item.pk).update(quantity=Decimal(1))
+        self.assertEqual(self.problems(reel), ["quantity_changed"])
+
+        response = self.api(AcceptQuantityView, "post", {"expected_quantity": "2"}, code=reel.code)
+        self.assertEqual(response.status_code, 409)
+
+        response = self.api(AcceptQuantityView, "post", {"expected_quantity": "1", "reason": "Only one physical reel"}, code=reel.code)
+        self.assertEqual(response.status_code, 200, response.content)
+        reel.refresh_from_db()
+        self.assertEqual(self.problems(reel), [])
+        self.assertEqual((reel.registered_quantity, reel.single_package), (Decimal(1), False))
+        item.refresh_from_db()
+        self.assertEqual(item.quantity, Decimal(1))
+        event = reel.events.get(action=ReelEvent.Action.QTY_ACCEPTED)
+        self.assertEqual(event.reason, "Only one physical reel")
+        self.assertEqual((event.before["registered_quantity"], event.after["registered_quantity"]), ("2", "1"))
+
+    def test_accept_quantity_handles_single_package_recount_and_blocks_multiple(self):
+        big = self.stock(self.spool, self.drawer, 3)
+        big_reel = self.register(big)
+        reels.confirm_single_package(self.scope, self.user, code=big_reel.code, expected_quantity="3")
+        StockItem.objects.filter(pk=big.pk).update(quantity=Decimal("2.5"))
+        self.assertEqual(self.problems(big_reel), ["quantity_changed"])
+        reels.accept_quantity(self.scope, self.user, code=big_reel.code, expected_quantity="2.5")
+        big_reel.refresh_from_db()
+        self.assertEqual((big_reel.registered_quantity, big_reel.single_package, self.problems(big_reel)), (Decimal("2.5"), True, []))
+
+        item = self.stock(self.spool, self.drawer, 1)
+        reel = self.register(item)
+        StockItem.objects.filter(pk=item.pk).update(quantity=Decimal(2))
+        with self.assertRaises(ValidationError):
+            reels.accept_quantity(self.scope, self.user, code=reel.code, expected_quantity="2")
+
+        counted_item, counted_reel = self.counted_reel(1)
+        StockItem.objects.filter(pk=counted_item.pk).update(quantity=Decimal(2))
+        with self.assertRaises(ValidationError):
+            reels.accept_quantity(self.scope, self.user, code=counted_reel.code, expected_quantity="2")
+
+        wrong_part = self.stock(self.spool, self.drawer, 2)
+        wrong_reel = self.register(wrong_part)
+        StockItem.objects.filter(pk=wrong_part.pk).update(quantity=Decimal(1), part=self.refill)
+        with self.assertRaises(reels.ReelConflict):
+            reels.accept_quantity(self.scope, self.user, code=wrong_reel.code, expected_quantity="1")
 
     def test_native_split_keeps_reel_on_original_stock_and_syncs_quantity(self):
         item, reel = self.counted_reel(3)

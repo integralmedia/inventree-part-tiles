@@ -265,6 +265,16 @@ class OnePackageView(FilamentChangeView):
         return self.reel_response(reel)
 
 
+class AcceptQuantityView(FilamentChangeView):
+    def post(self, request, code):
+        reel = reels.accept_quantity(
+            self.scope(), request.user, code=code,
+            expected_quantity=request.data.get("expected_quantity"),
+            reason=request.data.get("reason", ""),
+        )
+        return self.reel_response(reel)
+
+
 class DismissView(FilamentChangeView):
     def post(self, request, code):
         dismissal = reels.dismiss_alert(self.scope(), request.user, code=code)
@@ -449,6 +459,14 @@ class CollectorReaderDismissUnknownView(CollectorView):
         if key is None or key.status != key.Status.APPROVED:
             raise PermissionDenied("The collector key is not approved.")
         return Response(printers.reader_dismiss_unknown(self.plugin, request.user, code, request.data))
+
+
+class CollectorReaderAcceptQuantityView(CollectorView):
+    def post(self, request, code):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_accept_quantity(self.plugin, request.user, code, request.data))
 
 
 class CollectorReaderUnlinkedTagsView(CollectorView):
@@ -750,6 +768,7 @@ VIEWS = {
     "register": RegisterView,
     "split": SplitView,
     "one-package": OnePackageView,
+    "accept-quantity": AcceptQuantityView,
     "reel": LookupView,
     "reel-choices": ReelChoicesView,
     "reel-inventory": ReelInventoryView,
@@ -809,6 +828,7 @@ VIEWS = {
     "collector-reader-open-sealed": CollectorReaderOpenSealedView,
     "collector-reader-mark-sealed": CollectorReaderMarkSealedView,
     "collector-reader-dismiss-unknown": CollectorReaderDismissUnknownView,
+    "collector-reader-accept-quantity": CollectorReaderAcceptQuantityView,
     "collector-reader-unlinked-tags": CollectorReaderUnlinkedTagsView,
     "collector-reader-link-tag": CollectorReaderLinkTagView,
     "collector-reader-register-and-link-tag": CollectorReaderRegisterAndLinkTagView,

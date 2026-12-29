@@ -2028,6 +2028,21 @@ def reader_dismiss_unknown(plugin, user, code, data):
     return _reader_reel_response(scope, reel)
 
 
+def reader_accept_quantity(plugin, user, code, data):
+    from . import reels
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    reel = reels.accept_quantity(
+        scope, user, code=code,
+        expected_quantity=data.get("expected_quantity"),
+        reason=data.get("reason", ""),
+        source="pi_reader",
+    )
+    reel.refresh_from_db()
+    return _reader_reel_response(scope, reel)
+
+
 def reader_open_stock(plugin, user, data):
     from stock.models import StockLocation
     from . import reels
@@ -2340,14 +2355,23 @@ def reader_open_and_link_tag(plugin, user, data):
     return _reader_reel_response(scope, reel, created_new=True)
 
 
+def _can_accept_quantity(reel, item, exceptions):
+    if reel.status != FilamentReel.Status.ACTIVE or item is None or item.quantity <= 0:
+        return False
+    codes = {p["code"] for p in exceptions}
+    blocked = {"multiple", "part_changed", "unit_changed", "unavailable", "depleted", "missing"}
+    return "quantity_changed" in codes and not (codes & blocked)
+
+
 def reader_alerts(plugin):
     """Compact read-only Reel Alerts for portable readers, synced with dashboard.attention()."""
-    from . import dashboard
+    from . import dashboard, reels
     from .scope import FilamentScope
 
     scope = FilamentScope(plugin)
     index = dashboard.PartIndex(scope)
     snapshot = dashboard.Snapshot(scope, index.parts.keys())
+    needs_review = []
     needs_shelving = []
     loaded_low = []
     unknown_remaining = []
@@ -2374,6 +2398,21 @@ def reader_alerts(plugin):
         hex_colour = snapshot.reel_colours.get(reel.part_pk) or ""
         part_name = reel.stock_item.part.name if reel.stock_item else reel.part_name
         loc_name = reel.stock_item.location.name if (reel.stock_item and reel.stock_item.location) else reel.location_name
+        excs = snapshot.exceptions[reel.pk]
+
+        if excs:
+            needs_review.append({
+                "code": reel.code,
+                "kind": reel.kind,
+                "part_name": part_name,
+                "hex": hex_colour,
+                "location": loc_name,
+                "unit": (reel.stock_item.part.units or "") if reel.stock_item else reel.unit,
+                "registered_quantity": reels.num(reel.registered_quantity),
+                "live_quantity": reels.num(reel.stock_item.quantity) if reel.stock_item else None,
+                "exceptions": excs,
+                "can_accept_quantity": _can_accept_quantity(reel, reel.stock_item, excs),
+            })
 
         if loc_status["needed"]:
             needs_shelving.append({
@@ -2418,22 +2457,26 @@ def reader_alerts(plugin):
                 "has_telemetry": has_telemetry,
             })
 
+    needs_review.sort(key=lambda r: (0 if r["can_accept_quantity"] else 1, r["code"]))
     needs_shelving.sort(key=lambda r: (r["unloaded_since"] or "", r["code"]))
     loaded_low.sort(key=lambda r: (r["remaining_percent"] if r["remaining_percent"] is not None else 101.0, r["code"]))
     unknown_remaining.sort(key=lambda r: (r["opened_at"] or "", r["code"]))
     unlinked_tags = reader_unlinked_tags(plugin)["tags"]
     unique_codes = (
-        {r["code"] for r in needs_shelving}
+        {r["code"] for r in needs_review}
+        | {r["code"] for r in needs_shelving}
         | {r["code"] for r in loaded_low}
         | {r["code"] for r in unknown_remaining}
     )
     return {
+        "needs_review": needs_review,
         "needs_shelving": needs_shelving,
         "loaded_low": loaded_low,
         "unknown_remaining": unknown_remaining,
         "unlinked_tags": unlinked_tags,
         "low_percent": scope.low_percent,
         "counts": {
+            "needs_review": len(needs_review),
             "needs_shelving": len(needs_shelving),
             "loaded_low": len(loaded_low),
             "unknown_remaining": len(unknown_remaining),

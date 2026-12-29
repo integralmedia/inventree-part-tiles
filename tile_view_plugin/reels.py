@@ -642,6 +642,43 @@ def confirm_single_package(scope, user, *, code, expected_quantity, source="dash
     return reel
 
 
+QTY_ACCEPT_BLOCKERS = {"part_changed", "unit_changed"}
+
+
+@transaction.atomic
+def accept_quantity(scope, user, *, code, expected_quantity, reason="", source="dashboard"):
+    """Accept a live stock recount on an active reel without changing InvenTree stock."""
+    reel = lock_reel(code)
+    if reel.status != FilamentReel.Status.ACTIVE:
+        raise ReelConflict("Only active reels can accept a quantity change.")
+    item = lock_item(reel.stock_item_id)
+    _check_filament_item(scope, item)
+    _check_expected(item, expected_quantity)
+    if item.quantity == reel.registered_quantity:
+        raise ReelConflict("The stock quantity already matches the recorded quantity.")
+    problems = reel_exceptions(reel, item, scope.opened_ids, in_stock(item))
+    blocking = [p for p in problems if p["code"] in QTY_ACCEPT_BLOCKERS]
+    if blocking:
+        raise ReelConflict("Resolve this reel's stock exceptions first: " + "; ".join(p["label"] for p in blocking) + ".")
+    if holds_several(item.part.units, item.quantity):
+        if counted(item.part.units):
+            raise ValidationError({"code": "Stock counted in packages holds one package per unit. Split it instead."})
+        if not reel.single_package:
+            raise ValidationError({"code": "This stock holds more than 1 kg. Split it, or confirm it is one reel instead."})
+
+    before = reel_snapshot(reel)
+    note = (reason or "").strip() if isinstance(reason, str) else ""
+    if not note:
+        note = f"Accepted recounted quantity ({num(reel.registered_quantity)} \u2192 {num(item.quantity)})"
+    reel.registered_quantity = item.quantity
+    if item.quantity <= 1:
+        reel.single_package = False
+    reel.save()
+    record_event(reel, ReelEvent.Action.QTY_ACCEPTED, user, source=source, reason=note,
+                 before=before, after=reel_snapshot(reel))
+    return reel
+
+
 # A reel can still be retired when its stock was deleted, used up or recounted outside the
 # dashboard, so it never stays active without stock.
 RETIRABLE_PROBLEMS = {"missing", "depleted", "quantity_changed"}

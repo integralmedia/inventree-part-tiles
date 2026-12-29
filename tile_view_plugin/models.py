@@ -121,6 +121,7 @@ class ReelEvent(AppendOnly):
         MOVED = "moved", "Moved"
         SHELVED = "shelved", "Shelved"
         SEALED = "sealed", "Marked sealed"
+        QTY_ACCEPTED = "qty_accepted", "Quantity change accepted"
 
     reel = models.ForeignKey(FilamentReel, on_delete=models.PROTECT, related_name="events")
     action = models.CharField(max_length=12, choices=Action.choices)
