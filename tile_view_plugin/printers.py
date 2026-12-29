@@ -2153,6 +2153,7 @@ def reader_unlinked_tags(plugin):
             suggestions_out.append({
                 "part": s.get("part"),
                 "name": s.get("name") or "",
+                "title": _filament_display_title(s.get("brand"), s.get("type"), s.get("colour"), s.get("name")),
                 "code": s.get("code") or "",
                 "colour": s.get("colour") or "",
                 "brand": s.get("brand") or "",
@@ -2246,13 +2247,22 @@ def reader_unlinked_tags(plugin):
         for s_item in suggestions_out:
             s_item["tagged_count"] = tagged_count_by_head.get(s_item["part"], 0)
         best_match = suggestions_out[0] if suggestions_out else None
+        raw_sub = str(meta.get("sub_brand") or "").strip()
+        raw_mat = str(meta.get("material") or "").strip()
+        if best_match and (best_match.get("brand") or best_match.get("colour")):
+            tag_title = _filament_display_title(best_match.get("brand"), best_match.get("type") or raw_sub, best_match.get("colour"))
+        elif tag.namespace == "bambu-uuid" and (raw_sub or raw_mat):
+            tag_title = f"Bambu Lab - {raw_sub or raw_mat}"
+        else:
+            tag_title = raw_sub or raw_mat or "Unknown Filament Tag"
 
         out.append({
             "namespace": tag.namespace,
             "identifier": tag.identifier,
             "tag_uid": str(meta.get("tag_uid") or ""),
-            "material": str(meta.get("material") or ""),
-            "sub_brand": str(meta.get("sub_brand") or ""),
+            "title": tag_title,
+            "material": raw_mat,
+            "sub_brand": raw_sub,
             "color": colors[0] if colors else "",
             "hex": hex_colors[0] if hex_colors else "",
             "colors": hex_colors,
@@ -2355,6 +2365,16 @@ def reader_open_and_link_tag(plugin, user, data):
     return _reader_reel_response(scope, reel, created_new=True)
 
 
+def _filament_display_title(brand="", ftype="", colour="", fallback=""):
+    """Canonical filament heading: 'Brand - Type - Colour' when parameters are set."""
+    brand = str(brand or "").strip()
+    ftype = str(ftype or "").strip()
+    colour = str(colour or "").strip()
+    if brand or colour:
+        return " - ".join(part for part in (brand, ftype, colour) if part)
+    return str(fallback or "").strip() or ftype
+
+
 def _can_accept_quantity(reel, item, exceptions):
     if reel.status != FilamentReel.Status.ACTIVE or item is None or item.quantity <= 0:
         return False
@@ -2365,12 +2385,27 @@ def _can_accept_quantity(reel, item, exceptions):
 
 def reader_alerts(plugin):
     """Compact read-only Reel Alerts for portable readers, synced with dashboard.attention()."""
+    from part.models import PartCategory
     from . import dashboard, reels
-    from .scope import FilamentScope
+    from .scope import FilamentScope, info_parameters
 
     scope = FilamentScope(plugin)
     index = dashboard.PartIndex(scope)
     snapshot = dashboard.Snapshot(scope, index.parts.keys())
+    head_members = {}
+    for reel in snapshot.reels:
+        if reel.part_pk and reel.part_pk in index.parts:
+            h = index.head(reel.part_pk)
+            if h not in head_members:
+                head_members[h] = index.members(h)
+    all_member_pks = {pk for pks in head_members.values() for pk in pks}
+    parameters = info_parameters(all_member_pks) if all_member_pks else {}
+    cat_ids = {index.parts[h]["category_id"] for h in head_members if index.parts[h].get("category_id")}
+    categories = dict(PartCategory.objects.filter(pk__in=cat_ids).values_list("pk", "name")) if cat_ids else {}
+    head_titles = {
+        h: dashboard.filament_info(h, members, index, parameters, categories).get("title") or ""
+        for h, members in head_members.items()
+    }
     needs_review = []
     needs_shelving = []
     loaded_low = []
@@ -2397,6 +2432,7 @@ def reader_alerts(plugin):
         is_low = snapshot.alert(reel) == "open"
         hex_colour = snapshot.reel_colours.get(reel.part_pk) or ""
         part_name = reel.stock_item.part.name if reel.stock_item else reel.part_name
+        display_title = (head_titles.get(index.head(reel.part_pk)) if reel.part_pk in index.parts else "") or part_name
         loc_name = reel.stock_item.location.name if (reel.stock_item and reel.stock_item.location) else reel.location_name
         excs = snapshot.exceptions[reel.pk]
 
@@ -2404,6 +2440,7 @@ def reader_alerts(plugin):
             needs_review.append({
                 "code": reel.code,
                 "kind": reel.kind,
+                "title": display_title,
                 "part_name": part_name,
                 "hex": hex_colour,
                 "location": loc_name,
@@ -2418,6 +2455,7 @@ def reader_alerts(plugin):
             needs_shelving.append({
                 "code": reel.code,
                 "kind": reel.kind,
+                "title": display_title,
                 "part_name": part_name,
                 "hex": hex_colour,
                 "location": loc_name,
@@ -2433,6 +2471,7 @@ def reader_alerts(plugin):
             loaded_low.append({
                 "code": reel.code,
                 "kind": reel.kind,
+                "title": display_title,
                 "part_name": part_name,
                 "hex": hex_colour,
                 "remaining_percent": rem_pct,
@@ -2450,6 +2489,7 @@ def reader_alerts(plugin):
             unknown_remaining.append({
                 "code": reel.code,
                 "kind": reel.kind,
+                "title": display_title,
                 "part_name": part_name,
                 "hex": hex_colour,
                 "location": reel.stock_item.location.name if (reel.stock_item and reel.stock_item.location) else reel.location_name,
