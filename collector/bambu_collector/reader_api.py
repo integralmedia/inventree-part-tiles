@@ -30,6 +30,7 @@ REGISTER_RATE_LIMIT = 15
 REGISTER_WINDOW_S = 60.0
 
 THUMB_PATH_RE = re.compile(r"^/api/v1/thumbnails/(\d+)$")
+RELAY_ACK_RE = re.compile(r"^/api/v1/labels/jobs/([a-zA-Z0-9_-]+)/relay-ack$")
 REEL_PATH_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})$", re.IGNORECASE)
 REEL_ACTION_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})/(remaining|retire|unretire|shelve|open-sealed|mark-sealed|dismiss-unknown|accept-quantity)$", re.IGNORECASE)
 HEX_RE = re.compile(r"^[0-9A-F]{4,64}$")
@@ -677,6 +678,92 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                 self._send_json(200, {"tags": tags, "count": len(tags), "fetched_at": data.get("fetched_at") or _utc_now()})
                 return
 
+            if path == "/api/v1/labels/bundle":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                label_store = getattr(collector, "label_store", None)
+                if label_store is None:
+                    self._send_json(503, {"error": "Label store unavailable.", "code": "labels_unavailable"})
+                    return
+                bundle = label_store.get_bundle()
+                ver = str(bundle.get("layout_version") or "")
+                etag = f'"{ver}"'
+                if ver and self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                body = json.dumps(bundle).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("ETag", etag)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/api/v1/labels/jobs":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                label_store = getattr(collector, "label_store", None)
+                jobs = label_store.list_jobs() if label_store else []
+                self._send_json(200, {"jobs": jobs, "count": len(jobs)})
+                return
+
+            if path == "/api/v1/reels/unlinked-rfid":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                qs = self._query()
+                params = {k: v[0] for k, v in qs.items() if v and v[0]}
+                try:
+                    data = collector.api.reader_unlinked_rfid_reels(params) or {}
+                except ApiError as error:
+                    status = error.status if error.status in (400, 404, 409) else (503 if error.status in (0, 502, 503, 504) else 502)
+                    self._send_json(status, error.payload or {"error": str(error), "code": "upstream_error"})
+                    return
+                self._send_json(200, data)
+                return
+
+            if path == "/api/v1/inventory/locations":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                try:
+                    data = collector.api.reader_inventory_locations() or {}
+                except ApiError as error:
+                    status = 503 if error.status in (0, 502, 503, 504) else 502
+                    self._send_json(status, error.payload or {"error": str(error), "code": "upstream_error"})
+                    return
+                self._send_json(200, data)
+                return
+
+            if path == "/api/v1/inventory/items":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                qs = self._query()
+                params = {k: v[0] for k, v in qs.items() if v and v[0]}
+                try:
+                    data = collector.api.reader_inventory_items(params) or {}
+                except ApiError as error:
+                    status = error.status if error.status in (400, 404, 409) else (503 if error.status in (0, 502, 503, 504) else 502)
+                    self._send_json(status, error.payload or {"error": str(error), "code": "upstream_error"})
+                    return
+                self._send_json(200, data)
+                return
+
             if path == "/api/v1/alerts":
                 reader = self._require_auth()
                 if reader is None:
@@ -935,6 +1022,170 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                     self._send_json(*err)
                     return
                 self._handle_reel_write("reels/register/", body, default_status=201, origin_reader_id=reader["reader_id"])
+                return
+
+            if path == "/api/v1/labels/render":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                body, err = self._read_json(MAX_SCAN_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                label_store = getattr(collector, "label_store", None)
+                if label_store is None:
+                    self._send_json(503, {"error": "Label store unavailable.", "code": "labels_unavailable"})
+                    return
+                try:
+                    from .label_store import render_items
+
+                    result = render_items(label_store, body)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc), "code": "render_error"})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc), "code": "render_failed"})
+                    return
+                self._send_json(200, result)
+                return
+
+            if path == "/api/v1/labels/print":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                body, err = self._read_json(MAX_SCAN_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                label_store = getattr(collector, "label_store", None)
+                if label_store is None:
+                    self._send_json(503, {"error": "Label store unavailable.", "code": "labels_unavailable"})
+                    return
+                try:
+                    from .label_store import execute_print_job
+
+                    result = execute_print_job(label_store, body, source=f"pi_reader:{reader['reader_id']}")
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc), "code": "print_error"})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc), "code": "print_failed"})
+                    return
+                status_code = 502 if result.get("status") == "failed" else 200
+                self._send_json(status_code, result)
+                return
+
+            relay_match = RELAY_ACK_RE.match(path)
+            if relay_match:
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                body, err = self._read_json(MAX_AUTH_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                label_store = getattr(collector, "label_store", None)
+                if label_store is None:
+                    self._send_json(503, {"error": "Label store unavailable.", "code": "labels_unavailable"})
+                    return
+                st = "printed" if body.get("status") == "printed" else "failed"
+                updated = label_store.update_job_status(relay_match.group(1), st, body.get("detail") or "")
+                if updated is None:
+                    self._send_json(404, {"error": "Print job not found.", "code": "not_found"})
+                    return
+                self._send_json(200, updated)
+                return
+
+            if path == "/api/v1/reels/batch-register-sealed":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                body, err = self._read_json(MAX_SCAN_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                try:
+                    data = collector.api.reader_batch_register_sealed(body) or {}
+                except ApiError as error:
+                    status = error.status if error.status in (400, 404, 409) else (503 if error.status in (0, 502, 503, 504) else 502)
+                    self._send_json(status, error.payload or {"error": str(error), "code": "action_error"})
+                    return
+                scan_cache.clear()
+                alerts_cache.clear()
+                event_hub.publish("reel_updated", {"action": "batch-register-sealed", "origin_reader_id": reader["reader_id"]})
+                self._send_json(201, data)
+                return
+
+            if path == "/api/v1/inventory/count":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                body, err = self._read_json(MAX_SCAN_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                try:
+                    data = collector.api.reader_inventory_count(body) or {}
+                except ApiError as error:
+                    status = error.status if error.status in (400, 404, 409) else (503 if error.status in (0, 502, 503, 504) else 502)
+                    self._send_json(status, error.payload or {"error": str(error), "code": "action_error"})
+                    return
+                scan_cache.clear()
+                alerts_cache.clear()
+                event_hub.publish("reel_updated", {"code": data.get("reel_code") or "", "action": "inventory-count", "origin_reader_id": reader["reader_id"]})
+                self._send_json(200, data)
+                return
+
+            if path == "/api/v1/inventory/move":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                body, err = self._read_json(MAX_SCAN_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                try:
+                    data = collector.api.reader_inventory_move(body) or {}
+                except ApiError as error:
+                    status = error.status if error.status in (400, 404, 409) else (503 if error.status in (0, 502, 503, 504) else 502)
+                    payload_out = dict(error.payload) if error.payload else {"error": str(error), "code": "action_error"}
+                    if "error" not in payload_out and "detail" in payload_out:
+                        payload_out["error"] = str(payload_out["detail"])
+                    self._send_json(status, payload_out)
+                    return
+                scan_cache.clear()
+                alerts_cache.clear()
+                event_hub.publish("reel_updated", {"action": "inventory-move", "origin_reader_id": reader["reader_id"]})
+                self._send_json(200, data)
+                return
+
+            if path == "/api/v1/inventory/resolve-barcode":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                body, err = self._read_json(MAX_SCAN_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                try:
+                    data = collector.api.reader_inventory_resolve_barcode(body) or {}
+                except ApiError as error:
+                    status = error.status if error.status in (400, 404, 409) else (503 if error.status in (0, 502, 503, 504) else 502)
+                    self._send_json(status, error.payload or {"error": str(error), "code": "action_error"})
+                    return
+                self._send_json(200, data)
                 return
 
             action_match = REEL_ACTION_RE.match(path)

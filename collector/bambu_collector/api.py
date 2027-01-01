@@ -3,15 +3,17 @@
 import json
 import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
 
 BASE = "/plugin/tileview/filament/collector/"
 
 
 class ApiError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, payload=None):
         super().__init__(f"HTTP {status}: {message}")
         self.status = status
+        self.payload = payload if isinstance(payload, dict) else None
 
     @property
     def retryable(self):
@@ -47,8 +49,15 @@ class InvenTree:
         except urllib.error.HTTPError as error:
             if error.code == 304:
                 return 304, None, error.headers
-            detail = error.read()[:300].decode(errors="replace")
-            raise ApiError(error.code, detail) from None
+            raw_err = error.read()[:2000].decode(errors="replace")
+            parsed_err = None
+            try:
+                cand = json.loads(raw_err)
+                if isinstance(cand, dict):
+                    parsed_err = cand
+            except json.JSONDecodeError:
+                parsed_err = None
+            raise ApiError(error.code, raw_err[:300], payload=parsed_err) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
             raise ApiError(0, str(getattr(error, "reason", error))) from None
 
@@ -98,6 +107,31 @@ class InvenTree:
 
     def reader_open_and_link_tag(self, payload):
         return self.request("POST", "reader/tags/open-and-link/", payload)[1]
+
+    def reader_batch_register_sealed(self, payload):
+        return self.request("POST", "reader/reels/batch-register-sealed/", payload)[1]
+
+    def reader_unlinked_rfid_reels(self, params=None):
+        qs = urllib.parse.urlencode({k: v for k, v in (params or {}).items() if v not in (None, "")})
+        path = f"reader/reels/unlinked-rfid/?{qs}" if qs else "reader/reels/unlinked-rfid/"
+        return self.request("GET", path)[1]
+
+    def reader_inventory_locations(self):
+        return self.request("GET", "reader/inventory/locations/")[1]
+
+    def reader_inventory_items(self, params=None):
+        qs = urllib.parse.urlencode({k: v for k, v in (params or {}).items() if v not in (None, "")})
+        path = f"reader/inventory/items/?{qs}" if qs else "reader/inventory/items/"
+        return self.request("GET", path)[1]
+
+    def reader_inventory_count(self, payload):
+        return self.request("POST", "reader/inventory/count/", payload)[1]
+
+    def reader_inventory_move(self, payload):
+        return self.request("POST", "reader/inventory/move/", payload)[1]
+
+    def reader_inventory_resolve_barcode(self, payload):
+        return self.request("POST", "reader/inventory/resolve-barcode/", payload)[1]
 
     def reader_thumbnail(self, part_pk):
         request = urllib.request.Request(f"{self.url}{BASE}reader/thumbnail/{int(part_pk)}/", method="GET")

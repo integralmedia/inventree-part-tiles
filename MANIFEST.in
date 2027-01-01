@@ -2,3 +2,4 @@ include LICENSE
 include README.md
 recursive-include tile_view_plugin/templates *.html
 recursive-include tile_view_plugin/static *.js *.css
+recursive-include tile_view_plugin/labels *.json

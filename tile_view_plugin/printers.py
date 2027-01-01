@@ -49,6 +49,9 @@ from .scope import (
     PUSHALL_MINUTES,
     READER_ALLOW_DEREGISTER,
     READER_ALLOW_FACTORY_RESET,
+    BLOCK_NATIVE_REEL_STOCK_EDITS,
+    LABEL_SCAN_VERIFY_SINGLE,
+    LABEL_SCAN_VERIFY_BATCH,
     REMINDER_HOURS,
     RETENTION_DAYS,
     RETIRE_PERCENT,
@@ -91,6 +94,12 @@ COLLECTOR_SETTING_DEFS = [
      "Show and permit the Factory Reset option on connected Pi RFID readers."),
     ("reader_allow_deregister", READER_ALLOW_DEREGISTER, bool, "Allow Pi reader self-deregister",
      "Allow approved Pi RFID readers to deregister themselves from the touchscreen UI."),
+    ("block_native_reel_stock_edits", BLOCK_NATIVE_REEL_STOCK_EDITS, bool, "Block native stock edits on active reels",
+     "Block stocktake, add, and remove edits on active-reel stock items outside Filament Dashboard or Pi Reader."),
+    ("label_scan_verify_single", LABEL_SCAN_VERIFY_SINGLE, bool, "Require Scan-to-Verify (single labels)",
+     "Require scanning the displayed single-reel barcode on Pi Reader before printing."),
+    ("label_scan_verify_batch", LABEL_SCAN_VERIFY_BATCH, bool, "Require Scan-to-Verify (batch labels)",
+     "Require scanning barcodes on Pi Reader before printing batch reel labels."),
     ("auto_slot_locations", AUTO_SLOT_LOCATIONS, bool, "Move reels with printer slots",
      "Keep stock locations for each printer, AMS and slot and move reels automatically."),
     ("fresh_minutes", FRESH_MINUTES, int, "Data freshness (minutes)",
@@ -304,6 +313,8 @@ def collector_config(plugin, key):
             "tls": {"sha256": printer.tls_pinned_sha256, "pem": printer.tls_pinned_pem} if printer.tls_pinned_sha256 else None,
             "test_requested_at": stamp(printer.test_requested_at),
         })
+    from . import labels_config
+
     payload = {
         "schema": SCHEMA,
         "key_status": key.status if key else "unknown",
@@ -312,6 +323,7 @@ def collector_config(plugin, key):
         "reader_allow_factory_reset": setting(plugin, READER_ALLOW_FACTORY_RESET, False),
         "reader_allow_deregister": setting(plugin, READER_ALLOW_DEREGISTER, False),
         "printers": printers,
+        "labels": labels_config.build_label_bundle(plugin),
     }
     etag = '"' + hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:32] + '"'
     return payload, etag
@@ -2083,20 +2095,119 @@ def reader_register_sealed(plugin, user, data):
     if stock_item_pk in (None, ""):
         raise ValidationError({"stock_item": "Choose a sealed stock item."})
     loc_pk = data.get("location")
-    created = reels.register_reels(
-        scope, user,
-        stock_item=int(stock_item_pk),
-        expected_quantity=data.get("expected_quantity"),
-        confirm_single=True,
-        packages=[{"code": data.get("code"), "remaining": None}],
-        quantity=data.get("quantity"),
-        location=int(loc_pk) if loc_pk not in (None, "") else None,
-        source="pi_reader",
-        sealed=True,
-    )
-    reel = created[0]
+    tag = data.get("tag")
+    if tag is not None and not isinstance(tag, dict):
+        raise ValidationError({"tag": "Send tag as an object with namespace and identifier."})
+    with transaction.atomic():
+        created = reels.register_reels(
+            scope, user,
+            stock_item=int(stock_item_pk),
+            expected_quantity=data.get("expected_quantity"),
+            confirm_single=True,
+            packages=[{"code": data.get("code"), "remaining": None}],
+            quantity=data.get("quantity"),
+            location=int(loc_pk) if loc_pk not in (None, "") else None,
+            source="pi_reader",
+            sealed=True,
+        )
+        reel = created[0]
+        if tag is not None:
+            namespace, identifier = _clean_tag_and_check_unlinked(tag)
+            link_tag(plugin, user, {"namespace": namespace, "identifier": identifier, "code": reel.code})
     reel.refresh_from_db()
     return _reader_reel_response(scope, reel, created_new=True)
+
+
+def reader_batch_register_sealed(plugin, user, data):
+    from . import dashboard, reels
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    created = reels.batch_register_sealed(scope, user, batches=data.get("batches"), source="pi_reader")
+    out = []
+    for reel in created:
+        reel.refresh_from_db()
+        chain = dashboard.part_lineage(reel.part_pk)
+        fil_info = dashboard.reel_filament(chain, scope.category)
+        p = dashboard.reel_payload(reel, scope)
+        out.append({
+            "reel": p,
+            "filament": {
+                "brand": fil_info.get("brand") or "",
+                "type": fil_info.get("type") or "",
+                "colour": fil_info.get("colour") or "",
+                "code": fil_info.get("code") or "",
+                "hex": fil_info.get("hex") or p.get("hex") or "",
+                "title": fil_info.get("title") or reel.part_name,
+                "part_name": reel.part_name,
+            },
+        })
+    return {"reels": out, "count": len(out)}
+
+
+def reader_unlinked_rfid_reels(plugin, params):
+    from . import inventory
+    from .scope import FilamentScope
+
+    return inventory.unlinked_rfid_reels(FilamentScope(plugin), params)
+
+
+def reader_inventory_locations(plugin):
+    from . import inventory
+    from .scope import FilamentScope
+
+    return inventory.inventory_locations(FilamentScope(plugin))
+
+
+def reader_inventory_items(plugin, params):
+    from . import inventory
+    from .scope import FilamentScope
+
+    return inventory.inventory_items(FilamentScope(plugin), params)
+
+
+def reader_inventory_count(plugin, user, data):
+    from . import inventory
+    from .scope import FilamentScope
+
+    return inventory.count_stock(
+        FilamentScope(plugin), user,
+        stock_item=data.get("stock_item"),
+        reel_code=data.get("reel_code"),
+        counted_quantity=data.get("counted_quantity"),
+        expected_quantity=data.get("expected_quantity"),
+        resolution=data.get("resolution"),
+        split_keep=data.get("split_keep"),
+        remaining=data.get("remaining"),
+        retire_reason=data.get("retire_reason") or "consumed",
+        note=data.get("note") or "",
+        source="pi_reader",
+    )
+
+
+def reader_inventory_move(plugin, user, data):
+    from . import inventory
+    from .scope import FilamentScope
+
+    loc_pk = data.get("location")
+    if loc_pk in (None, ""):
+        raise ValidationError({"location": "Choose a destination location."})
+    return inventory.move_inventory(
+        FilamentScope(plugin), user,
+        reel_codes=data.get("reels") or (),
+        stock_items=data.get("stock_items") or (),
+        location=int(loc_pk),
+        transition=data.get("transition"),
+        reason=data.get("reason") or "",
+        source="pi_reader",
+    )
+
+
+def reader_inventory_resolve_barcode(plugin, data):
+    from . import inventory
+    from .scope import FilamentScope
+
+    return inventory.resolve_barcode(FilamentScope(plugin), data.get("barcode") or "")
 
 
 def _clean_tag_and_check_unlinked(data):
@@ -2823,6 +2934,9 @@ def settings_overview(plugin, user):
     data["has_active_commands"] = any(
         cmd.status in (CollectorCommand.Status.PENDING, CollectorCommand.Status.DISPATCHED) for cmd in recent_cmds
     )
+    from . import labels_config
+
     data["collector_settings"] = collector_settings_payload(plugin)
     data["settings_attention"] = pending_settings_counts(user)
+    data["labels"] = labels_config.build_label_bundle(plugin)
     return data

@@ -490,3 +490,56 @@ class PrinterEvent(models.Model):
 
     class Meta:
         ordering = ["-created_at", "-pk"]
+
+
+# ── Centralized label printers & declarative layouts ────────────────────────
+
+
+class LabelPrinter(models.Model):
+    """Thermal label printer configuration synced from InvenTree to bambu_collector & Pi Readers."""
+
+    class Transport(models.TextChoices):
+        DEFERRED = "deferred", "Deferred (preview only)"
+        DYMO_USB = "dymo_usb", "Dymo USB (collector host)"
+        DYMO_USB_PI = "dymo_usb_pi", "Dymo USB (Pi Reader relay)"
+        BROTHER_QL_NET = "brother_ql_net", "Brother QL Network (TCP/9100)"
+        IPP_CUPS = "ipp_cups", "IPP / CUPS Queue"
+
+    slug = models.CharField(max_length=48, unique=True)
+    name = models.CharField(max_length=100)
+    profile_id = models.CharField(max_length=64, default="dymo_lw450_twin_turbo")
+    transport = models.CharField(max_length=24, choices=Transport.choices, default=Transport.DEFERRED)
+    address = models.CharField(max_length=255, blank=True)
+    roll = models.CharField(max_length=12, blank=True, default="left")
+    enabled = models.BooleanField(default=True)
+    is_default = models.BooleanField(default=False)
+    barcode_format = models.CharField(max_length=24, default="reel_prefix")
+    label_assignments = models.JSONField(default=dict, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-is_default", "name", "slug"]
+
+    def __str__(self):
+        return self.name or self.slug
+
+
+class LabelLayout(models.Model):
+    """Custom declarative label layout override layered on top of built-in profile JSON."""
+
+    profile_id = models.CharField(max_length=64)
+    label_id = models.CharField(max_length=48)
+    name = models.CharField(max_length=120, blank=True)
+    definition = models.JSONField(default=dict)
+    enabled = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by_name = models.CharField(max_length=150, blank=True)
+
+    class Meta:
+        ordering = ["profile_id", "label_id"]
+        constraints = [
+            models.UniqueConstraint(fields=["profile_id", "label_id"], name="tileview_unique_label_layout"),
+        ]
+
+    def __str__(self):
+        return f"{self.profile_id}:{self.label_id}"

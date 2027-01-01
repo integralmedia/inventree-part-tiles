@@ -1,0 +1,1254 @@
+{
+  "schema_version": 1,
+  "id": "dymo_lw450_twin_turbo",
+  "name": "Dymo LabelWriter 450 Twin Turbo",
+  "vendor": "Dymo",
+  "model": "LabelWriter 450 Twin Turbo",
+  "driver": "dymo_lw450_usb",
+  "dpi": 300,
+  "print_head_dots": 672,
+  "max_width_mm": 56.0,
+  "color_mode": "bw",
+  "justification": "center",
+  "supports_cutter": false,
+  "rolls": [
+    "left",
+    "right"
+  ],
+  "default_label_id": "30252",
+  "connection_modes": [
+    "usb"
+  ],
+  "notes": "Dual-roll 300 DPI USB-only thermal label printer (56 mm / 672-dot max printhead width). Left or Right roll selection is required.",
+  "labels": [
+    {
+      "id": "30333",
+      "name": "30333 · Extra-Small 2-Up (13×25 mm)",
+      "dymo_codes": [
+        "30333",
+        "S0722530"
+      ],
+      "form_factor": "die_cut",
+      "tape_width_mm": 12.7,
+      "tape_length_mm": 25.4,
+      "up": 2,
+      "gap_px": 36,
+      "dots_total": [
+        564,
+        150
+      ],
+      "dots_printable": [
+        264,
+        126
+      ],
+      "offset_r_dots": 0,
+      "feed_margin_dots": 0,
+      "print_rotation": 0,
+      "canvas_px": [
+        264,
+        126
+      ],
+      "scannability": "qr_only",
+      "notes": "2-up roll (½″ × 1″, two labels wide across printhead). Default prints same label on both halves (qty 2/row); sequential mode pairs different labels side-by-side.",
+      "layouts": {
+        "reel": {
+          "version": 1,
+          "background": "#FFFFFF",
+          "foreground": "#000000",
+          "elements": [
+            {
+              "type": "barcode",
+              "symbology": "qr",
+              "x": 6,
+              "y": 6,
+              "w": 114,
+              "h": 114,
+              "value": "{{barcode.data}}",
+              "quiet_modules": 1,
+              "min_module_px": 2,
+              "ecc": "M"
+            },
+            {
+              "type": "rect",
+              "x": 126,
+              "y": 8,
+              "w": 130,
+              "h": 54,
+              "fill": "#000000",
+              "radius": 6
+            },
+            {
+              "type": "text",
+              "x": 130,
+              "y": 10,
+              "w": 122,
+              "h": 50,
+              "text": "{{reel.code}}",
+              "color": "#FFFFFF",
+              "font_size": 34,
+              "bold": true,
+              "align": "center",
+              "valign": "middle",
+              "letter_spacing": 2,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 126,
+              "y": 66,
+              "w": 130,
+              "h": 26,
+              "text": "{{reel.kind_upper}}",
+              "font_size": 18,
+              "bold": true,
+              "align": "center",
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 126,
+              "y": 94,
+              "w": 130,
+              "h": 24,
+              "text": "{{reel.state_badge}}",
+              "font_size": 16,
+              "bold": true,
+              "align": "center",
+              "auto_fit": true
+            }
+          ]
+        }
+      },
+      "certified": false
+    },
+    {
+      "id": "30347",
+      "name": "30347 · Book Spine / Multi-Purpose (25×38 mm)",
+      "dymo_codes": [
+        "30347"
+      ],
+      "form_factor": "die_cut",
+      "tape_width_mm": 25.4,
+      "tape_length_mm": 38.1,
+      "dots_total": [
+        300,
+        450
+      ],
+      "dots_printable": [
+        260,
+        372
+      ],
+      "offset_r_dots": 0,
+      "feed_margin_dots": 0,
+      "print_rotation": 90,
+      "canvas_px": [
+        372,
+        260
+      ],
+      "scannability": "qr_recommended",
+      "notes": "1″ × 1½″ single-up label; crisp QR + bold Reel ID + variant & qty.",
+      "layouts": {
+        "reel": {
+          "version": 1,
+          "label": "Standard",
+          "summary": "Reel ID + QR on top, separate Brand / Type / Color / Filament ID rows below",
+          "has_barcode": true,
+          "background": "#FFFFFF",
+          "foreground": "#000000",
+          "elements": [
+            {
+              "type": "rect",
+              "x": 4,
+              "y": 4,
+              "w": 232,
+              "h": 112,
+              "fill": "#000000",
+              "radius": 10
+            },
+            {
+              "type": "text",
+              "x": 10,
+              "y": 8,
+              "w": 220,
+              "h": 24,
+              "text": "REEL ID",
+              "color": "#FFFFFF",
+              "font_size": 20,
+              "bold": true,
+              "align": "center",
+              "letter_spacing": 2
+            },
+            {
+              "type": "text",
+              "x": 10,
+              "y": 30,
+              "w": 220,
+              "h": 80,
+              "text": "{{reel.code}}",
+              "color": "#FFFFFF",
+              "font_size": 66,
+              "bold": true,
+              "align": "center",
+              "valign": "middle",
+              "letter_spacing": 2,
+              "auto_fit": true
+            },
+            {
+              "type": "barcode",
+              "symbology": "qr",
+              "x": 246,
+              "y": 2,
+              "w": 118,
+              "h": 118,
+              "value": "{{barcode.data}}",
+              "quiet_modules": 1,
+              "min_module_px": 2,
+              "ecc": "M"
+            },
+            {
+              "type": "line",
+              "x1": 4,
+              "y1": 122,
+              "x2": 368,
+              "y2": 122,
+              "thickness": 2
+            },
+            {
+              "type": "text",
+              "x": 4,
+              "y": 126,
+              "w": 56,
+              "h": 21,
+              "text": "BRAND",
+              "color": "#000000",
+              "font_size": 14,
+              "bold": false,
+              "align": "right",
+              "valign": "middle"
+            },
+            {
+              "type": "line",
+              "x1": 65,
+              "y1": 129,
+              "x2": 65,
+              "y2": 144,
+              "thickness": 2
+            },
+            {
+              "type": "text",
+              "x": 72,
+              "y": 125,
+              "w": 292,
+              "h": 23,
+              "text": "{{filament.brand}}",
+              "font_size": 20,
+              "bold": false,
+              "valign": "middle",
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 4,
+              "y": 149,
+              "w": 56,
+              "h": 21,
+              "text": "TYPE",
+              "color": "#000000",
+              "font_size": 14,
+              "bold": false,
+              "align": "right",
+              "valign": "middle"
+            },
+            {
+              "type": "line",
+              "x1": 65,
+              "y1": 152,
+              "x2": 65,
+              "y2": 167,
+              "thickness": 2
+            },
+            {
+              "type": "text",
+              "x": 72,
+              "y": 148,
+              "w": 292,
+              "h": 23,
+              "text": "{{filament.type}}",
+              "font_size": 20,
+              "bold": false,
+              "valign": "middle",
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 4,
+              "y": 172,
+              "w": 56,
+              "h": 21,
+              "text": "COLOR",
+              "color": "#000000",
+              "font_size": 14,
+              "bold": false,
+              "align": "right",
+              "valign": "middle"
+            },
+            {
+              "type": "line",
+              "x1": 65,
+              "y1": 175,
+              "x2": 65,
+              "y2": 190,
+              "thickness": 2
+            },
+            {
+              "type": "text",
+              "x": 72,
+              "y": 171,
+              "w": 292,
+              "h": 23,
+              "text": "{{filament.colour}}",
+              "font_size": 20,
+              "bold": false,
+              "valign": "middle",
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 4,
+              "y": 195,
+              "w": 56,
+              "h": 21,
+              "text": "ID",
+              "color": "#000000",
+              "font_size": 14,
+              "bold": false,
+              "align": "right",
+              "valign": "middle"
+            },
+            {
+              "type": "line",
+              "x1": 65,
+              "y1": 198,
+              "x2": 65,
+              "y2": 213,
+              "thickness": 2
+            },
+            {
+              "type": "text",
+              "x": 72,
+              "y": 194,
+              "w": 292,
+              "h": 23,
+              "text": "{{filament.code}}",
+              "font_size": 20,
+              "bold": false,
+              "valign": "middle",
+              "auto_fit": true,
+              "visible_if": "filament.code"
+            },
+            {
+              "type": "line",
+              "x1": 4,
+              "y1": 222,
+              "x2": 368,
+              "y2": 222,
+              "thickness": 1
+            },
+            {
+              "type": "text",
+              "x": 6,
+              "y": 226,
+              "w": 168,
+              "h": 28,
+              "text": "{{stock.label}}",
+              "font_size": 17,
+              "bold": false,
+              "auto_fit": true,
+              "visible_if": "stock.label"
+            },
+            {
+              "type": "text",
+              "x": 180,
+              "y": 226,
+              "w": 186,
+              "h": 28,
+              "text": "{{reel.meta_short}}",
+              "font_size": 16,
+              "bold": false,
+              "align": "right",
+              "auto_fit": true
+            }
+          ]
+        },
+        "ams_id": {
+          "version": 1,
+          "label": "AMS Side",
+          "summary": "Huge AMS Reel ID with separate Brand / Type / Color / Filament ID rows",
+          "has_barcode": false,
+          "background": "#FFFFFF",
+          "foreground": "#000000",
+          "elements": [
+            {
+              "type": "rect",
+              "x": 4,
+              "y": 4,
+              "w": 364,
+              "h": 110,
+              "fill": "#000000",
+              "radius": 10
+            },
+            {
+              "type": "text",
+              "x": 10,
+              "y": 7,
+              "w": 352,
+              "h": 24,
+              "text": "REEL ID",
+              "color": "#FFFFFF",
+              "font_size": 20,
+              "bold": true,
+              "align": "center",
+              "letter_spacing": 2
+            },
+            {
+              "type": "text",
+              "x": 10,
+              "y": 29,
+              "w": 352,
+              "h": 82,
+              "text": "{{reel.code}}",
+              "color": "#FFFFFF",
+              "font_size": 84,
+              "bold": true,
+              "align": "center",
+              "valign": "middle",
+              "letter_spacing": 3,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 4,
+              "y": 119,
+              "w": 56,
+              "h": 22,
+              "text": "BRAND",
+              "color": "#000000",
+              "font_size": 14,
+              "bold": false,
+              "align": "right",
+              "valign": "middle"
+            },
+            {
+              "type": "line",
+              "x1": 65,
+              "y1": 122,
+              "x2": 65,
+              "y2": 138,
+              "thickness": 2
+            },
+            {
+              "type": "text",
+              "x": 72,
+              "y": 118,
+              "w": 292,
+              "h": 24,
+              "text": "{{filament.brand}}",
+              "font_size": 21,
+              "bold": false,
+              "valign": "middle",
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 4,
+              "y": 144,
+              "w": 56,
+              "h": 22,
+              "text": "TYPE",
+              "color": "#000000",
+              "font_size": 14,
+              "bold": false,
+              "align": "right",
+              "valign": "middle"
+            },
+            {
+              "type": "line",
+              "x1": 65,
+              "y1": 147,
+              "x2": 65,
+              "y2": 163,
+              "thickness": 2
+            },
+            {
+              "type": "text",
+              "x": 72,
+              "y": 143,
+              "w": 292,
+              "h": 24,
+              "text": "{{filament.type}}",
+              "font_size": 21,
+              "bold": false,
+              "valign": "middle",
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 4,
+              "y": 169,
+              "w": 56,
+              "h": 22,
+              "text": "COLOR",
+              "color": "#000000",
+              "font_size": 14,
+              "bold": false,
+              "align": "right",
+              "valign": "middle"
+            },
+            {
+              "type": "line",
+              "x1": 65,
+              "y1": 172,
+              "x2": 65,
+              "y2": 188,
+              "thickness": 2
+            },
+            {
+              "type": "text",
+              "x": 72,
+              "y": 168,
+              "w": 292,
+              "h": 24,
+              "text": "{{filament.colour}}",
+              "font_size": 21,
+              "bold": false,
+              "valign": "middle",
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 4,
+              "y": 194,
+              "w": 56,
+              "h": 22,
+              "text": "ID",
+              "color": "#000000",
+              "font_size": 14,
+              "bold": false,
+              "align": "right",
+              "valign": "middle"
+            },
+            {
+              "type": "line",
+              "x1": 65,
+              "y1": 197,
+              "x2": 65,
+              "y2": 213,
+              "thickness": 2
+            },
+            {
+              "type": "text",
+              "x": 72,
+              "y": 193,
+              "w": 292,
+              "h": 24,
+              "text": "{{filament.code}}",
+              "font_size": 21,
+              "bold": false,
+              "valign": "middle",
+              "auto_fit": true,
+              "visible_if": "filament.code"
+            },
+            {
+              "type": "line",
+              "x1": 4,
+              "y1": 221,
+              "x2": 368,
+              "y2": 221,
+              "thickness": 1
+            },
+            {
+              "type": "text",
+              "x": 6,
+              "y": 225,
+              "w": 168,
+              "h": 30,
+              "text": "{{stock.label}}",
+              "font_size": 17,
+              "bold": false,
+              "auto_fit": true,
+              "visible_if": "stock.label"
+            },
+            {
+              "type": "text",
+              "x": 180,
+              "y": 225,
+              "w": 186,
+              "h": 30,
+              "text": "{{reel.meta_short}}",
+              "font_size": 16,
+              "bold": false,
+              "align": "right",
+              "auto_fit": true
+            }
+          ]
+        },
+        "compact_id": {
+          "version": 1,
+          "label": "ID Only",
+          "summary": "Full-label Reel ID with compact Stock ID & Brand / Type / Color / Filament ID footer",
+          "has_barcode": false,
+          "background": "#FFFFFF",
+          "foreground": "#000000",
+          "elements": [
+            {
+              "type": "rect",
+              "x": 4,
+              "y": 4,
+              "w": 364,
+              "h": 162,
+              "fill": "#000000",
+              "radius": 11
+            },
+            {
+              "type": "text",
+              "x": 10,
+              "y": 8,
+              "w": 352,
+              "h": 154,
+              "text": "{{reel.code}}",
+              "color": "#FFFFFF",
+              "font_size": 116,
+              "bold": true,
+              "align": "center",
+              "valign": "middle",
+              "letter_spacing": 2,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 6,
+              "y": 171,
+              "w": 360,
+              "h": 20,
+              "text": "{{stock.label}}",
+              "font_size": 16,
+              "bold": false,
+              "align": "center",
+              "auto_fit": true,
+              "visible_if": "stock.label"
+            },
+            {
+              "type": "text",
+              "x": 6,
+              "y": 193,
+              "w": 360,
+              "h": 19,
+              "text": "{{filament.brand}}  ·  ID {{filament.code}}",
+              "font_size": 15,
+              "bold": false,
+              "align": "center",
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 6,
+              "y": 213,
+              "w": 360,
+              "h": 19,
+              "text": "{{filament.type}}",
+              "font_size": 15,
+              "bold": false,
+              "align": "center",
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 6,
+              "y": 233,
+              "w": 360,
+              "h": 21,
+              "text": "{{filament.colour}}",
+              "font_size": 16,
+              "bold": false,
+              "align": "center",
+              "auto_fit": true
+            }
+          ]
+        }
+      },
+      "certified": true
+    },
+    {
+      "id": "30336",
+      "name": "30336 · Small Multi-Purpose (25×54 mm)",
+      "dymo_codes": [
+        "30336",
+        "S0722550"
+      ],
+      "form_factor": "die_cut",
+      "tape_width_mm": 25.4,
+      "tape_length_mm": 54.0,
+      "dots_total": [
+        295,
+        638
+      ],
+      "dots_printable": [
+        240,
+        580
+      ],
+      "offset_r_dots": 0,
+      "feed_margin_dots": 0,
+      "print_rotation": 90,
+      "canvas_px": [
+        580,
+        240
+      ],
+      "scannability": "qr_recommended",
+      "notes": "Compact 25×54 mm Dymo roll; keep barcode payload short (REEL:CODE or CODE Only).",
+      "layouts": {
+        "reel": {
+          "version": 1,
+          "background": "#FFFFFF",
+          "foreground": "#000000",
+          "elements": [
+            {
+              "type": "rect",
+              "x": 8,
+              "y": 8,
+              "w": 170,
+              "h": 110,
+              "fill": "#000000",
+              "radius": 10
+            },
+            {
+              "type": "text",
+              "x": 14,
+              "y": 14,
+              "w": 158,
+              "h": 20,
+              "text": "REEL ID",
+              "color": "#FFFFFF",
+              "font_size": 14,
+              "bold": true,
+              "align": "center"
+            },
+            {
+              "type": "text",
+              "x": 14,
+              "y": 32,
+              "w": 158,
+              "h": 78,
+              "text": "{{reel.code}}",
+              "color": "#FFFFFF",
+              "font_size": 46,
+              "bold": true,
+              "align": "center",
+              "valign": "middle",
+              "letter_spacing": 2,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 190,
+              "y": 10,
+              "w": 382,
+              "h": 54,
+              "text": "{{filament.title}}",
+              "font_size": 24,
+              "bold": true,
+              "wrap": true,
+              "max_lines": 2,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 190,
+              "y": 68,
+              "w": 382,
+              "h": 26,
+              "text": "{{reel.meta_line}}",
+              "font_size": 16,
+              "bold": true,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 190,
+              "y": 95,
+              "w": 382,
+              "h": 22,
+              "text": "{{stock.code_line}}",
+              "font_size": 14,
+              "auto_fit": true,
+              "visible_if": "stock.code_line"
+            },
+            {
+              "type": "line",
+              "x1": 8,
+              "y1": 124,
+              "x2": 572,
+              "y2": 124,
+              "thickness": 2
+            },
+            {
+              "type": "barcode",
+              "symbology": "code128",
+              "x": 14,
+              "y": 134,
+              "w": 552,
+              "h": 74,
+              "value": "{{barcode.data}}",
+              "quiet_modules": 10,
+              "min_module_px": 2
+            },
+            {
+              "type": "text",
+              "x": 10,
+              "y": 210,
+              "w": 560,
+              "h": 24,
+              "text": "{{barcode.caption}}",
+              "font_size": 16,
+              "bold": true,
+              "align": "center",
+              "letter_spacing": 1,
+              "auto_fit": true
+            }
+          ]
+        }
+      },
+      "certified": false
+    },
+    {
+      "id": "30334",
+      "name": "30334 · Medium Multi-Purpose (57×32 mm)",
+      "dymo_codes": [
+        "30334",
+        "S0722540"
+      ],
+      "form_factor": "die_cut",
+      "tape_width_mm": 57.0,
+      "tape_length_mm": 32.0,
+      "dots_total": [
+        672,
+        378
+      ],
+      "dots_printable": [
+        624,
+        330
+      ],
+      "offset_r_dots": 0,
+      "feed_margin_dots": 0,
+      "print_rotation": 0,
+      "canvas_px": [
+        624,
+        330
+      ],
+      "scannability": "standard",
+      "layouts": {
+        "reel": {
+          "version": 1,
+          "background": "#FFFFFF",
+          "foreground": "#000000",
+          "elements": [
+            {
+              "type": "rect",
+              "x": 10,
+              "y": 10,
+              "w": 190,
+              "h": 140,
+              "fill": "#000000",
+              "radius": 12
+            },
+            {
+              "type": "text",
+              "x": 16,
+              "y": 18,
+              "w": 178,
+              "h": 24,
+              "text": "REEL ID",
+              "color": "#FFFFFF",
+              "font_size": 16,
+              "bold": true,
+              "align": "center"
+            },
+            {
+              "type": "text",
+              "x": 16,
+              "y": 42,
+              "w": 178,
+              "h": 98,
+              "text": "{{reel.code}}",
+              "color": "#FFFFFF",
+              "font_size": 52,
+              "bold": true,
+              "align": "center",
+              "valign": "middle",
+              "letter_spacing": 2,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 216,
+              "y": 14,
+              "w": 398,
+              "h": 68,
+              "text": "{{filament.title}}",
+              "font_size": 28,
+              "bold": true,
+              "wrap": true,
+              "max_lines": 2,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 216,
+              "y": 86,
+              "w": 398,
+              "h": 30,
+              "text": "{{reel.meta_line}}",
+              "font_size": 19,
+              "bold": true,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 216,
+              "y": 118,
+              "w": 398,
+              "h": 28,
+              "text": "{{stock.code_line}}",
+              "font_size": 17,
+              "auto_fit": true,
+              "visible_if": "stock.code_line"
+            },
+            {
+              "type": "line",
+              "x1": 10,
+              "y1": 164,
+              "x2": 614,
+              "y2": 164,
+              "thickness": 3
+            },
+            {
+              "type": "barcode",
+              "symbology": "code128",
+              "x": 16,
+              "y": 178,
+              "w": 592,
+              "h": 106,
+              "value": "{{barcode.data}}",
+              "quiet_modules": 10,
+              "min_module_px": 2
+            },
+            {
+              "type": "text",
+              "x": 10,
+              "y": 288,
+              "w": 604,
+              "h": 30,
+              "text": "{{barcode.caption}}",
+              "font_size": 19,
+              "bold": true,
+              "align": "center",
+              "letter_spacing": 2,
+              "auto_fit": true
+            }
+          ]
+        }
+      },
+      "certified": false
+    },
+    {
+      "id": "30252",
+      "name": "30252 · Address (28×89 mm)",
+      "dymo_codes": [
+        "30252",
+        "S0722370"
+      ],
+      "form_factor": "die_cut",
+      "tape_width_mm": 28.0,
+      "tape_length_mm": 89.0,
+      "dots_total": [
+        330,
+        1050
+      ],
+      "dots_printable": [
+        272,
+        996
+      ],
+      "offset_r_dots": 0,
+      "feed_margin_dots": 0,
+      "print_rotation": 90,
+      "canvas_px": [
+        996,
+        272
+      ],
+      "scannability": "standard",
+      "layouts": {
+        "reel": {
+          "version": 1,
+          "background": "#FFFFFF",
+          "foreground": "#000000",
+          "elements": [
+            {
+              "type": "rect",
+              "x": 12,
+              "y": 10,
+              "w": 224,
+              "h": 122,
+              "fill": "#000000",
+              "radius": 14
+            },
+            {
+              "type": "text",
+              "x": 20,
+              "y": 16,
+              "w": 208,
+              "h": 22,
+              "text": "REEL ID",
+              "color": "#FFFFFF",
+              "font_size": 15,
+              "bold": true,
+              "align": "center"
+            },
+            {
+              "type": "text",
+              "x": 20,
+              "y": 36,
+              "w": 208,
+              "h": 88,
+              "text": "{{reel.code}}",
+              "color": "#FFFFFF",
+              "font_size": 54,
+              "bold": true,
+              "align": "center",
+              "valign": "middle",
+              "letter_spacing": 4,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 254,
+              "y": 12,
+              "w": 728,
+              "h": 54,
+              "text": "{{filament.title}}",
+              "font_size": 32,
+              "bold": true,
+              "wrap": false,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 254,
+              "y": 68,
+              "w": 728,
+              "h": 30,
+              "text": "{{reel.meta_line}}",
+              "font_size": 21,
+              "bold": true,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 254,
+              "y": 100,
+              "w": 728,
+              "h": 28,
+              "text": "{{stock.code_line}}",
+              "font_size": 18,
+              "auto_fit": true,
+              "visible_if": "stock.code_line"
+            },
+            {
+              "type": "line",
+              "x1": 12,
+              "y1": 142,
+              "x2": 984,
+              "y2": 142,
+              "thickness": 3
+            },
+            {
+              "type": "barcode",
+              "symbology": "code128",
+              "x": 20,
+              "y": 152,
+              "w": 956,
+              "h": 84,
+              "value": "{{barcode.data}}",
+              "quiet_modules": 10,
+              "min_module_px": 2
+            },
+            {
+              "type": "text",
+              "x": 12,
+              "y": 238,
+              "w": 972,
+              "h": 26,
+              "text": "{{barcode.caption}}",
+              "font_size": 19,
+              "bold": true,
+              "align": "center",
+              "letter_spacing": 2,
+              "auto_fit": true
+            }
+          ]
+        }
+      },
+      "certified": false
+    },
+    {
+      "id": "30256",
+      "name": "30256 · Shipping (59×102 mm)",
+      "dymo_codes": [
+        "30256",
+        "S0722430"
+      ],
+      "form_factor": "die_cut",
+      "tape_width_mm": 59.0,
+      "tape_length_mm": 102.0,
+      "dots_total": [
+        672,
+        1205
+      ],
+      "dots_printable": [
+        640,
+        1130
+      ],
+      "offset_r_dots": 0,
+      "feed_margin_dots": 0,
+      "print_rotation": 90,
+      "canvas_px": [
+        1130,
+        640
+      ],
+      "scannability": "standard",
+      "layouts": {
+        "reel": {
+          "version": 1,
+          "background": "#FFFFFF",
+          "foreground": "#000000",
+          "elements": [
+            {
+              "type": "rect",
+              "x": 20,
+              "y": 20,
+              "w": 320,
+              "h": 210,
+              "fill": "#000000",
+              "radius": 20
+            },
+            {
+              "type": "text",
+              "x": 32,
+              "y": 36,
+              "w": 296,
+              "h": 34,
+              "text": "REEL ID",
+              "color": "#FFFFFF",
+              "font_size": 24,
+              "bold": true,
+              "align": "center"
+            },
+            {
+              "type": "text",
+              "x": 32,
+              "y": 72,
+              "w": 296,
+              "h": 144,
+              "text": "{{reel.code}}",
+              "color": "#FFFFFF",
+              "font_size": 86,
+              "bold": true,
+              "align": "center",
+              "valign": "middle",
+              "letter_spacing": 6,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 366,
+              "y": 24,
+              "w": 744,
+              "h": 108,
+              "text": "{{filament.title}}",
+              "font_size": 48,
+              "bold": true,
+              "wrap": true,
+              "max_lines": 2,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 366,
+              "y": 140,
+              "w": 744,
+              "h": 46,
+              "text": "{{reel.meta_line}}",
+              "font_size": 30,
+              "bold": true,
+              "auto_fit": true
+            },
+            {
+              "type": "text",
+              "x": 366,
+              "y": 190,
+              "w": 744,
+              "h": 40,
+              "text": "{{stock.code_line}}",
+              "font_size": 26,
+              "auto_fit": true,
+              "visible_if": "stock.code_line"
+            },
+            {
+              "type": "line",
+              "x1": 20,
+              "y1": 258,
+              "x2": 1110,
+              "y2": 258,
+              "thickness": 5
+            },
+            {
+              "type": "text",
+              "x": 20,
+              "y": 274,
+              "w": 1090,
+              "h": 46,
+              "text": "{{reel.location}}",
+              "font_size": 28,
+              "bold": true,
+              "auto_fit": true,
+              "visible_if": "reel.location"
+            },
+            {
+              "type": "barcode",
+              "symbology": "code128",
+              "x": 30,
+              "y": 336,
+              "w": 1070,
+              "h": 226,
+              "value": "{{barcode.data}}",
+              "quiet_modules": 10,
+              "min_module_px": 3
+            },
+            {
+              "type": "text",
+              "x": 20,
+              "y": 572,
+              "w": 1090,
+              "h": 48,
+              "text": "{{barcode.caption}}",
+              "font_size": 30,
+              "bold": true,
+              "align": "center",
+              "letter_spacing": 4,
+              "auto_fit": true
+            }
+          ]
+        }
+      },
+      "certified": false
+    }
+  ]
+}

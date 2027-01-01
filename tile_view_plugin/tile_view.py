@@ -21,6 +21,9 @@ from .scope import (
     PUSHALL_MINUTES,
     READER_ALLOW_DEREGISTER,
     READER_ALLOW_FACTORY_RESET,
+    BLOCK_NATIVE_REEL_STOCK_EDITS,
+    LABEL_SCAN_VERIFY_SINGLE,
+    LABEL_SCAN_VERIFY_BATCH,
     REMINDER_HOURS,
     RETENTION_DAYS,
     RETIRE_PERCENT,
@@ -98,7 +101,7 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
     TITLE = "Part Tile View"
     AUTHOR = "Integral Media Inc."
     DESCRIPTION = "A dedicated gallery view with scalable part images, plus a filament inventory dashboard."
-    VERSION = "2.8.3"
+    VERSION = "2.27.0"
 
     SETTINGS = {
         OPENED_LOCATION: {
@@ -218,6 +221,24 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             "default": False,
             "validator": bool,
         },
+        BLOCK_NATIVE_REEL_STOCK_EDITS: {
+            "name": "Block native stock edits on active reels",
+            "description": "Prevent stocktake, add, and remove adjustments on active-reel stock items outside Filament Dashboard or Pi Reader.",
+            "default": True,
+            "validator": bool,
+        },
+        LABEL_SCAN_VERIFY_SINGLE: {
+            "name": "Require Scan-to-Verify for single labels",
+            "description": "Require scanning the displayed single-reel barcode on Pi Reader before printing.",
+            "default": True,
+            "validator": bool,
+        },
+        LABEL_SCAN_VERIFY_BATCH: {
+            "name": "Require Scan-to-Verify for batch labels",
+            "description": "Require scanning barcodes on Pi Reader before printing batch reel labels.",
+            "default": False,
+            "validator": bool,
+        },
     }
 
     def __init__(self, *args, **kwargs):
@@ -243,8 +264,23 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/locations/", self.filament_view("locations"), name="filament-locations"),
             path("filament/reels/open/", self.filament_view("open"), name="filament-open"),
             path("filament/reels/register/", self.filament_view("register"), name="filament-register"),
+            path("filament/reels/batch-register-sealed/", self.filament_view("batch-register-sealed"), name="filament-batch-register-sealed"),
+            path("filament/reels/unlinked-rfid/", self.filament_view("unlinked-rfid"), name="filament-unlinked-rfid"),
             path("filament/reels/choices/", self.filament_view("reel-choices"), name="filament-reel-choices"),
             path("filament/reel-inventory/", self.filament_view("reel-inventory"), name="filament-reel-inventory"),
+            path("filament/inventory/locations/", self.filament_view("inventory-locations"), name="filament-inventory-locations"),
+            path("filament/inventory/items/", self.filament_view("inventory-items"), name="filament-inventory-items"),
+            path("filament/inventory/count/", self.filament_view("inventory-count"), name="filament-inventory-count"),
+            path("filament/inventory/move/", self.filament_view("inventory-move"), name="filament-inventory-move"),
+            path("filament/inventory/resolve-barcode/", self.filament_view("inventory-resolve-barcode"), name="filament-inventory-resolve-barcode"),
+            path("filament/labels/bundle/", self.filament_view("labels-bundle"), name="filament-labels-bundle"),
+            path("filament/labels/render/", self.filament_view("labels-render"), name="filament-labels-render"),
+            path("filament/labels/print/", self.filament_view("labels-print"), name="filament-labels-print"),
+            path("filament/labels/jobs/<int:pk>/", self.filament_view("labels-job-status"), name="filament-labels-job-status"),
+            path("filament/settings/label-printers/", self.filament_view("label-printers"), name="filament-label-printers"),
+            path("filament/settings/label-printers/<int:pk>/delete/", self.filament_view("label-printer-delete"), name="filament-label-printer-delete"),
+            path("filament/settings/label-layouts/", self.filament_view("label-layout-save"), name="filament-label-layout-save"),
+            path("filament/settings/label-layouts/reset/", self.filament_view("label-layout-reset"), name="filament-label-layout-reset"),
             path("filament/shelving/", self.filament_view("shelving"), name="filament-shelving"),
             path("filament/shelving/shelve/", self.filament_view("shelve"), name="filament-shelve"),
             path("filament/shelving/shelves/", self.filament_view("shelf-create"), name="filament-shelf-create"),
@@ -300,6 +336,13 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/collector/reader/locations/", self.filament_view("collector-reader-locations"), name="filament-collector-reader-locations"),
             path("filament/collector/reader/reels/open/", self.filament_view("collector-reader-open-stock"), name="filament-collector-reader-open-stock"),
             path("filament/collector/reader/reels/register/", self.filament_view("collector-reader-register-sealed"), name="filament-collector-reader-register-sealed"),
+            path("filament/collector/reader/reels/batch-register-sealed/", self.filament_view("collector-reader-batch-register-sealed"), name="filament-collector-reader-batch-register-sealed"),
+            path("filament/collector/reader/reels/unlinked-rfid/", self.filament_view("collector-reader-unlinked-rfid"), name="filament-collector-reader-unlinked-rfid"),
+            path("filament/collector/reader/inventory/locations/", self.filament_view("collector-reader-inventory-locations"), name="filament-collector-reader-inventory-locations"),
+            path("filament/collector/reader/inventory/items/", self.filament_view("collector-reader-inventory-items"), name="filament-collector-reader-inventory-items"),
+            path("filament/collector/reader/inventory/count/", self.filament_view("collector-reader-inventory-count"), name="filament-collector-reader-inventory-count"),
+            path("filament/collector/reader/inventory/move/", self.filament_view("collector-reader-inventory-move"), name="filament-collector-reader-inventory-move"),
+            path("filament/collector/reader/inventory/resolve-barcode/", self.filament_view("collector-reader-inventory-resolve-barcode"), name="filament-collector-reader-inventory-resolve-barcode"),
             path("filament/collector/reader/reels/<str:code>/remaining/", self.filament_view("collector-reader-remaining"), name="filament-collector-reader-remaining"),
             path("filament/collector/reader/reels/<str:code>/retire/", self.filament_view("collector-reader-retire"), name="filament-collector-reader-retire"),
             path("filament/collector/reader/reels/<str:code>/unretire/", self.filament_view("collector-reader-unretire"), name="filament-collector-reader-unretire"),

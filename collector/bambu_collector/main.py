@@ -14,6 +14,7 @@ from . import __version__
 from .api import ApiError, InvenTree
 from .discovery import Discovery
 from .keys import CollectorKey
+from .label_store import LabelStore, execute_print_job
 from .outbox import Outbox
 from .printer import PrinterLink
 from .reader_api import EventHub, serve_reader_api
@@ -51,6 +52,7 @@ class Collector:
                              verify=os.environ.get("INVENTREE_VERIFY_TLS", "true").lower() != "false")
         self.outbox = Outbox(os.path.join(data, "outbox.sqlite"))
         self.readers = ReaderRegistry(os.path.join(data, "readers.sqlite"))
+        self.label_store = LabelStore(os.path.join(data, "labels.sqlite"))
         self.event_hub = EventHub()
         self.links = {}
         self.etag = None
@@ -123,6 +125,11 @@ class Collector:
         self.pushall_seconds = max(5, int(config.get("pushall_minutes") or 15)) * 60
         self.reader_allow_factory_reset = bool(config.get("reader_allow_factory_reset", False))
         self.reader_allow_deregister = bool(config.get("reader_allow_deregister", False))
+        if isinstance(config.get("labels"), dict):
+            changed, new_ver = self.label_store.update_bundle(config["labels"])
+            if changed:
+                log.info("Label bundle synced (version %s)", new_ver)
+                self.event_hub.publish("labels_updated", {"layout_version": new_ver})
         self.set_discovery(bool(config.get("discovery")))
         wanted = {item["serial"]: item for item in config.get("printers", [])}
         if status != "approved":
@@ -289,6 +296,15 @@ class Collector:
                     link.reconnect()
                 log.info("Requested reconnect for %d printer link(s) via InvenTree", len(links))
                 return {"id": cmd_id, "status": "done", "result": {"reconnected": len(links)}}
+            if kind == "label_print":
+                job = execute_print_job(self.label_store, payload, source="dashboard")
+                status = "failed" if job["status"] == "failed" else "done"
+                return {
+                    "id": cmd_id,
+                    "status": status,
+                    "result": job,
+                    "error": job["detail"] if status == "failed" else "",
+                }
             raise ValueError(f"Unknown command '{kind}'.")
         except Exception as error:
             log.warning("Collector command %s (%s) failed: %s", cmd_id, kind, error)

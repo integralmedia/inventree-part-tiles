@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inventree-part-tiles"
-version = "2.26.1"
+version = "2.27.0"
 description = "InvenTree plugin: large-tile gallery view for part categories"
 readme = "README.md"
 authors = [{ name = "Integral Media Inc." }]
@@ -20,10 +20,10 @@ Homepage = "https://github.com/integralmedia/inventree-part-tiles"
 
 [tool.setuptools]
 include-package-data = true
-packages = ["tile_view_plugin", "tile_view_plugin.migrations"]
+packages = ["tile_view_plugin", "tile_view_plugin.migrations", "tile_view_plugin.labels"]
 
 [tool.setuptools.package-data]
-tile_view_plugin = ["templates/**/*", "static/**/*"]
+tile_view_plugin = ["templates/**/*", "static/**/*", "labels/profiles/*.json"]
 
 [project.entry-points."inventree_plugins"]
 PartTilePlugin = "tile_view_plugin.tile_view:PartTilePlugin"

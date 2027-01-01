@@ -73,11 +73,23 @@ class DashboardPreferencesSerializer(serializers.Serializer):
     ordering = serializers.ChoiceField(choices=DASHBOARD_ORDERINGS)
     includeOnOrder = serializers.BooleanField()
     period = serializers.ChoiceField(choices=DASHBOARD_PERIODS, required=False)
+    labelPrintDefaults = serializers.DictField(
+        child=serializers.IntegerField(min_value=1, max_value=99),
+        required=False,
+    )
 
     validate_filters = TilePreferencesSerializer.validate_filters
 
     def validate_categoryFilters(self, value):
         return list(dict.fromkeys(value))
+
+    def validate_labelPrintDefaults(self, value):
+        clean = {}
+        for key, qty in (value or {}).items():
+            k = str(key or "").strip()[:128]
+            if k:
+                clean[k] = max(1, min(99, int(qty)))
+        return clean
 
 
 class DashboardPreferencesView(APIView):
@@ -95,6 +107,37 @@ class DashboardPreferencesView(APIView):
         serializer.is_valid(raise_exception=True)
         with transaction.atomic():
             profile = UserProfile.objects.select_for_update().get(user=request.user)
-            profile.set_metadata(DASHBOARD_PREFERENCES_KEY, serializer.validated_data, commit=False)
+            existing = profile.get_metadata(DASHBOARD_PREFERENCES_KEY, {}) or {}
+            merged = dict(serializer.validated_data)
+            if "labelPrintDefaults" not in merged and isinstance(existing.get("labelPrintDefaults"), dict):
+                merged["labelPrintDefaults"] = existing["labelPrintDefaults"]
+            profile.set_metadata(DASHBOARD_PREFERENCES_KEY, merged, commit=False)
             profile.save(update_fields=["metadata"])
-        return Response(serializer.data)
+        return Response(merged)
+
+    def patch(self, request):
+        raw_defaults = request.data.get("labelPrintDefaults")
+        if not isinstance(raw_defaults, dict):
+            raise serializers.ValidationError({"labelPrintDefaults": "Send an object mapping context keys to quantities (1-99)."})
+        with transaction.atomic():
+            profile = UserProfile.objects.select_for_update().get(user=request.user)
+            existing = dict(profile.get_metadata(DASHBOARD_PREFERENCES_KEY, {}) or {})
+            current_defaults = dict(existing.get("labelPrintDefaults") or {})
+            for key, qty in raw_defaults.items():
+                k = str(key or "").strip()[:128]
+                if not k:
+                    continue
+                if qty is None:
+                    current_defaults.pop(k, None)
+                else:
+                    try:
+                        q_int = int(qty)
+                    except (TypeError, ValueError):
+                        raise serializers.ValidationError({"labelPrintDefaults": f"Quantity for '{k}' must be an integer 1-99."})
+                    if not (1 <= q_int <= 99):
+                        raise serializers.ValidationError({"labelPrintDefaults": f"Quantity for '{k}' must be between 1 and 99."})
+                    current_defaults[k] = q_int
+            existing["labelPrintDefaults"] = current_defaults
+            profile.set_metadata(DASHBOARD_PREFERENCES_KEY, existing, commit=False)
+            profile.save(update_fields=["metadata"])
+        return Response(existing)

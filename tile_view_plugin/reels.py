@@ -355,14 +355,15 @@ def open_reel(scope, user, *, stock_item, location, expected_quantity, confirm_s
 
     before = item_snapshot(item)
     notes = "Opened filament reel"
-    if amount < item.quantity:
-        opened = item.splitStock(amount, destination, user, notes=notes)
-        if opened is None:
-            raise ReelConflict("InvenTree could not split this stock item.")
-    else:
-        if not item.move(destination, notes, user):
-            raise ReelConflict("InvenTree could not move this stock item.")
-        opened = item
+    with plugin_operation():
+        if amount < item.quantity:
+            opened = item.splitStock(amount, destination, user, notes=notes)
+            if opened is None:
+                raise ReelConflict("InvenTree could not split this stock item.")
+        else:
+            if not item.move(destination, notes, user):
+                raise ReelConflict("InvenTree could not move this stock item.")
+            opened = item
     opened = lock_item(opened.pk)
     if opened is None or opened.location_id != destination.pk or opened.quantity != amount:
         raise ReelConflict("The opened stock did not match the request. Nothing was changed.")
@@ -427,14 +428,15 @@ def register_reels(scope, user, *, stock_item, expected_quantity, confirm_single
     created = []
     for index, package in enumerate(packages):
         whole = takes_all and index == len(packages) - 1
-        if whole:
-            if destination.pk != item.location_id and not item.move(destination, "Filament reel ID assigned", user):
-                raise ReelConflict("InvenTree could not move this stock item.")
-            target = item
-        else:
-            target = item.splitStock(amount, destination, user, notes="Split one package off for a filament reel ID")
-            if target is None:
-                raise ReelConflict("InvenTree could not split this stock item.")
+        with plugin_operation():
+            if whole:
+                if destination.pk != item.location_id and not item.move(destination, "Filament reel ID assigned", user):
+                    raise ReelConflict("InvenTree could not move this stock item.")
+                target = item
+            else:
+                target = item.splitStock(amount, destination, user, notes="Split one package off for a filament reel ID")
+                if target is None:
+                    raise ReelConflict("InvenTree could not split this stock item.")
         target = lock_item(target.pk)
         if target is None or target.location_id != destination.pk or target.quantity != amount:
             raise ReelConflict("The split stock did not match the request. Nothing was changed.")
@@ -569,6 +571,58 @@ def register_reel(scope, user, *, stock_item, expected_quantity, confirm_single,
         scope, user, stock_item=stock_item, expected_quantity=expected_quantity, confirm_single=confirm_single,
         packages=[{"code": code, "remaining": remaining}], quantity=quantity, location=location, source=source,
     )[0]
+
+
+@transaction.atomic
+def batch_register_sealed(scope, user, *, batches, source="dashboard"):
+    """Create sealed reel IDs across one or more unopened stock entries atomically.
+
+    Each entry in ``batches`` is ``{"stock_item": pk, "expected_quantity": qty, "count": n,
+    "quantity": optional_per_reel, "location": optional_loc_pk}``. Allows creating fewer
+    IDs than the total unlabelled quantity so sealed stock can be tagged in waves.
+    """
+    if not isinstance(batches, list) or not batches:
+        raise ValidationError({"batches": "Select at least one sealed stock entry."})
+    total_requested = 0
+    active_batches = []
+    for idx, entry in enumerate(batches):
+        if not isinstance(entry, dict):
+            raise ValidationError({"batches": f"Entry {idx + 1} must be an object."})
+        raw_count = entry.get("count", 0)
+        try:
+            count = int(raw_count)
+        except (TypeError, ValueError):
+            raise ValidationError({"batches": f"Entry {idx + 1} count must be a whole number."})
+        if count < 0:
+            raise ValidationError({"batches": f"Entry {idx + 1} count cannot be negative."})
+        if count == 0:
+            continue
+        total_requested += count
+        if total_requested > 100:
+            raise ValidationError({"batches": "Generate at most 100 sealed reel IDs per batch."})
+        active_batches.append((entry, count))
+    if not active_batches:
+        raise ValidationError({"batches": "Enter a count of at least 1 for at least one stock entry."})
+
+    created = []
+    for entry, count in active_batches:
+        stock_pk = entry.get("stock_item")
+        if stock_pk in (None, ""):
+            raise ValidationError({"batches": "Each batch entry must include stock_item."})
+        loc_pk = entry.get("location")
+        reels_made = register_reels(
+            scope, user,
+            stock_item=int(stock_pk),
+            expected_quantity=entry.get("expected_quantity"),
+            confirm_single=True,
+            packages=[{} for _ in range(count)],
+            quantity=entry.get("quantity"),
+            location=int(loc_pk) if loc_pk not in (None, "") else None,
+            source=source,
+            sealed=True,
+        )
+        created.extend(reels_made)
+    return created
 
 
 SPLITTABLE_PROBLEMS = {"multiple", "quantity_changed"}
@@ -736,8 +790,9 @@ def retire_reel(scope, user, *, code, reason, expected_quantity, expected_locati
     quantity = item.quantity
     item_pk, location_pk = item.pk, item.location_id
     label = ReelRetirement.Reason(reason).label
-    if not item.take_stock(quantity, user, notes=f"Filament reel {reel.code} retired: {label}"):
-        raise ReelConflict("InvenTree did not remove the stock. Nothing was recorded.")
+    with plugin_operation():
+        if not item.take_stock(quantity, user, notes=f"Filament reel {reel.code} retired: {label}"):
+            raise ReelConflict("InvenTree did not remove the stock. Nothing was recorded.")
     live = StockItem.objects.filter(pk=item_pk).first()
     if live is not None and live.quantity != 0:
         raise ReelConflict("InvenTree did not remove the full quantity. Nothing was recorded.")
@@ -937,8 +992,9 @@ def reverse_retirement(scope, user, *, retirement, reason, location=None, source
                         raise ReelConflict("InvenTree did not move the stock to the chosen location.")
         elif item.location_id is None:
             raise ReelConflict("The original stock item has no location. Choose a shelf or storage location.")
-        if not item.add_stock(record.quantity, user, notes=notes):
-            raise ReelConflict("InvenTree did not restore the stock.")
+        with plugin_operation():
+            if not item.add_stock(record.quantity, user, notes=notes):
+                raise ReelConflict("InvenTree did not restore the stock.")
         replacement = False
     else:
         part = Part.objects.filter(pk=record.part_pk).first()

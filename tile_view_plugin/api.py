@@ -11,7 +11,7 @@ from part.models import Part
 from stock.models import StockItem
 from users.permissions import check_user_permission
 
-from . import dashboard, locations, printers, reels
+from . import dashboard, inventory, labels_config, locations, printers, reels
 from .scope import FilamentScope
 
 
@@ -757,6 +757,178 @@ class ReaderCreateView(SettingsAdminView):
         )
 
 
+class BatchRegisterSealedView(FilamentChangeView):
+    def post(self, request):
+        scope = self.scope()
+        created = reels.batch_register_sealed(scope, request.user, batches=request.data.get("batches"), source="dashboard")
+        return Response({"reels": [dashboard.reel_payload(reel, scope) for reel in created], "count": len(created)}, status=201)
+
+
+class UnlinkedRfidReelsView(FilamentView):
+    def get(self, request):
+        self.check_view(request)
+        return Response(inventory.unlinked_rfid_reels(self.scope(), request.query_params))
+
+
+class InventoryLocationsView(FilamentView):
+    def get(self, request):
+        self.check_view(request)
+        return Response(inventory.inventory_locations(self.scope()))
+
+
+class InventoryItemsView(FilamentView):
+    def get(self, request):
+        self.check_view(request)
+        return Response(inventory.inventory_items(self.scope(), request.query_params))
+
+
+class InventoryCountView(FilamentChangeView):
+    def post(self, request):
+        d = request.data
+        return Response(inventory.count_stock(
+            self.scope(), request.user,
+            stock_item=int_value(d, "stock_item", required=False),
+            reel_code=d.get("reel_code"),
+            counted_quantity=d.get("counted_quantity"),
+            expected_quantity=d.get("expected_quantity"),
+            resolution=d.get("resolution"),
+            split_keep=d.get("split_keep"),
+            remaining=d.get("remaining"),
+            retire_reason=d.get("retire_reason") or "consumed",
+            note=d.get("note") or "",
+            source="dashboard",
+        ))
+
+
+class InventoryMoveView(FilamentChangeView):
+    def post(self, request):
+        d = request.data
+        return Response(inventory.move_inventory(
+            self.scope(), request.user,
+            reel_codes=d.get("reels") or (),
+            stock_items=id_list(d, "stock_items"),
+            location=int_value(d, "location"),
+            transition=d.get("transition"),
+            reason=d.get("reason") or "",
+            source="dashboard",
+        ))
+
+
+class InventoryResolveBarcodeView(FilamentView):
+    http_method_names = ["post", "options"]
+
+    def post(self, request):
+        self.check_view(request)
+        return Response(inventory.resolve_barcode(self.scope(), request.data.get("barcode") or ""))
+
+
+class LabelsBundleView(FilamentView):
+    def get(self, request):
+        self.check_view(request)
+        return Response(labels_config.build_label_bundle(self.plugin))
+
+
+class LabelsRenderView(FilamentView):
+    http_method_names = ["post", "options"]
+
+    def post(self, request):
+        self.check_view(request)
+        return Response(labels_config.render_preview(self.plugin, self.scope(), request.data))
+
+
+class LabelsPrintView(FilamentChangeView):
+    def post(self, request):
+        return Response(labels_config.queue_dashboard_print(self.plugin, self.scope(), request.user, request.data), status=202)
+
+
+class LabelsJobStatusView(FilamentView):
+    def get(self, request, pk):
+        self.check_view(request)
+        return Response(labels_config.get_print_job_status(pk))
+
+
+class LabelPrintersView(SettingsAdminView):
+    http_method_names = ["get", "post", "options"]
+
+    def get(self, request):
+        return Response(labels_config.build_label_bundle(self.plugin))
+
+    def post(self, request):
+        bundle = labels_config.save_label_printer(self.plugin, request.user, request.data)
+        return Response(bundle)
+
+
+class LabelPrinterDeleteView(SettingsAdminView):
+    def post(self, request, pk):
+        return Response(labels_config.delete_label_printer(self.plugin, pk))
+
+
+class LabelLayoutSaveView(SettingsAdminView):
+    def post(self, request):
+        return Response(labels_config.save_label_layout(self.plugin, request.user, request.data))
+
+
+class LabelLayoutResetView(SettingsAdminView):
+    def post(self, request):
+        return Response(labels_config.reset_label_layout(self.plugin, request.data))
+
+
+class CollectorReaderBatchRegisterSealedView(CollectorView):
+    def post(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_batch_register_sealed(self.plugin, request.user, request.data), status=201)
+
+
+class CollectorReaderUnlinkedRfidView(CollectorView):
+    def get(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_unlinked_rfid_reels(self.plugin, request.query_params))
+
+
+class CollectorReaderInventoryLocationsView(CollectorView):
+    def get(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_inventory_locations(self.plugin))
+
+
+class CollectorReaderInventoryItemsView(CollectorView):
+    def get(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_inventory_items(self.plugin, request.query_params))
+
+
+class CollectorReaderInventoryCountView(CollectorView):
+    def post(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_inventory_count(self.plugin, request.user, request.data))
+
+
+class CollectorReaderInventoryMoveView(CollectorView):
+    def post(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_inventory_move(self.plugin, request.user, request.data))
+
+
+class CollectorReaderInventoryResolveBarcodeView(CollectorView):
+    def post(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_inventory_resolve_barcode(self.plugin, request.data))
+
+
 VIEWS = {
     "summary": SummaryView,
     "group": GroupView,
@@ -766,6 +938,21 @@ VIEWS = {
     "locations": LocationsView,
     "open": OpenView,
     "register": RegisterView,
+    "batch-register-sealed": BatchRegisterSealedView,
+    "unlinked-rfid": UnlinkedRfidReelsView,
+    "inventory-locations": InventoryLocationsView,
+    "inventory-items": InventoryItemsView,
+    "inventory-count": InventoryCountView,
+    "inventory-move": InventoryMoveView,
+    "inventory-resolve-barcode": InventoryResolveBarcodeView,
+    "labels-bundle": LabelsBundleView,
+    "labels-render": LabelsRenderView,
+    "labels-print": LabelsPrintView,
+    "labels-job-status": LabelsJobStatusView,
+    "label-printers": LabelPrintersView,
+    "label-printer-delete": LabelPrinterDeleteView,
+    "label-layout-save": LabelLayoutSaveView,
+    "label-layout-reset": LabelLayoutResetView,
     "split": SplitView,
     "one-package": OnePackageView,
     "accept-quantity": AcceptQuantityView,
@@ -835,5 +1022,12 @@ VIEWS = {
     "collector-reader-open-and-link-tag": CollectorReaderOpenAndLinkTagView,
     "collector-reader-open-stock": CollectorReaderOpenStockView,
     "collector-reader-register-sealed": CollectorReaderRegisterSealedView,
+    "collector-reader-batch-register-sealed": CollectorReaderBatchRegisterSealedView,
+    "collector-reader-unlinked-rfid": CollectorReaderUnlinkedRfidView,
+    "collector-reader-inventory-locations": CollectorReaderInventoryLocationsView,
+    "collector-reader-inventory-items": CollectorReaderInventoryItemsView,
+    "collector-reader-inventory-count": CollectorReaderInventoryCountView,
+    "collector-reader-inventory-move": CollectorReaderInventoryMoveView,
+    "collector-reader-inventory-resolve-barcode": CollectorReaderInventoryResolveBarcodeView,
     "collector-reader-thumbnail": CollectorReaderThumbnailView,
 }

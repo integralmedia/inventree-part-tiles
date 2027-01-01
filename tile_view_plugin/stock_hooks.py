@@ -215,11 +215,82 @@ def _wrap_move(original):
     return move
 
 
+def _block_native_edits_enabled():
+    """Whether native stocktake/add_stock/take_stock edits on active reels are blocked."""
+    from .locations import active_plugin
+    from .scope import BLOCK_NATIVE_REEL_STOCK_EDITS
+
+    plugin = active_plugin()
+    if plugin is None:
+        return True
+    try:
+        return bool(plugin.get_setting(BLOCK_NATIVE_REEL_STOCK_EDITS))
+    except Exception:
+        return True
+
+
+def _wrap_delete(original):
+    @functools.wraps(original)
+    def delete(self, *args, **kwargs):
+        if not _operation_flag().get() and _ready() and self.pk:
+            reel = _active_reels([self.pk]).first()
+            if reel is not None:
+                raise ValidationError(
+                    f"This stock item carries active filament reel ID {reel.code}. "
+                    "Retire, void, or relink it in the Filament Dashboard before deleting this stock item."
+                )
+        return original(self, *args, **kwargs)
+
+    return delete
+
+
+def _wrap_save(original):
+    @functools.wraps(original)
+    def save(self, *args, **kwargs):
+        if not _operation_flag().get() and _ready() and self.pk and not self._state.adding:
+            reel = _active_reels([self.pk]).first()
+            if reel is not None and self.part_id and self.part_id != reel.part_pk:
+                raise ValidationError(
+                    f"This stock item carries active filament reel ID {reel.code} and cannot be reassigned "
+                    "to a different part. Void or relink the reel in the Filament Dashboard first."
+                )
+        return original(self, *args, **kwargs)
+
+    return save
+
+
+def _wrap_qty_edit(original):
+    @functools.wraps(original)
+    def wrapper(self, *args, **kwargs):
+        if not _operation_flag().get() and _ready() and self.pk and _block_native_edits_enabled():
+            reel = _active_reels([self.pk]).first()
+            if reel is not None:
+                raise ValidationError(
+                    f"This stock item carries active filament reel ID {reel.code}. "
+                    "Count, adjust, or retire it in the Filament Dashboard or Pi Reader "
+                    "(or turn off 'Block native stock edits on active reels' in Filament Settings)."
+                )
+        return original(self, *args, **kwargs)
+
+    return wrapper
+
+
 def install():
     """Wrap the StockItem methods with this module's hooks. Safe to call repeatedly."""
     from stock.models import StockItem
 
-    for name, wrap in (("can_merge", _wrap_can_merge), ("merge_stock_items", _wrap_merge), ("splitStock", _wrap_split), ("move", _wrap_move)):
+    hooks = (
+        ("can_merge", _wrap_can_merge),
+        ("merge_stock_items", _wrap_merge),
+        ("splitStock", _wrap_split),
+        ("move", _wrap_move),
+        ("delete", _wrap_delete),
+        ("save", _wrap_save),
+        ("stocktake", _wrap_qty_edit),
+        ("add_stock", _wrap_qty_edit),
+        ("take_stock", _wrap_qty_edit),
+    )
+    for name, wrap in hooks:
         current = getattr(StockItem, name, None)
         if current is None:
             logger.warning("tileview: StockItem.%s not found; reel IDs are not protected for this operation", name)
