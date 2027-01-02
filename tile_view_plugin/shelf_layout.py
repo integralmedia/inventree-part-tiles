@@ -483,6 +483,20 @@ def _make_placement(
     }
 
 
+def _sort_flat_queue_for_stability(
+    queue: list[tuple[dict[str, Any], str]],
+    spool_box_in: tuple[float, float, float],
+    refill_box_in: tuple[float, float, float],
+) -> list[tuple[dict[str, Any], str]]:
+    """Order flat-stack candidates larger footprint first (Spools below Refills) while preserving Material -> Rainbow order."""
+    def _size_key(entry: tuple[dict[str, Any], str]) -> tuple[float, float]:
+        unit = entry[0]
+        b_len, b_h, _b_thick = _box_dims_for_kind(unit["kind"], spool_box_in, refill_box_in)
+        return (-round(b_len * b_h, 4), -round(max(b_len, b_h), 4))
+
+    return sorted(queue, key=_size_key)
+
+
 def _find_flat_top_slot(
     placed: list[dict[str, Any]],
     fw: float,
@@ -492,12 +506,20 @@ def _find_flat_top_slot(
     max_y: float,
     max_z: float,
 ) -> tuple[float, float, float] | None:
-    """Find the leftmost, frontmost, lowest supported slot on top of placed on-edge boxes."""
+    """Find the leftmost, frontmost, lowest STABLE slot fully supported by level boxes below.
+
+    Physical stability invariants:
+      1. Level support plane: only boxes flush at base_z (within 0.05") count as support.
+      2. Full footprint support: 100% of the box footprint (and all 4 corners) must rest
+         on level supporting boxes — zero cantilevering or overhanging shorter neighbors.
+      3. Larger boxes always below smaller ones: when stacking on top of flat boxes, the
+         upper box's width and depth must not exceed any supporting flat box beneath it.
+    """
     if max_x + _EPS < fw or max_y + _EPS < fd:
         return None
 
-    # Candidate x and y coordinates: 0.0 plus right/back edges of existing flat_top boxes
-    # and clean multiples of fw/fd so stacked boxes stay neatly aligned.
+    # Candidate x and y coordinates: 0.0, multiples of fw/fd, and edges of placed boxes
+    # so boxes align cleanly onto contiguous runs of upright spines or lower flat boxes.
     cand_xs: set[float] = {0.0}
     cand_ys: set[float] = {0.0}
 
@@ -511,15 +533,17 @@ def _find_flat_top_slot(
         y_step += fd
 
     for p in placed:
-        if p["orientation"] == "flat_top":
-            rx = _r3(p["x"] + p["w"])
-            if rx + fw <= max_x + _EPS:
-                cand_xs.add(rx)
-            ry = _r3(p["y"] + p["d"])
-            if ry + fd <= max_y + _EPS:
-                cand_ys.add(ry)
+        for cx in (p["x"], p["x"] + p["w"], p["x"] + p["w"] - fw):
+            cx_r = _r3(cx)
+            if -_EPS <= cx_r and cx_r + fw <= max_x + _EPS:
+                cand_xs.add(max(0.0, cx_r))
+        for cy in (p["y"], p["y"] + p["d"], p["y"] + p["d"] - fd):
+            cy_r = _r3(cy)
+            if -_EPS <= cy_r and cy_r + fd <= max_y + _EPS:
+                cand_ys.add(max(0.0, cy_r))
 
     footprint_area = fw * fd
+    corner_eps = min(0.02, fw * 0.1, fd * 0.1)
     best: tuple[float, float, float] | None = None
 
     for tx in sorted(cand_xs):
@@ -530,25 +554,57 @@ def _find_flat_top_slot(
                 continue
             # Find highest top surface overlapping this footprint
             base_z = 0.0
-            support_area = 0.0
-            overlaps: list[tuple[float, float]] = []
+            overlaps: list[tuple[dict[str, Any], float, float]] = []
             for p in placed:
                 area = _overlap_area_2d(tx, ty, tx + fw, ty + fd, p["x"], p["y"], p["x"] + p["w"], p["y"] + p["d"])
                 if area > 0.0:
                     top_z = p["z"] + p["h"]
                     if top_z > base_z:
                         base_z = top_z
-                    overlaps.append((top_z, area))
+                    overlaps.append((p, top_z, area))
             if base_z <= _EPS:
                 continue
             if base_z + fh > max_z + _EPS:
                 continue
-            # Require at least 50% footprint support at or near base_z (within 1.5" tolerance for spool/refill height delta)
-            for top_z, area in overlaps:
-                if base_z - top_z <= 1.5 + _EPS:
-                    support_area += area
-            if support_area < footprint_area * 0.50 - _EPS:
+
+            # Only boxes flush with base_z (within 0.05") provide real level support
+            level_supports = [
+                (p, area) for p, top_z, area in overlaps
+                if abs(base_z - top_z) <= 0.05 + _EPS
+            ]
+            if not level_supports:
                 continue
+
+            # Invariant 1: 100% full footprint support (no overhanging edges or gaps)
+            support_area = sum(area for _p, area in level_supports)
+            if support_area < footprint_area - 0.01 - _EPS:
+                continue
+
+            # Invariant 2: All 4 corners must sit solidly inside level supporting boxes
+            corners = (
+                (tx + corner_eps, ty + corner_eps),
+                (tx + fw - corner_eps, ty + corner_eps),
+                (tx + corner_eps, ty + fd - corner_eps),
+                (tx + fw - corner_eps, ty + fd - corner_eps),
+            )
+            if not all(
+                any(
+                    p["x"] - _EPS <= cx <= p["x"] + p["w"] + _EPS
+                    and p["y"] - _EPS <= cy <= p["y"] + p["d"] + _EPS
+                    for p, _a in level_supports
+                )
+                for cx, cy in corners
+            ):
+                continue
+
+            # Invariant 3: Larger boxes must always be below smaller ones (never stack a wider/deeper box atop a smaller flat box)
+            if any(
+                p["orientation"] in ("flat_top", "flat_stack", "flat")
+                and (fw > p["w"] + _EPS or fd > p["d"] + _EPS)
+                for p, _a in level_supports
+            ):
+                continue
+
             # Verify no 3D intersection with any existing box
             if any(_boxes_intersect_3d(tx, ty, base_z, fw, fd, fh, p) for p in placed):
                 continue
@@ -741,14 +797,15 @@ def compute_shelf_layout(
     overflow_col_count = 0
 
     if orientation_mode == "flat":
-        # Everything goes straight to dedicated flat stacks, preserving Material -> Rainbow order
+        # Everything goes straight to dedicated flat stacks: larger footprints (Spools) below smaller (Refills)
         for grp in sorted_groups:
             for u in grp["units"]:
                 flat_queue.append((u, "flat_mode"))
             sections_by_mat.setdefault(grp["type"], []).append(_build_section_column(grp, col_index, False))
             col_index += 1
+        ordered_flat = _sort_flat_queue_for_stability(flat_queue, spool_dims, refill_dims)
         flat_placed, flat_unplaced, final_x, col_index = _pack_dedicated_flat_stacks(
-            flat_queue,
+            ordered_flat,
             x_start=0.0,
             max_x=eff_width,
             max_y=eff_depth,
@@ -836,13 +893,15 @@ def compute_shelf_layout(
                             else:
                                 unplaced_overflow.append({**u, "overflow_reason": "width_exceeded"})
 
-        # Pass 2 (auto / mixed): Top-of-spines first, then dedicated flat-stack columns in remaining width
+        # Pass 2 (auto / mixed): Top-of-spines first (larger boxes below smaller, 100% level support),
+        # then dedicated flat-stack columns in remaining width
         if flat_queue and orientation_mode in ("auto", "mixed"):
+            ordered_flat = _sort_flat_queue_for_stability(flat_queue, spool_dims, refill_dims)
             on_edge_width = cursor_x
             remaining_after_top: list[tuple[dict[str, Any], str]] = []
             max_top_x = min(on_edge_width, eff_width) if eff_width is not None else on_edge_width
 
-            for u, reason in flat_queue:
+            for u, reason in ordered_flat:
                 b_len, b_h, b_thick = _box_dims_for_kind(u["kind"], spool_dims, refill_dims)
                 fw, fd, fh = b_len, b_h, b_thick
                 slot = _find_flat_top_slot(placements, fw, fd, fh, max_top_x, eff_depth, eff_height)
@@ -1101,6 +1160,7 @@ def layout_payload_hash(layout_result: dict[str, Any]) -> str:
     dims = layout_result.get("dimensions") or {}
     fit = layout_result.get("fit") or {}
     canonical = {
+        "render_v": 2,
         "dimensions": {
             "width_in": dims.get("width_in"),
             "depth_in": dims.get("depth_in"),
@@ -1120,6 +1180,10 @@ def layout_payload_hash(layout_result: dict[str, Any]) -> str:
                 bool(p.get("is_overflow_col")), bool(p.get("needs_review")),
             )
             for p in (layout_result.get("placements") or [])
+        ],
+        "overflow": [
+            (u.get("kind"), u.get("hex"), u.get("reel_code"), u.get("stock_pk"))
+            for u in (layout_result.get("unplaced_overflow") or [])[:24]
         ],
     }
     blob = json.dumps(canonical, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -1167,23 +1231,333 @@ def _contrast_ink(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
 def _load_pil_font(size: int, bold: bool = True):
     from PIL import ImageFont  # type: ignore[import-not-found]
 
+    px = max(8, int(size))
     candidates = (
         [
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         ]
         if bold
         else [
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         ]
     )
     for path in candidates:
         try:
-            return ImageFont.truetype(path, max(8, size))
+            return ImageFont.truetype(path, px)
         except OSError:
             continue
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=px)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _draw_rotated_label(
+    img,
+    text: str,
+    cx: float,
+    cy: float,
+    font,
+    fill: tuple[int, int, int],
+    *,
+    angle: int = 90,
+) -> None:
+    """Draw crisp rotated text centered at (cx, cy) onto an RGB Pillow Image."""
+    from PIL import Image, ImageDraw  # type: ignore[import-not-found]
+
+    probe = ImageDraw.Draw(img)
+    bb = probe.textbbox((0, 0), text, font=font)
+    tw = max(1, int(math.ceil(bb[2] - bb[0])))
+    th = max(1, int(math.ceil(bb[3] - bb[1])))
+    pad = 4
+    patch = Image.new("RGBA", (tw + pad * 2, th + pad * 2), (0, 0, 0, 0))
+    pdraw = ImageDraw.Draw(patch)
+    pdraw.text((pad - bb[0], pad - bb[1]), text, fill=(*fill, 255), font=font)
+    rotated = patch.rotate(angle, expand=True)
+    rw, rh = rotated.size
+    img.paste(rotated, (int(round(cx - rw / 2.0)), int(round(cy - rh / 2.0))), rotated)
+
+
+def _draw_dashed_line(
+    draw,
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    *,
+    fill: tuple[int, int, int],
+    width: int = 2,
+    dash: float = 10.0,
+    gap: float = 6.0,
+) -> None:
+    dx = p1[0] - p0[0]
+    dy = p1[1] - p0[1]
+    dist = math.hypot(dx, dy)
+    if dist < 1e-3:
+        return
+    ux, uy = dx / dist, dy / dist
+    pos = 0.0
+    while pos < dist:
+        end = min(dist, pos + dash)
+        draw.line(
+            [(p0[0] + ux * pos, p0[1] + uy * pos), (p0[0] + ux * end, p0[1] + uy * end)],
+            fill=fill,
+            width=width,
+        )
+        pos += dash + gap
+
+
+def _draw_dim_pill(
+    draw,
+    cx: float,
+    cy: float,
+    text: str,
+    font,
+    *,
+    bg: tuple[int, int, int],
+    border: tuple[int, int, int],
+    fg: tuple[int, int, int],
+    ss: int = 2,
+) -> None:
+    bb = draw.textbbox((0, 0), text, font=font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    pad_x, pad_y = 6 * ss, 3 * ss
+    x0 = cx - tw / 2.0 - pad_x
+    y0 = cy - th / 2.0 - pad_y
+    x1 = cx + tw / 2.0 + pad_x
+    y1 = cy + th / 2.0 + pad_y
+    draw.rounded_rectangle([x0, y0, x1, y1], radius=4 * ss, fill=bg, outline=border, width=max(1, ss))
+    draw.text((cx - tw / 2.0 - bb[0], cy - th / 2.0 - bb[1]), text, fill=fg, font=font)
+
+
+def _draw_box_face_label(img, draw, box: dict[str, Any], p000, p100, p101, p001, front_col, ss: int) -> None:
+    face_w = p100[0] - p000[0]
+    face_h = p000[1] - p001[1]
+    cx = (p000[0] + p100[0]) / 2.0
+    cy = (p001[1] + p000[1]) / 2.0
+    ink = _contrast_ink(front_col)
+    reel_code = str(box.get("reel_code") or "").strip()
+    kind_ch = "R" if str(box.get("kind") or "") == "refill" else "S"
+
+    if reel_code and face_w >= 11 * ss and face_h >= 12 * ss:
+        # Tall narrow upright spine -> rotate Reel ID 90 deg CCW for 2-3x larger crisp text
+        if face_h > face_w * 1.45 and face_h >= 34 * ss:
+            font_px = max(8 * ss, min(int(face_w * 0.62), int(face_h * 0.24), 16 * ss))
+            font = _load_pil_font(font_px, bold=True)
+            bb = draw.textbbox((0, 0), reel_code, font=font)
+            tw = bb[2] - bb[0]
+            while tw > face_h - 8 * ss and font_px > 7 * ss:
+                font_px -= ss
+                font = _load_pil_font(font_px, bold=True)
+                bb = draw.textbbox((0, 0), reel_code, font=font)
+                tw = bb[2] - bb[0]
+            _draw_rotated_label(img, reel_code, cx, cy, font, ink, angle=90)
+        else:
+            font_px = max(8 * ss, min(int(face_w * 0.34), int(face_h * 0.48), 16 * ss))
+            font = _load_pil_font(font_px, bold=True)
+            bb = draw.textbbox((0, 0), reel_code, font=font)
+            tw, th = bb[2] - bb[0], bb[3] - bb[1]
+            while (tw > face_w - 4 * ss or th > face_h - 3 * ss) and font_px > 6 * ss:
+                font_px -= ss
+                font = _load_pil_font(font_px, bold=True)
+                bb = draw.textbbox((0, 0), reel_code, font=font)
+                tw, th = bb[2] - bb[0], bb[3] - bb[1]
+            draw.text((cx - tw / 2.0 - bb[0], cy - th / 2.0 - bb[1]), reel_code, fill=ink, font=font)
+    elif not reel_code and face_w >= 10 * ss and face_h >= 10 * ss:
+        # Unlabelled box: draw crisp S / R kind glyph inside a subtle circle
+        rad = max(4 * ss, min(7 * ss, face_w * 0.28, face_h * 0.28))
+        draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], outline=ink, width=max(1, ss))
+        if rad >= 5 * ss:
+            kf = _load_pil_font(max(7 * ss, int(rad * 1.25)), bold=True)
+            bb = draw.textbbox((0, 0), kind_ch, font=kf)
+            tw, th = bb[2] - bb[0], bb[3] - bb[1]
+            draw.text((cx - tw / 2.0 - bb[0], cy - th / 2.0 - bb[1]), kind_ch, fill=ink, font=kf)
+
+
+def recommend_overflow_destinations(
+    *,
+    source_pk: int,
+    source_is_opened: bool,
+    overflow_units: list[dict[str, Any]],
+    candidate_locations: list[dict[str, Any]],
+    spool_box_in: Any = DEFAULT_SPOOL_BOX_IN,
+    refill_box_in: Any = DEFAULT_REFILL_BOX_IN,
+    max_results: int = 3,
+) -> list[dict[str, Any]]:
+    """Rank candidate storage locations where overflow boxes can be relocated.
+
+    Simulates packing candidate_rows + overflow_rows to verify physical fit,
+    then scores by fit cleanliness, material-type overlap, brand overlap, and headroom.
+    """
+    if not overflow_units:
+        return []
+
+    spool_dims = parse_box_dims(spool_box_in, DEFAULT_SPOOL_BOX_IN)
+    refill_dims = parse_box_dims(refill_box_in, DEFAULT_REFILL_BOX_IN)
+
+    # Deduplicate overflow entries into movable inventory rows & move payload
+    reel_codes: list[str] = []
+    stock_items: list[int] = []
+    seen_row_keys: set[str] = set()
+    overflow_rows: list[dict[str, Any]] = []
+    overflow_materials: set[str] = set()
+    overflow_brands: set[str] = set()
+
+    for u in overflow_units:
+        if not isinstance(u, dict):
+            continue
+        mat = extract_material_type(u)
+        if mat and mat != "Other":
+            overflow_materials.add(mat)
+        br = str(u.get("brand") or "").strip()
+        if br:
+            overflow_brands.add(br)
+
+        rc = str(u.get("reel_code") or "").strip()
+        spk = u.get("stock_pk")
+        rkey = str(u.get("row_key") or (f"reel:{rc}" if rc else f"stock:{spk}"))
+        if rkey in seen_row_keys:
+            continue
+        seen_row_keys.add(rkey)
+        if rc:
+            reel_codes.append(rc)
+        elif spk is not None:
+            try:
+                stock_items.append(int(spk))
+            except (TypeError, ValueError):
+                pass
+        overflow_rows.append({
+            **u,
+            "row_key": rkey,
+            "quantity": 1 if rc else max(1, sum(1 for x in overflow_units if str(x.get("row_key") or "") == rkey)),
+        })
+
+    if not reel_codes and not stock_items:
+        return []
+
+    total_overflow_boxes = len(overflow_units)
+    scored: list[tuple[float, dict[str, Any]]] = []
+
+    for cand in candidate_locations or []:
+        c_pk = cand.get("pk")
+        if c_pk is None or int(c_pk) == int(source_pk):
+            continue
+        if bool(cand.get("is_opened")) != bool(source_is_opened):
+            continue
+
+        c_layout = cand.get("layout") or {}
+        c_ltype = str(c_layout.get("layout_type") or ("rack" if source_is_opened else "shelf")).lower()
+        c_rows = list(cand.get("rows") or [])
+
+        if c_ltype == "rack":
+            before_map = compute_rack_layout(c_layout, c_rows)
+            after_map = compute_rack_layout(c_layout, c_rows + overflow_rows)
+            before_fit = before_map["fit"]
+            after_fit = after_map["fit"]
+            before_ovf = int(before_fit.get("overflow_count") or 0)
+            after_ovf = int(after_fit.get("overflow_count") or 0)
+            before_pct = float(before_fit.get("utilization_pct") or 0.0)
+            after_pct = float(after_fit.get("utilization_pct") or 0.0)
+            configured = True
+        else:
+            before_map = compute_shelf_layout(c_layout, c_rows, spool_dims, refill_dims)
+            after_map = compute_shelf_layout(c_layout, c_rows + overflow_rows, spool_dims, refill_dims)
+            before_fit = before_map["fit"]
+            after_fit = after_map["fit"]
+            before_ovf = int(before_fit.get("overflow_count") or 0)
+            after_ovf = int(after_fit.get("overflow_count") or 0)
+            before_pct = before_fit.get("width_pct")
+            after_pct = after_fit.get("width_pct")
+            configured = bool(after_map.get("dimensions_configured"))
+
+        new_ovf = max(0, after_ovf - before_ovf)
+        fits_count = max(0, total_overflow_boxes - new_ovf)
+        fits_all = (new_ovf == 0)
+        if fits_count == 0 and configured:
+            continue
+
+        cand_materials = {extract_material_type(r) for r in c_rows if extract_material_type(r) != "Other"}
+        cand_brands = {str(r.get("brand") or "").strip() for r in c_rows if str(r.get("brand") or "").strip()}
+        shared_materials = sorted(overflow_materials & cand_materials)
+        shared_brands = sorted(overflow_brands & cand_brands)
+
+        score = 0.0
+        if fits_all:
+            score += 1000.0
+        else:
+            score += fits_count * 40.0
+        if configured:
+            score += 200.0
+        else:
+            score += 40.0
+
+        after_status = str(after_fit.get("status") or "fits")
+        if after_status == "fits":
+            score += 160.0
+        elif after_status == "tight":
+            score += 70.0
+        elif after_status == "unconfigured":
+            score += 20.0
+
+        score += len(shared_materials) * 140.0
+        score += len(shared_brands) * 35.0
+        if not c_rows and configured:
+            # Clean empty configured shelf is a nice fallback if no material match exists
+            score += 55.0
+        if after_pct is not None:
+            score += max(0.0, 100.0 - float(after_pct)) * 0.6
+
+        # Build concise human-readable reason
+        reason_parts: list[str] = []
+        if fits_all:
+            if not configured:
+                reason_parts.append(f"Open space (dimensions unset)")
+            elif c_ltype == "rack":
+                reason_parts.append(f"Fits all {total_overflow_boxes} ({before_pct:.0f}% → {after_pct:.0f}% slots)")
+            elif before_pct is not None and after_pct is not None:
+                reason_parts.append(f"Fits all {total_overflow_boxes} ({before_pct:.0f}% → {after_pct:.0f}% width)")
+            else:
+                reason_parts.append(f"Fits all {total_overflow_boxes} boxes")
+        else:
+            reason_parts.append(f"Fits {fits_count}/{total_overflow_boxes} boxes")
+
+        if shared_materials:
+            mat_lbl = ", ".join(shared_materials[:2])
+            if len(shared_materials) > 2:
+                mat_lbl += f" +{len(shared_materials) - 2}"
+            reason_parts.append(f"Shares {mat_lbl}")
+        elif not c_rows:
+            reason_parts.append("Empty shelf")
+        elif shared_brands:
+            reason_parts.append(f"Same brand ({shared_brands[0]})")
+
+        scored.append((score, {
+            "target_pk": int(c_pk),
+            "target_name": str(cand.get("name") or cand.get("short_name") or f"Location #{c_pk}"),
+            "target_short_name": str(cand.get("short_name") or cand.get("name") or f"#{c_pk}"),
+            "layout_type": c_ltype,
+            "dimensions_configured": configured,
+            "fits_all": fits_all,
+            "fits_count": fits_count,
+            "total_overflow": total_overflow_boxes,
+            "shared_materials": shared_materials,
+            "before_width_pct": before_pct,
+            "after_width_pct": after_pct,
+            "after_fit_status": after_status,
+            "after_headline": str(after_fit.get("headline") or ""),
+            "reason": " · ".join(reason_parts),
+            "score": round(score, 1),
+            "move_payload": {
+                "location": int(c_pk),
+                "reels": reel_codes,
+                "stock_items": stock_items,
+            },
+        }))
+
+    scored.sort(key=lambda pair: (-pair[0], pair[1]["target_name"].casefold()))
+    return [item for _s, item in scored[:max(1, int(max_results))]]
 
 
 def clear_preview_cache() -> None:
@@ -1201,8 +1575,9 @@ def render_isometric_png(
 ) -> bytes:
     """Render a crisp 2x-supersampled isometric 3D PNG preview using Pillow.
 
-    Cached in memory (LRU) and optionally on disk by the deterministic SHA-256 hash
-    of the placement payload + requested dimensions.
+    Includes clear Noto/TrueType dimension rulers along W/D/H shelf edges,
+    rotated facing Reel IDs on front spines, and a highlighted red/amber
+    OVERFLOW ZONE beside the shelf whenever boxes exceed shelf capacity.
     """
     from PIL import Image, ImageDraw  # type: ignore[import-not-found]
 
@@ -1239,25 +1614,63 @@ def render_isometric_png(
     draw = ImageDraw.Draw(img)
 
     dims = layout_result.get("dimensions") or {}
+    dims_configured = bool(layout_result.get("dimensions_configured"))
     shelf_w = float(dims.get("render_width_in") or dims.get("width_in") or DEFAULT_VIRTUAL_MIN_WIDTH_IN)
     shelf_d = float(dims.get("render_depth_in") or dims.get("depth_in") or DEFAULT_VIRTUAL_DEPTH_IN)
     shelf_h = float(dims.get("render_height_in") or dims.get("usable_height_in") or DEFAULT_VIRTUAL_HEIGHT_IN)
 
-    # Bounding extents in projected unit coordinates
-    proj_w_units = shelf_w + shelf_d * ISO_KX
-    proj_h_units = shelf_h + shelf_d * ISO_KY
+    # Prepare overflow zone boxes if any units couldn't fit inside the shelf
+    overflow_units = list(layout_result.get("unplaced_overflow") or [])
+    spool_dims = parse_box_dims((layout_result.get("box_dimensions") or {}).get("spool_in"), DEFAULT_SPOOL_BOX_IN)
+    refill_dims = parse_box_dims((layout_result.get("box_dimensions") or {}).get("refill_in"), DEFAULT_REFILL_BOX_IN)
 
-    header_h = 42 * ss
-    footer_h = 28 * ss
-    pad_x = 30 * ss
-    pad_y = 20 * ss
-    avail_w = max(40, cw - pad_x * 2)
+    ovf_gap = max(3.5, shelf_w * 0.07) if overflow_units else 0.0
+    ovf_boxes: list[dict[str, Any]] = []
+    ovf_zone_w = 0.0
+    if overflow_units:
+        ox = shelf_w + ovf_gap
+        oy = 0.0
+        col_w = 0.0
+        for u in overflow_units[:20]:
+            b_len, b_h, b_thick = _box_dims_for_kind(str(u.get("kind") or "spool"), spool_dims, refill_dims)
+            if oy > 0 and oy + b_len > shelf_d + _EPS:
+                ox += col_w + 0.35
+                oy = 0.0
+                col_w = 0.0
+            ovf_boxes.append({
+                **u,
+                "x": ox,
+                "y": oy,
+                "z": 0.0,
+                "w": b_thick,
+                "d": min(b_len, shelf_d),
+                "h": min(b_h, max(shelf_h, b_h)),
+            })
+            oy += b_len
+            col_w = max(col_w, b_thick)
+        if ovf_boxes:
+            ovf_zone_w = max(b["x"] + b["w"] for b in ovf_boxes) - (shelf_w + ovf_gap)
+            ovf_zone_w = max(ovf_zone_w + 1.0, 6.0)
+
+    total_scene_w = shelf_w + (ovf_gap + ovf_zone_w if ovf_boxes else 0.0)
+    max_scene_h = max(shelf_h, max((b["z"] + b["h"] for b in ovf_boxes), default=shelf_h))
+
+    # Bounding extents in projected unit coordinates
+    proj_w_units = total_scene_w + shelf_d * ISO_KX
+    proj_h_units = max_scene_h + shelf_d * ISO_KY
+
+    header_h = 46 * ss
+    footer_h = 44 * ss
+    pad_left = 54 * ss
+    pad_right = 56 * ss
+    pad_y = 18 * ss
+    avail_w = max(40, cw - pad_left - pad_right)
     avail_h = max(40, ch - header_h - footer_h - pad_y * 2)
     scale = min(avail_w / max(proj_w_units, 1.0), avail_h / max(proj_h_units, 1.0))
 
     draw_w = proj_w_units * scale
     draw_h = proj_h_units * scale
-    origin_x = (cw - draw_w) / 2.0
+    origin_x = pad_left + (avail_w - draw_w) / 2.0
     origin_y = header_h + pad_y + (avail_h - draw_h) / 2.0 + draw_h
 
     def pt(x: float, y: float, z: float) -> tuple[float, float]:
@@ -1277,20 +1690,32 @@ def render_isometric_png(
     draw.polygon([fl0, bl0, bl1, fl1], fill=(20, 29, 46), outline=wire_color)
     draw.polygon([fl0, fr0, br0, bl0], fill=deck_color, outline=wire_front)
 
-    # Draw subtle depth gridlines on floor
+    # Subtle depth gridlines on floor
     step_y = 8.5 if shelf_d >= 16 else max(4.0, shelf_d / 2.0)
     gy = step_y
     while gy < shelf_d - 0.5:
         draw.line([pt(0, gy, 0), pt(shelf_w, gy, 0)], fill=(45, 58, 78), width=ss)
         gy += step_y
 
-    # Render boxes in painter's order (+z, -y, +x)
+    # Highlighted OVERFLOW ZONE floor pad right outside shelf right boundary
+    if ovf_boxes:
+        zx0 = shelf_w + ovf_gap - 0.6
+        zx1 = shelf_w + ovf_gap + ovf_zone_w
+        zfl = pt(zx0, 0, 0)
+        zfr = pt(zx1, 0, 0)
+        zbr = pt(zx1, shelf_d, 0)
+        zbl = pt(zx0, shelf_d, 0)
+        draw.polygon([zfl, zfr, zbr, zbl], fill=(58, 20, 26))
+        for a, b in [(zfl, zfr), (zfr, zbr), (zbr, zbl), (zbl, zfl)]:
+            _draw_dashed_line(draw, a, b, fill=(239, 68, 68), width=max(2, ss + 1), dash=7 * ss, gap=4 * ss)
+
+    # Render placed boxes in painter's order (+z, -y, +x)
     placements = sorted(
         layout_result.get("placements") or [],
         key=lambda p: (float(p.get("z", 0)), -float(p.get("y", 0)), float(p.get("x", 0))),
     )
 
-    for box in placements:
+    def render_box(box: dict[str, Any], *, is_overflow_zone: bool = False) -> None:
         bx = float(box["x"])
         by = float(box["y"])
         bz = float(box["z"])
@@ -1303,10 +1728,12 @@ def render_isometric_png(
         top_col = _shade_rgb(rgb, 1.24)
         side_col = _shade_rgb(rgb, 0.72)
 
-        # Edge highlight styling by placement state
         is_flat = box.get("orientation") in ("flat_top", "flat_stack", "flat")
-        if box.get("needs_review"):
+        if is_overflow_zone:
             edge_col = (248, 113, 113)   # Red-400
+            edge_w = max(2, ss + 1)
+        elif box.get("needs_review"):
+            edge_col = (248, 113, 113)
             edge_w = max(2, ss + 1)
         elif is_flat:
             edge_col = (251, 191, 36)    # Amber-400
@@ -1318,7 +1745,6 @@ def render_isometric_png(
             edge_col = _shade_rgb(rgb, 0.45)
             edge_w = ss
 
-        # 8 corners
         p000 = pt(bx, by, bz)
         p100 = pt(bx + bw, by, bz)
         p101 = pt(bx + bw, by, bz + bh)
@@ -1327,46 +1753,87 @@ def render_isometric_png(
         p111 = pt(bx + bw, by + bd, bz + bh)
         p011 = pt(bx, by + bd, bz + bh)
 
-        # Right side face (x + bw)
         draw.polygon([p100, p110, p111, p101], fill=side_col, outline=edge_col)
-        # Top face (z + bh)
         draw.polygon([p001, p101, p111, p011], fill=top_col, outline=edge_col)
-        # Front face (y = by)
         draw.polygon([p000, p100, p101, p001], fill=front_col, outline=edge_col)
         if edge_w > 1:
             draw.line([p000, p100, p101, p001, p000], fill=edge_col, width=edge_w)
 
-        # Draw upright Reel ID (or kind dot) on the front face
-        face_w = p100[0] - p000[0]
-        face_h = p000[1] - p001[1]
-        reel_code = str(box.get("reel_code") or "").strip()
-        ink = _contrast_ink(front_col)
-        if reel_code and face_w >= 14 * ss and face_h >= 12 * ss:
-            # Fit 4-character Reel ID neatly inside front spine
-            font_px = max(8 * ss, min(int(face_w * 0.42), int(face_h * 0.34), 16 * ss))
-            font = _load_pil_font(font_px, bold=True)
-            bb = draw.textbbox((0, 0), reel_code, font=font)
-            tw, th = bb[2] - bb[0], bb[3] - bb[1]
-            while tw > face_w - 4 * ss and font_px > 6 * ss:
-                font_px -= ss
-                font = _load_pil_font(font_px, bold=True)
-                bb = draw.textbbox((0, 0), reel_code, font=font)
-                tw, th = bb[2] - bb[0], bb[3] - bb[1]
-            cx = (p000[0] + p100[0]) / 2.0 - tw / 2.0 - bb[0]
-            cy = (p001[1] + p000[1]) / 2.0 - th / 2.0 - bb[1]
-            draw.text((cx, cy), reel_code, fill=ink, font=font)
-        elif not reel_code and face_w >= 10 * ss and face_h >= 10 * ss:
-            # Subtle unlabelled marker dot
-            cx = (p000[0] + p100[0]) / 2.0
-            cy = (p001[1] + p000[1]) / 2.0
-            rad = max(2 * ss, min(4 * ss, face_w * 0.14))
-            draw.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], outline=ink, width=max(1, ss))
+        _draw_box_face_label(img, draw, box, p000, p100, p101, p001, front_col, ss)
 
-    # Front shelf ceiling wireframe lines (subtle overlay so usable_height ceiling is visible)
+    for box in placements:
+        render_box(box, is_overflow_zone=False)
+
+    # Front shelf ceiling wireframe lines (clearly marks the physical shelf boundary!)
+    shelf_border_col = (248, 113, 113) if ovf_boxes else wire_color
     draw.line([fl1, fr1], fill=wire_color, width=ss)
-    draw.line([fr0, fr1], fill=wire_color, width=ss)
+    draw.line([fr0, fr1], fill=shelf_border_col, width=max(ss, ss + (1 if ovf_boxes else 0)))
     draw.line([fl0, fl1], fill=wire_color, width=ss)
-    draw.line([fr1, br1], fill=wire_color, width=ss)
+    draw.line([fr1, br1], fill=shelf_border_col, width=ss)
+
+    # Render overflow boxes inside highlighted red zone
+    if ovf_boxes:
+        ovf_sorted = sorted(ovf_boxes, key=lambda b: (-float(b["y"]), float(b["x"])))
+        for ob in ovf_sorted:
+            render_box(ob, is_overflow_zone=True)
+        # Overflow Zone label pill floating cleanly above the overflow area
+        ovf_font = _load_pil_font(11 * ss, bold=True)
+        z_top_center = pt(shelf_w + ovf_gap + ovf_zone_w / 2.0, shelf_d, max_scene_h)
+        _draw_dim_pill(
+            draw,
+            min(cw - pad_right - 36 * ss, z_top_center[0]),
+            max(header_h + 14 * ss, z_top_center[1] - 18 * ss),
+            f"OVERFLOW (+{len(overflow_units)})",
+            ovf_font,
+            bg=(127, 29, 29),
+            border=(248, 113, 113),
+            fg=(254, 202, 202),
+            ss=ss,
+        )
+
+    # ── Crisp Dimension Rulers along W (bottom-front), H (left-front), D (right-bottom) ──
+    dim_font = _load_pil_font(10 * ss, bold=True)
+    ruler_col = (148, 163, 184) if dims_configured else (251, 191, 36)
+    pill_bg_dim = (22, 34, 52) if dims_configured else (66, 42, 10)
+    pill_fg_dim = (226, 232, 240) if dims_configured else (253, 224, 71)
+
+    # Width ruler (under front-bottom edge fl0 -> fr0)
+    w_off = 14 * ss
+    wy = fl0[1] + w_off
+    draw.line([(fl0[0], fl0[1] + 3 * ss), (fl0[0], wy + 4 * ss)], fill=ruler_col, width=ss)
+    draw.line([(fr0[0], fr0[1] + 3 * ss), (fr0[0], wy + 4 * ss)], fill=ruler_col, width=ss)
+    draw.line([(fl0[0], wy), (fr0[0], wy)], fill=ruler_col, width=ss)
+    w_lbl = f'W: {shelf_w:g}"' if dims_configured else f'W: ~{shelf_w:g}" (unset)'
+    _draw_dim_pill(draw, (fl0[0] + fr0[0]) / 2.0, wy, w_lbl, dim_font, bg=pill_bg_dim, border=ruler_col, fg=pill_fg_dim, ss=ss)
+
+    # Height ruler (left of fl0 -> fl1)
+    h_off = 14 * ss
+    hx = fl0[0] - h_off
+    draw.line([(fl0[0] - 3 * ss, fl0[1]), (hx - 4 * ss, fl0[1])], fill=ruler_col, width=ss)
+    draw.line([(fl1[0] - 3 * ss, fl1[1]), (hx - 4 * ss, fl1[1])], fill=ruler_col, width=ss)
+    draw.line([(hx, fl0[1]), (hx, fl1[1])], fill=ruler_col, width=ss)
+    h_lbl = f'H: {shelf_h:g}"' if dims_configured else f'H: ~{shelf_h:g}"'
+    _draw_dim_pill(draw, max(24 * ss, hx - 14 * ss), (fl0[1] + fl1[1]) / 2.0, h_lbl, dim_font, bg=pill_bg_dim, border=ruler_col, fg=pill_fg_dim, ss=ss)
+
+    # Depth ruler (right of fr0 -> br0, or behind overflow zone if present)
+    d_x_anchor = shelf_w if not ovf_boxes else (shelf_w + ovf_gap + ovf_zone_w)
+    df0 = pt(d_x_anchor, 0, 0)
+    db0 = pt(d_x_anchor, shelf_d, 0)
+    d_off_x = 12 * ss
+    d_off_y = 6 * ss
+    draw.line([(df0[0] + d_off_x, df0[1] + d_off_y), (db0[0] + d_off_x, db0[1] + d_off_y)], fill=ruler_col, width=ss)
+    d_lbl = f'D: {shelf_d:g}"' if dims_configured else f'D: ~{shelf_d:g}"'
+    _draw_dim_pill(
+        draw,
+        min(cw - 28 * ss, (df0[0] + db0[0]) / 2.0 + d_off_x + 14 * ss),
+        (df0[1] + db0[1]) / 2.0 + d_off_y,
+        d_lbl,
+        dim_font,
+        bg=pill_bg_dim,
+        border=ruler_col,
+        fg=pill_fg_dim,
+        ss=ss,
+    )
 
     # Header bar: dimensions + fit status pill
     fit = layout_result.get("fit") or {}
@@ -1376,30 +1843,30 @@ def render_isometric_png(
         "fits": ((20, 83, 45), (134, 239, 172)),
         "tight": ((120, 53, 15), (253, 224, 71)),
         "overflow": ((127, 29, 29), (252, 165, 165)),
-        "unconfigured": ((51, 65, 85), (203, 213, 225)),
+        "unconfigured": ((51, 65, 85), (253, 224, 71)),
     }
     pill_bg, pill_fg = badge_colors.get(fit_status, ((51, 65, 85), (226, 232, 240)))
 
-    title_font = _load_pil_font(14 * ss, bold=True)
-    sub_font = _load_pil_font(11 * ss, bold=False)
+    title_font = _load_pil_font(15 * ss, bold=True)
+    sub_font = _load_pil_font(11 * ss, bold=True)
     if dims.get("width_in") and dims.get("depth_in") and dims.get("usable_height_in"):
         vol = dims.get("volume_in3")
         dim_text = f'{dims["width_in"]:g}" × {dims["depth_in"]:g}" × {dims["usable_height_in"]:g}"'
         if vol:
-            dim_text += f"  ({vol:,.0f} in³)"
+            dim_text += f"  ({vol:,.0f} in³ · {vol / 1728.0:.1f} ft³)"
     else:
-        dim_text = "Virtual Shelf Preview (set W × D × H)"
-    draw.text((pad_x, 12 * ss), dim_text, fill=(226, 232, 240), font=title_font)
+        dim_text = f'Virtual Preview ~{shelf_w:g}" × {shelf_d:g}" × {shelf_h:g}" (set W × D × H)'
+    draw.text((18 * ss, 12 * ss), dim_text, fill=(241, 245, 249), font=title_font)
 
     if headline:
         bb = draw.textbbox((0, 0), headline, font=sub_font)
-        pw = (bb[2] - bb[0]) + 18 * ss
+        pw = (bb[2] - bb[0]) + 20 * ss
         ph = (bb[3] - bb[1]) + 10 * ss
-        px1 = cw - pad_x
+        px1 = cw - 18 * ss
         px0 = px1 - pw
         py0 = 10 * ss
-        draw.rounded_rectangle([px0, py0, px1, py0 + ph], radius=6 * ss, fill=pill_bg)
-        draw.text((px0 + 9 * ss - bb[0], py0 + 5 * ss - bb[1]), headline, fill=pill_fg, font=sub_font)
+        draw.rounded_rectangle([px0, py0, px1, py0 + ph], radius=7 * ss, fill=pill_bg)
+        draw.text((px0 + 10 * ss - bb[0], py0 + 5 * ss - bb[1]), headline, fill=pill_fg, font=sub_font)
 
     # Footer legend
     unplaced_n = int(fit.get("overflow_count") or 0)
@@ -1410,9 +1877,12 @@ def render_isometric_png(
     flat_total = int(fit.get("flat_top_count", 0)) + int(fit.get("flat_stack_count", 0)) + int(fit.get("flat_mode_count", 0))
     if flat_total:
         footer_parts.append(f"Flat: {flat_total}")
+    if fit.get("width_pct") is not None:
+        footer_parts.append(f"Width: {fit['width_pct']:.0f}%")
     if unplaced_n:
-        footer_parts.append(f"Overflow: +{unplaced_n}")
-    draw.text((pad_x, ch - footer_h + 4 * ss), "   ·   ".join(footer_parts), fill=(148, 163, 184), font=sub_font)
+        footer_parts.append(f"OVERFLOW: +{unplaced_n} box{'es' if unplaced_n != 1 else ''}")
+    footer_color = (252, 165, 165) if unplaced_n else (148, 163, 184)
+    draw.text((18 * ss, ch - 22 * ss), "   ·   ".join(footer_parts), fill=footer_color, font=sub_font)
 
     # Downsample 2x -> 1x with LANCZOS for crisp anti-aliasing
     resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")

@@ -362,6 +362,161 @@ class ShelfLayoutEngineTests(unittest.TestCase):
         self.assertTrue(empty_png.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertEqual(Image.open(io.BytesIO(empty_png)).size, (450, 240))
 
+    def test_isometric_png_renders_overflow_zone_and_reel_ids(self):
+        from PIL import Image
+
+        # Tight 12" wide x 18" deep x 9" high shelf -> 6 spools fit on-edge/flat, remainder overflow!
+        layout = {"width_in": 12, "depth_in": 18, "usable_height_in": 9, "orientation_mode": "on_edge"}
+        items = [
+            _make_item(stock_pk=i + 1, kind="spool", colour=col, hex_val=hx, head=i + 1, reel_code=f"R{i+1:02d}A", mat_type="PETG HF")
+            for i, (col, hx) in enumerate([
+                ("White", "#FFFFFF"),
+                ("Red", "#E03131"),
+                ("Orange", "#F76707"),
+                ("Green", "#2F9E44"),
+                ("Blue", "#1971C2"),
+                ("Purple", "#7048E8"),
+                ("Black", "#1A1B1E"),
+                ("Silver", "#ADB5BD"),
+                ("Yellow", "#FFD43B"),
+                ("Cyan", "#15AABF"),
+                ("Magenta", "#E64980"),
+            ])
+        ]
+        res = sl.compute_shelf_layout(layout, items)
+        self.assertGreater(res["fit"]["overflow_count"], 0)
+        png = sl.render_isometric_png(res, width=900, height=480, use_cache=False)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(Image.open(io.BytesIO(png)).size, (900, 480))
+
+    def test_recommend_overflow_destinations_ranks_fit_and_material_similarity(self):
+        overflow_units = [
+            _make_item(stock_pk=901, kind="spool", colour="Red", hex_val="#E03131", head=91, reel_code="P901", mat_type="PETG HF"),
+            _make_item(stock_pk=902, kind="spool", colour="Blue", hex_val="#1971C2", head=92, reel_code="P902", mat_type="PETG HF"),
+        ]
+        candidates = [
+            # Shelf A: Full (cannot fit)
+            {
+                "pk": 10,
+                "name": "Storage/Full",
+                "short_name": "Full",
+                "is_opened": False,
+                "layout": {"layout_type": "shelf", "width_in": 6, "depth_in": 18, "usable_height_in": 9, "orientation_mode": "on_edge"},
+                "rows": [
+                    _make_item(stock_pk=1, kind="spool", colour="White", hex_val="#FFFFFF", head=1, reel_code="F001", mat_type="PETG HF"),
+                    _make_item(stock_pk=2, kind="spool", colour="White", hex_val="#FFFFFF", head=1, reel_code="F002", mat_type="PETG HF"),
+                    _make_item(stock_pk=3, kind="spool", colour="Black", hex_val="#111111", head=2, reel_code="F003", mat_type="PETG HF"),
+                    _make_item(stock_pk=4, kind="spool", colour="Black", hex_val="#111111", head=2, reel_code="F004", mat_type="PETG HF"),
+                ],
+            },
+            # Shelf B: Fits & holds PLA Basic (different material)
+            {
+                "pk": 20,
+                "name": "Storage/PLA Shelf",
+                "short_name": "PLA Shelf",
+                "is_opened": False,
+                "layout": {"layout_type": "shelf", "width_in": 48, "depth_in": 24, "usable_height_in": 12, "orientation_mode": "auto"},
+                "rows": [
+                    _make_item(stock_pk=10, kind="spool", colour="Green", hex_val="#2F9E44", head=10, reel_code="A010", mat_type="PLA Basic"),
+                ],
+            },
+            # Shelf C: Fits & already holds PETG HF (BEST match!)
+            {
+                "pk": 30,
+                "name": "Storage/PETG Shelf",
+                "short_name": "PETG Shelf",
+                "is_opened": False,
+                "layout": {"layout_type": "shelf", "width_in": 48, "depth_in": 24, "usable_height_in": 12, "orientation_mode": "auto"},
+                "rows": [
+                    _make_item(stock_pk=20, kind="spool", colour="Orange", hex_val="#F76707", head=20, reel_code="P020", mat_type="PETG HF"),
+                ],
+            },
+            # Shelf D: Opened rack (wrong storage class -> must be skipped!)
+            {
+                "pk": 40,
+                "name": "Opened/Rack 1",
+                "short_name": "Rack 1",
+                "is_opened": True,
+                "layout": {"layout_type": "rack", "rack_column_rows": [10, 8, 5]},
+                "rows": [],
+            },
+        ]
+        recs = sl.recommend_overflow_destinations(
+            source_pk=99,
+            source_is_opened=False,
+            overflow_units=overflow_units,
+            candidate_locations=candidates,
+        )
+        self.assertGreaterEqual(len(recs), 2)
+        self.assertEqual(recs[0]["target_pk"], 30)
+        self.assertTrue(recs[0]["fits_all"])
+        self.assertEqual(recs[0]["shared_materials"], ["PETG HF"])
+        self.assertEqual(recs[0]["move_payload"], {"location": 30, "reels": ["P901", "P902"], "stock_items": []})
+        # Opened location pk=40 and completely full shelf pk=10 are excluded
+        self.assertNotIn(40, [r["target_pk"] for r in recs])
+        self.assertNotIn(10, [r["target_pk"] for r in recs])
+
+    def test_flat_stacking_stability_full_support_and_larger_below_smaller(self):
+        # 1) Exact 12x25x16" mixed shelf (2 spool cols = 5.5" @ h=8.5", 2 refill cols = 5.0" @ h=7.25"):
+        #    Neither 5.5" nor 5.0" can fully support a 7.25" refill or 8.5" spool -> zero overhanging flat_top boxes!
+        mixed_12 = {"width_in": 12, "depth_in": 25, "usable_height_in": 16, "orientation_mode": "auto"}
+        mixed_items = [
+            _make_item(stock_pk=1, kind="spool", colour="White", hex_val="#FFFFFF", head=1, reel_code="S01", quantity=4),
+            _make_item(stock_pk=2, kind="refill", colour="White", hex_val="#FFFFFF", head=1, reel_code=None, quantity=8),
+            _make_item(stock_pk=3, kind="spool", colour="Gray", hex_val="#6C757D", head=2, reel_code="S02", quantity=2),
+            _make_item(stock_pk=4, kind="spool", colour="Brown", hex_val="#795548", head=3, reel_code="S03", quantity=2),
+        ]
+        res_mixed = sl.compute_shelf_layout(mixed_12, mixed_items)
+        _assert_no_3d_overlaps(self, res_mixed["placements"])
+        self.assertEqual(res_mixed["fit"]["flat_top_count"], 0)
+        self.assertGreater(res_mixed["fit"]["overflow_count"], 0)
+
+        # 2) 12x18x16" shelf with 4 upright spool columns (11.0" wide x 8.5" tall, 2 deep = 8 upright spools)
+        #    plus 1 White Refill (sorts BEFORE Black!) and 1 Black Spool overflowing width:
+        #    Spool (8.5x8.5) MUST sit below (z=8.5), Refill (7.25x7.25) MUST sit above (z=11.25), 100% supported!
+        stable_12 = {"width_in": 12, "depth_in": 18, "usable_height_in": 16, "orientation_mode": "auto"}
+        stable_items = [
+            _make_item(stock_pk=10, kind="spool", colour="White", hex_val="#FFFFFF", head=10, reel_code=None, quantity=8),
+            _make_item(stock_pk=11, kind="refill", colour="White", hex_val="#FFFFFF", head=10, reel_code="RF01", quantity=1),
+            _make_item(stock_pk=12, kind="spool", colour="Black", hex_val="#1A1B1E", head=11, reel_code="SP99", quantity=1),
+        ]
+        res_stable = sl.compute_shelf_layout(stable_12, stable_items)
+        _assert_no_3d_overlaps(self, res_stable["placements"])
+        self.assertEqual(res_stable["fit"]["on_edge_count"], 8)
+        self.assertEqual(res_stable["fit"]["flat_top_count"], 2)
+        self.assertEqual(res_stable["fit"]["overflow_count"], 0)
+        by_code = {p["reel_code"]: p for p in res_stable["placements"] if p["reel_code"]}
+        # Larger Spool sits directly on top of upright spools at z=8.5"
+        self.assertEqual(by_code["SP99"]["z"], 8.5)
+        self.assertEqual(by_code["SP99"]["w"], 8.5)
+        # Smaller Refill sits either on the adjacent depth slot at z=8.5" or on top of SP99 at z=11.25", NEVER beneath SP99!
+        self.assertGreaterEqual(by_code["RF01"]["z"], by_code["SP99"]["z"])
+
+        # Force 2 boxes onto the SAME single depth footprint (depth=10", 4 upright spools = 11x8.5x8.5)
+        single_deep = {"width_in": 12, "depth_in": 10, "usable_height_in": 16, "orientation_mode": "auto"}
+        single_deep_items = [
+            _make_item(stock_pk=20, kind="spool", colour="White", hex_val="#FFFFFF", head=20, reel_code=None, quantity=4),
+            _make_item(stock_pk=21, kind="refill", colour="White", hex_val="#FFFFFF", head=20, reel_code="RF02", quantity=1),
+            _make_item(stock_pk=22, kind="spool", colour="Black", hex_val="#1A1B1E", head=21, reel_code="SP88", quantity=1),
+        ]
+        res_stack = sl.compute_shelf_layout(single_deep, single_deep_items)
+        _assert_no_3d_overlaps(self, res_stack["placements"])
+        stack_codes = {p["reel_code"]: p for p in res_stack["placements"] if p["reel_code"]}
+        self.assertEqual(stack_codes["SP88"]["z"], 8.5)
+        self.assertEqual(stack_codes["RF02"]["z"], 11.25)
+
+        # 3) Flat-only mode: larger Spool always placed at z=0 below smaller Refill at z=2.75
+        flat_only = {"width_in": 10, "depth_in": 10, "usable_height_in": 10, "orientation_mode": "flat"}
+        flat_items = [
+            _make_item(stock_pk=30, kind="refill", colour="White", hex_val="#FFFFFF", head=30, reel_code="RF03", quantity=1),
+            _make_item(stock_pk=31, kind="spool", colour="Black", hex_val="#1A1B1E", head=31, reel_code="SP77", quantity=1),
+        ]
+        res_flat = sl.compute_shelf_layout(flat_only, flat_items)
+        _assert_no_3d_overlaps(self, res_flat["placements"])
+        flat_codes = {p["reel_code"]: p for p in res_flat["placements"] if p["reel_code"]}
+        self.assertEqual(flat_codes["SP77"]["z"], 0.0)
+        self.assertEqual(flat_codes["RF03"]["z"], 2.75)
+
 
 if _HAS_DJANGO:
     from decimal import Decimal

@@ -7271,24 +7271,627 @@ class FilamentDashboard {
     }
   }
 
+  async _moveShelfItems(payload, { onDone } = {}) {
+    try {
+      const res = await fdSend(`${FD_API}inventory/move/`, 'POST', payload);
+      fdToast(`Moved ${res.moved?.length || 0} item(s) to ${res.location?.name || 'destination'}`);
+      this.inventory.stale = true;
+      await this.loadShelfLayouts({ silent: true });
+      if (onDone) await onDone(res);
+      return res;
+    } catch (error) {
+      if (error.status === 409 && error.body?.code === 'boundary_crossing') {
+        const crossing = error.body.crossing;
+        const transition = crossing === 'seal_to_open' ? 'open' : 'mark_sealed';
+        const ok = window.confirm(`${error.body.detail || error.message}\n\nProceed with "${transition}" transition?`);
+        if (!ok) return null;
+        const res = await fdSend(`${FD_API}inventory/move/`, 'POST', { ...payload, transition });
+        fdToast(`Moved ${res.moved?.length || 0} item(s) to ${res.location?.name || 'destination'}`);
+        this.inventory.stale = true;
+        await this.loadShelfLayouts({ silent: true });
+        if (onDone) await onDone(res);
+        return res;
+      }
+      fdToast(error.message || 'Move failed', 'error');
+      throw error;
+    }
+  }
+
+  _buildShelfSvg(shelfMap, items, { onHover, onSelect, selectedKey } = {}) {
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const svgEl = (tag, attrs = {}, text = null) => {
+      const el = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v !== undefined && v !== null) el.setAttribute(k, String(v));
+      }
+      if (text !== null) el.textContent = text;
+      return el;
+    };
+
+    const ISO_KX = 0.45;
+    const ISO_KY = 0.35;
+    const dims = shelfMap.dimensions || {};
+    const configured = Boolean(shelfMap.dimensions_configured);
+    const shelfW = Number(dims.render_width_in || dims.width_in || 48);
+    const shelfD = Number(dims.render_depth_in || dims.depth_in || 24);
+    const shelfH = Number(dims.render_height_in || dims.usable_height_in || 12);
+
+    const boxDims = shelfMap.box_dimensions || {};
+    const spoolD = Array.isArray(boxDims.spool_in) ? boxDims.spool_in : [8.5, 8.5, 2.75];
+    const refillD = Array.isArray(boxDims.refill_in) ? boxDims.refill_in : [7.25, 7.25, 2.5];
+    const rowByKey = new Map((items || []).map(r => [r.row_key, r]));
+
+    const overflowUnits = Array.isArray(shelfMap.unplaced_overflow) ? shelfMap.unplaced_overflow : [];
+    const ovfGap = overflowUnits.length ? Math.max(3.5, shelfW * 0.07) : 0;
+    const ovfBoxes = [];
+    let ovfZoneW = 0;
+    if (overflowUnits.length) {
+      let ox = shelfW + ovfGap;
+      let oy = 0;
+      let colW = 0;
+      for (const u of overflowUnits.slice(0, 24)) {
+        const bd = u.kind === 'refill' ? refillD : spoolD;
+        const [bLen, bH, bThick] = [Number(bd[0]), Number(bd[1]), Number(bd[2])];
+        if (oy > 0 && oy + bLen > shelfD + 0.01) {
+          ox += colW + 0.35;
+          oy = 0;
+          colW = 0;
+        }
+        ovfBoxes.push({
+          ...u,
+          x: ox,
+          y: oy,
+          z: 0,
+          w: bThick,
+          d: Math.min(bLen, shelfD),
+          h: Math.min(bH, Math.max(shelfH, bH)),
+          _isOverflowZone: true,
+        });
+        oy += bLen;
+        colW = Math.max(colW, bThick);
+      }
+      if (ovfBoxes.length) {
+        ovfZoneW = Math.max(6.0, Math.max(...ovfBoxes.map(b => b.x + b.w)) - (shelfW + ovfGap) + 1.0);
+      }
+    }
+
+    const totalW = shelfW + (ovfBoxes.length ? (ovfGap + ovfZoneW) : 0);
+    const maxH = Math.max(shelfH, ...ovfBoxes.map(b => b.z + b.h));
+
+    const W = 960;
+    const H = 450;
+    const padL = 62;
+    const padR = 66;
+    const padT = 36;
+    const padB = 56;
+    const projW = totalW + shelfD * ISO_KX;
+    const projH = maxH + shelfD * ISO_KY;
+    const scale = Math.min((W - padL - padR) / Math.max(projW, 1), (H - padT - padB) / Math.max(projH, 1));
+    const drawW = projW * scale;
+    const drawH = projH * scale;
+    const originX = padL + ((W - padL - padR) - drawW) / 2;
+    const originY = padT + ((H - padT - padB) - drawH) / 2 + drawH;
+
+    const pt = (x, y, z) => [originX + (x + y * ISO_KX) * scale, originY - (z + y * ISO_KY) * scale];
+    const ptsStr = pts => pts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+
+    const parseHex = raw => {
+      let s = String(raw || '').replace('#', '').trim();
+      if (s.length === 3) s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+      if (s.length === 8) s = s.slice(0, 6);
+      if (!/^[0-9a-fA-F]{6}$/.test(s)) return [100, 116, 139];
+      return [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)];
+    };
+    const shade = (rgb, factor) => {
+      if (factor >= 1) {
+        const t = Math.min(1, factor - 1);
+        return `rgb(${Math.round(rgb[0] + (255 - rgb[0]) * t)},${Math.round(rgb[1] + (255 - rgb[1]) * t)},${Math.round(rgb[2] + (255 - rgb[2]) * t)})`;
+      }
+      return `rgb(${Math.round(rgb[0] * factor)},${Math.round(rgb[1] * factor)},${Math.round(rgb[2] * factor)})`;
+    };
+    const inkFor = rgb => ((0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255 >= 0.58 ? '#0f172a' : '#f8fafc');
+
+    const svg = svgEl('svg', {
+      viewBox: `0 0 ${W} ${H}`,
+      class: 'fd-shelf-svg',
+      role: 'img',
+      'aria-label': 'Interactive 3D shelf map',
+    });
+
+    // Background + subtle gradient
+    svg.appendChild(svgEl('rect', { x: 0, y: 0, width: W, height: H, rx: 10, fill: '#0f172a' }));
+
+    // Shelf deck & back/left enclosure
+    const fl0 = pt(0, 0, 0), fr0 = pt(shelfW, 0, 0), br0 = pt(shelfW, shelfD, 0), bl0 = pt(0, shelfD, 0);
+    const fl1 = pt(0, 0, shelfH), fr1 = pt(shelfW, 0, shelfH), br1 = pt(shelfW, shelfD, shelfH), bl1 = pt(0, shelfD, shelfH);
+    svg.appendChild(svgEl('polygon', { points: ptsStr([bl0, br0, br1, bl1]), fill: '#162032', stroke: '#475569', 'stroke-width': 1 }));
+    svg.appendChild(svgEl('polygon', { points: ptsStr([fl0, bl0, bl1, fl1]), fill: '#141d2e', stroke: '#475569', 'stroke-width': 1 }));
+    svg.appendChild(svgEl('polygon', { points: ptsStr([fl0, fr0, br0, bl0]), fill: '#1e293b', stroke: '#94a3b8', 'stroke-width': 1.2 }));
+
+    const stepY = shelfD >= 16 ? 8.5 : Math.max(4, shelfD / 2);
+    for (let gy = stepY; gy < shelfD - 0.5; gy += stepY) {
+      const a = pt(0, gy, 0), b = pt(shelfW, gy, 0);
+      svg.appendChild(svgEl('line', { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: '#2d3a4e', 'stroke-width': 1 }));
+    }
+
+    // Highlighted red dashed OVERFLOW ZONE floor pad
+    if (ovfBoxes.length) {
+      const zx0 = shelfW + ovfGap - 0.6;
+      const zx1 = shelfW + ovfGap + ovfZoneW;
+      const zfl = pt(zx0, 0, 0), zfr = pt(zx1, 0, 0), zbr = pt(zx1, shelfD, 0), zbl = pt(zx0, shelfD, 0);
+      svg.appendChild(svgEl('polygon', {
+        points: ptsStr([zfl, zfr, zbr, zbl]),
+        fill: 'rgba(185, 28, 28, 0.24)',
+        stroke: '#ef4444',
+        'stroke-width': 2,
+        'stroke-dasharray': '7 4',
+      }));
+    }
+
+    const drawBox = box => {
+      const isOvf = Boolean(box._isOverflowZone);
+      const isSel = selectedKey && box.row_key === selectedKey;
+      const rgb = parseHex(box.hex);
+      const frontFill = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+      const topFill = shade(rgb, 1.24);
+      const sideFill = shade(rgb, 0.72);
+      const isFlat = box.orientation === 'flat_top' || box.orientation === 'flat_stack' || box.orientation === 'flat';
+      let stroke = shade(rgb, 0.45);
+      let sw = 1;
+      if (isSel) { stroke = '#22c55e'; sw = 2.6; }
+      else if (isOvf) { stroke = '#f87171'; sw = 2; }
+      else if (box.needs_review) { stroke = '#f87171'; sw = 2; }
+      else if (isFlat) { stroke = '#fbbf24'; sw = 1.8; }
+      else if (box.is_overflow_col) { stroke = '#38bdf8'; sw = 1.8; }
+
+      const { x, y, z, w, d, h } = box;
+      const p000 = pt(x, y, z), p100 = pt(x + w, y, z), p101 = pt(x + w, y, z + h), p001 = pt(x, y, z + h);
+      const p110 = pt(x + w, y + d, z), p111 = pt(x + w, y + d, z + h), p011 = pt(x, y + d, z + h);
+
+      const g = svgEl('g', { class: `fd-shelf-box${isSel ? ' is-selected' : ''}${isOvf ? ' is-overflow' : ''}` });
+      g.appendChild(svgEl('polygon', { points: ptsStr([p100, p110, p111, p101]), fill: sideFill, stroke, 'stroke-width': sw }));
+      g.appendChild(svgEl('polygon', { points: ptsStr([p001, p101, p111, p011]), fill: topFill, stroke, 'stroke-width': sw }));
+      g.appendChild(svgEl('polygon', { points: ptsStr([p000, p100, p101, p001]), fill: frontFill, stroke, 'stroke-width': sw }));
+
+      // Facing Reel ID or S/R badge directly on front face
+      const fw = p100[0] - p000[0];
+      const fh = p000[1] - p001[1];
+      const cx = (p000[0] + p100[0]) / 2;
+      const cy = (p001[1] + p000[1]) / 2;
+      const ink = inkFor(rgb);
+      const code = String(box.reel_code || '').trim();
+      const kindCh = box.kind === 'refill' ? 'R' : 'S';
+
+      if (code && fw >= 10 && fh >= 12) {
+        if (fh > fw * 1.4 && fh >= 32) {
+          const fs = Math.max(9, Math.min(fw * 0.62, fh * 0.24, 15));
+          g.appendChild(svgEl('text', {
+            x: cx.toFixed(1),
+            y: cy.toFixed(1),
+            fill: ink,
+            'font-size': fs.toFixed(1),
+            'font-weight': 700,
+            'text-anchor': 'middle',
+            'dominant-baseline': 'central',
+            transform: `rotate(-90 ${cx.toFixed(1)} ${cy.toFixed(1)})`,
+            'pointer-events': 'none',
+          }, code));
+        } else {
+          const fs = Math.max(8, Math.min(fw * 0.34, fh * 0.48, 14));
+          g.appendChild(svgEl('text', {
+            x: cx.toFixed(1),
+            y: cy.toFixed(1),
+            fill: ink,
+            'font-size': fs.toFixed(1),
+            'font-weight': 700,
+            'text-anchor': 'middle',
+            'dominant-baseline': 'central',
+            'pointer-events': 'none',
+          }, code));
+        }
+      } else if (fw >= 10 && fh >= 10) {
+        const r = Math.max(4.5, Math.min(7.5, fw * 0.28, fh * 0.28));
+        g.appendChild(svgEl('circle', { cx: cx.toFixed(1), cy: cy.toFixed(1), r: r.toFixed(1), fill: 'none', stroke: ink, 'stroke-width': 1.2, 'pointer-events': 'none' }));
+        g.appendChild(svgEl('text', {
+          x: cx.toFixed(1),
+          y: (cy + 0.5).toFixed(1),
+          fill: ink,
+          'font-size': Math.max(7, r * 1.25).toFixed(1),
+          'font-weight': 700,
+          'text-anchor': 'middle',
+          'dominant-baseline': 'central',
+          'pointer-events': 'none',
+        }, kindCh));
+      }
+
+      // Micro RFID dot near top of front face for labelled reels
+      if (code && fw >= 10 && fh >= 26) {
+        const rState = String(box.rfid_state || 'missing');
+        const dotCol = rState === 'linked' ? '#22c55e' : rState === 'deferred' ? '#38bdf8' : rState === 'no_tag' ? '#94a3b8' : '#f59e0b';
+        g.appendChild(svgEl('circle', {
+          cx: cx.toFixed(1),
+          cy: (p001[1] + 6).toFixed(1),
+          r: 2.8,
+          fill: dotCol,
+          stroke: '#0f172a',
+          'stroke-width': 0.8,
+          'pointer-events': 'none',
+        }));
+      }
+
+      const fullRow = rowByKey.get(box.row_key) || null;
+      const tip = `${code || `Unlabelled #${box.stock_pk || '?'}`} · ${box.brand ? `${box.brand} ` : ''}${box.type || ''} ${box.colour || ''} (${box.kind === 'refill' ? 'Refill' : 'Spool'})${isOvf ? ' [OVERFLOW]' : ''}`;
+      g.appendChild(svgEl('title', {}, tip));
+      g.addEventListener('mouseenter', () => { if (onHover) onHover(box, fullRow); });
+      g.addEventListener('mouseleave', () => { if (onHover) onHover(null, null); });
+      g.addEventListener('click', () => { if (onSelect) onSelect(box, fullRow); });
+      svg.appendChild(g);
+    };
+
+    const placedSorted = [...(shelfMap.placements || [])].sort(
+      (a, b) => (a.z - b.z) || (b.y - a.y) || (a.x - b.x),
+    );
+    for (const box of placedSorted) drawBox(box);
+
+    // Front shelf wireframe ceiling + right physical boundary highlight
+    const boundCol = ovfBoxes.length ? '#f87171' : '#475569';
+    svg.appendChild(svgEl('line', { x1: fl1[0], y1: fl1[1], x2: fr1[0], y2: fr1[1], stroke: '#475569', 'stroke-width': 1 }));
+    svg.appendChild(svgEl('line', { x1: fl0[0], y1: fl0[1], x2: fl1[0], y2: fl1[1], stroke: '#475569', 'stroke-width': 1 }));
+    svg.appendChild(svgEl('line', { x1: fr0[0], y1: fr0[1], x2: fr1[0], y2: fr1[1], stroke: boundCol, 'stroke-width': ovfBoxes.length ? 2.2 : 1 }));
+    svg.appendChild(svgEl('line', { x1: fr1[0], y1: fr1[1], x2: br1[0], y2: br1[1], stroke: boundCol, 'stroke-width': ovfBoxes.length ? 1.8 : 1 }));
+
+    // Draw overflow boxes + OVERFLOW banner pill
+    if (ovfBoxes.length) {
+      const ovfSorted = [...ovfBoxes].sort((a, b) => (b.y - a.y) || (a.x - b.x));
+      for (const ob of ovfSorted) drawBox(ob);
+      const zTop = pt(shelfW + ovfGap + ovfZoneW / 2, shelfD, maxH);
+      const lx = Math.min(W - 86, zTop[0]);
+      const ly = Math.max(20, zTop[1] - 18);
+      const txt = `OVERFLOW (+${overflowUnits.length})`;
+      const pw = txt.length * 7.4 + 18;
+      svg.appendChild(svgEl('rect', { x: lx - pw / 2, y: ly - 11, width: pw, height: 22, rx: 6, fill: '#7f1d1d', stroke: '#f87171', 'stroke-width': 1.4 }));
+      svg.appendChild(svgEl('text', { x: lx, y: ly, fill: '#fecaca', 'font-size': 11, 'font-weight': 700, 'text-anchor': 'middle', 'dominant-baseline': 'central' }, txt));
+    }
+
+    // Crisp vector dimension rulers (Width, Height, Depth)
+    const rulerCol = configured ? '#94a3b8' : '#fbbf24';
+    const pillBg = configured ? '#162234' : '#422a0a';
+    const pillFg = configured ? '#e2e8f0' : '#fde047';
+    const drawPill = (cx, cy, label) => {
+      const pw = label.length * 6.8 + 16;
+      svg.appendChild(svgEl('rect', { x: cx - pw / 2, y: cy - 10, width: pw, height: 20, rx: 5, fill: pillBg, stroke: rulerCol, 'stroke-width': 1 }));
+      svg.appendChild(svgEl('text', { x: cx, y: cy, fill: pillFg, 'font-size': 11, 'font-weight': 700, 'text-anchor': 'middle', 'dominant-baseline': 'central' }, label));
+    };
+
+    // Width ruler (bottom front)
+    const wy = fl0[1] + 22;
+    svg.appendChild(svgEl('line', { x1: fl0[0], y1: fl0[1] + 4, x2: fl0[0], y2: wy + 5, stroke: rulerCol, 'stroke-width': 1.2 }));
+    svg.appendChild(svgEl('line', { x1: fr0[0], y1: fr0[1] + 4, x2: fr0[0], y2: wy + 5, stroke: rulerCol, 'stroke-width': 1.2 }));
+    svg.appendChild(svgEl('line', { x1: fl0[0], y1: wy, x2: fr0[0], y2: wy, stroke: rulerCol, 'stroke-width': 1.2 }));
+    drawPill((fl0[0] + fr0[0]) / 2, wy, configured ? `W: ${shelfW}"` : `W: ~${shelfW}" (unset)`);
+
+    // Height ruler (left front)
+    const hx = fl0[0] - 18;
+    svg.appendChild(svgEl('line', { x1: fl0[0] - 4, y1: fl0[1], x2: hx - 5, y2: fl0[1], stroke: rulerCol, 'stroke-width': 1.2 }));
+    svg.appendChild(svgEl('line', { x1: fl1[0] - 4, y1: fl1[1], x2: hx - 5, y2: fl1[1], stroke: rulerCol, 'stroke-width': 1.2 }));
+    svg.appendChild(svgEl('line', { x1: hx, y1: fl0[1], x2: hx, y2: fl1[1], stroke: rulerCol, 'stroke-width': 1.2 }));
+    drawPill(Math.max(34, hx - 12), (fl0[1] + fl1[1]) / 2, configured ? `H: ${shelfH}"` : `H: ~${shelfH}"`);
+
+    // Depth ruler (right side)
+    const dAnchorX = ovfBoxes.length ? (shelfW + ovfGap + ovfZoneW) : shelfW;
+    const df0 = pt(dAnchorX, 0, 0), db0 = pt(dAnchorX, shelfD, 0);
+    svg.appendChild(svgEl('line', { x1: df0[0] + 12, y1: df0[1] + 6, x2: db0[0] + 12, y2: db0[1] + 6, stroke: rulerCol, 'stroke-width': 1.2 }));
+    drawPill(Math.min(W - 36, (df0[0] + db0[0]) / 2 + 24), (df0[1] + db0[1]) / 2 + 6, configured ? `D: ${shelfD}"` : `D: ~${shelfD}"`);
+
+    return svg;
+  }
+
+  _buildShelf2DSpine(shelfMap, items, { onSelect, selectedKey } = {}) {
+    const rowByKey = new Map((items || []).map(r => [r.row_key, r]));
+    const wrap = fdEl('div', 'fd-shelf-2d-wrap');
+    const sections = shelfMap.sections || [];
+    if (!sections.length) {
+      wrap.appendChild(fdEl('div', 'fd-empty', 'No filament boxes currently placed on this shelf.'));
+      return wrap;
+    }
+    for (const sec of sections) {
+      const secBox = fdEl('div', 'fd-shelf-2d-sec');
+      secBox.appendChild(fdEl('div', 'fd-shelf-2d-sec-title', sec.type || 'Other'));
+      const strip = fdEl('div', 'fd-shelf-2d-strip');
+      for (const col of (sec.columns || [])) {
+        const card = fdEl('div', `fd-shelf-2d-col${col.is_overflow_col ? ' is-ovf-col' : ''}`);
+        const sw = fdEl('div', 'fd-shelf-2d-swatch', `${col.spool_count ? `${col.spool_count}S` : ''}${col.spool_count && col.refill_count ? '+' : ''}${col.refill_count ? `${col.refill_count}R` : ''}` || '0');
+        sw.style.background = col.hex || '#475569';
+        card.appendChild(sw);
+        card.appendChild(fdEl('div', 'fd-shelf-2d-colour', col.colour || 'Unknown'));
+        const pills = fdEl('div', 'fd-shelf-2d-codes');
+        for (const rk of (col.row_keys || [])) {
+          const row = rowByKey.get(rk);
+          const lbl = row?.reel_code || (row ? `#${row.stock_pk} ×${row.quantity}` : rk);
+          const pBtn = fdButton(lbl, () => { if (onSelect && row) onSelect(row, row); }, {
+            variant: `fd-btn-xs ${selectedKey === rk ? 'fd-btn-primary' : 'fd-btn-subtle'}`,
+          });
+          pills.appendChild(pBtn);
+        }
+        card.appendChild(pills);
+        strip.appendChild(card);
+      }
+      secBox.appendChild(strip);
+      wrap.appendChild(secBox);
+    }
+    return wrap;
+  }
+
+  _buildOverflowActionPanel(loc, shelfMap, allLocations, { onMoved } = {}) {
+    const ovfUnits = shelfMap?.unplaced_overflow || shelfMap?.overflow_items || [];
+    const ovfCount = ovfUnits.length || Number(loc.fit_summary?.overflow_count || 0);
+    if (!ovfCount) return null;
+
+    const suggestions = shelfMap?.overflow_suggestions || loc.overflow_suggestions || [];
+    const panel = fdEl('div', 'fd-shelf-ovf-panel');
+    const head = fdEl('div', 'fd-shelf-ovf-head');
+    head.appendChild(fdEl('strong', '', `⚠ ${fdPlural(ovfCount, 'overflowing box', 'overflowing boxes')} exceed this shelf's dimensions`));
+    head.appendChild(fdEl('span', 'fd-dim', 'Relocate overflow to a shelf with available space and matching materials:'));
+    panel.appendChild(head);
+
+    if (suggestions.length) {
+      const sugList = fdEl('div', 'fd-shelf-ovf-list');
+      for (const s of suggestions) {
+        const row = fdEl('div', 'fd-shelf-ovf-row');
+        const info = fdEl('div', 'fd-shelf-ovf-info');
+        const top = fdEl('div', 'fd-item-meta');
+        top.appendChild(fdEl('strong', '', s.target_short_name));
+        if (s.target_name && s.target_name !== s.target_short_name) {
+          top.appendChild(fdEl('span', 'fd-dim', s.target_name));
+        }
+        top.appendChild(fdBadge(s.fits_all ? 'Fits All' : `Fits ${s.fits_count}/${s.total_overflow}`, s.fits_all ? 'fd-badge-green' : 'fd-badge-amber'));
+        info.appendChild(top);
+        info.appendChild(fdEl('div', 'fd-dim', s.reason));
+        const btn = fdButton(`Move Overflow → ${s.target_short_name}`, async () => {
+          btn.disabled = true;
+          try {
+            await this._moveShelfItems(s.move_payload, { onDone: onMoved });
+          } finally {
+            btn.disabled = false;
+          }
+        }, { variant: 'fd-btn-primary fd-btn-sm' });
+        row.append(info, btn);
+        sugList.appendChild(row);
+      }
+      panel.appendChild(sugList);
+    }
+
+    // Fallback manual destination picker for any other same-class location
+    const sameClassOthers = (allLocations || []).filter(
+      c => c.pk !== loc.pk && Boolean(c.is_opened) === Boolean(loc.is_opened),
+    );
+    const defaultMovePayload = suggestions[0]?.move_payload || (() => {
+      const reels = [];
+      const stocks = [];
+      const seen = new Set();
+      for (const u of ovfUnits) {
+        const k = u.row_key || (u.reel_code ? `reel:${u.reel_code}` : `stock:${u.stock_pk}`);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        if (u.reel_code) reels.push(u.reel_code);
+        else if (u.stock_pk) stocks.push(Number(u.stock_pk));
+      }
+      return (reels.length || stocks.length) ? { reels, stock_items: stocks } : null;
+    })();
+
+    if (sameClassOthers.length && defaultMovePayload) {
+      const customRow = fdEl('div', 'fd-shelf-ovf-custom');
+      const sel = fdSelect(
+        [['', 'Or move overflow to another shelf\u2026'], ...sameClassOthers.map(c => [String(c.pk), `${c.name}${c.fit_summary?.headline ? ` (${c.fit_summary.headline})` : ''}`])],
+        '',
+      );
+      const goBtn = fdButton('Move', async () => {
+        if (!sel.value) return;
+        goBtn.disabled = true;
+        try {
+          await this._moveShelfItems({
+            reels: defaultMovePayload.reels || [],
+            stock_items: defaultMovePayload.stock_items || [],
+            location: Number(sel.value),
+          }, { onDone: onMoved });
+        } finally {
+          goBtn.disabled = false;
+        }
+      }, { variant: 'fd-btn-sm' });
+      customRow.append(sel, goBtn);
+      panel.appendChild(customRow);
+    }
+
+    return panel;
+  }
+
   openShelfPreviewModal(loc) {
-    if (!loc?.preview_url) return;
     const modal = fdModal({
-      title: `Isometric preview · ${loc.short_name}`,
+      title: `Virtual Shelf Viewer · ${loc.short_name}`,
       subtitle: `${loc.name}${loc.fit_summary?.headline ? ` · ${loc.fit_summary.headline}` : ''}`,
-      width: 940,
+      width: 1020,
     });
     const wrap = fdEl('div', 'fd-shelf-modal-wrap');
-    const img = document.createElement('img');
-    img.className = 'fd-shelf-modal-img';
-    img.alt = `Isometric 3D shelf preview of ${loc.short_name}`;
-    img.src = `${loc.preview_url}&width=900&height=480&_t=${this.shelfLayouts.cacheBust}`;
-    wrap.appendChild(img);
-    if (loc.fit_summary?.headline) {
-      wrap.appendChild(fdEl('div', 'fd-dim', loc.fit_summary.headline));
-    }
     modal.body.replaceChildren(wrap);
     modal.setFooter(fdButton('Close', () => modal.close(), { variant: 'fd-btn-subtle' }));
+
+    let mode = '3d';
+    let selectedBox = null;
+    let selectedRow = null;
+    let latestResp = null;
+
+    const allLocations = this.shelfLayouts.data?.locations || [];
+
+    const renderBody = () => {
+      wrap.replaceChildren();
+      if (!latestResp) {
+        wrap.appendChild(fdEl('div', 'fd-dim fd-detail-loading', 'Loading live 3D shelf map & Reel IDs\u2026'));
+        return;
+      }
+      const sm = latestResp.shelf_map;
+      const items = latestResp.items || [];
+      const dims = sm?.dimensions || {};
+      const fit = sm?.fit || loc.fit_summary || {};
+
+      // Top bar: view mode switcher + dimension/volume badges
+      const topBar = fdEl('div', 'fd-shelf-modal-bar');
+      const seg = fdEl('div', 'fd-shelf-seg');
+      for (const [k, label] of [['3d', 'Interactive 3D'], ['2d', '2D Front-Spine'], ['png', 'Static PNG']]) {
+        if (k === 'png' && !loc.preview_url) continue;
+        seg.appendChild(fdButton(label, () => {
+          mode = k;
+          renderBody();
+        }, { variant: `fd-btn-sm ${mode === k ? 'fd-btn-primary' : 'fd-btn-subtle'}` }));
+      }
+      topBar.appendChild(seg);
+
+      const metaBadges = fdEl('div', 'fd-shelf-modal-badges');
+      if (dims.width_in && dims.depth_in && dims.usable_height_in) {
+        const vol = dims.volume_in3 ? ` · ${Math.round(dims.volume_in3).toLocaleString()} in\u00b3 (${(dims.volume_in3 / 1728).toFixed(1)} ft\u00b3)` : '';
+        metaBadges.appendChild(fdBadge(`${dims.width_in}" × ${dims.depth_in}" × ${dims.usable_height_in}"${vol}`, 'fd-badge-variant'));
+      } else {
+        metaBadges.appendChild(fdBadge('Dimensions unset — configure W×D×H', 'fd-badge-amber'));
+      }
+      if (fit.headline) {
+        const tone = fit.status === 'overflow' ? 'fd-badge-red' : (fit.status === 'tight' || fit.status === 'unconfigured') ? 'fd-badge-amber' : 'fd-badge-green';
+        metaBadges.appendChild(fdBadge(fit.headline, tone));
+      }
+      topBar.appendChild(metaBadges);
+      wrap.appendChild(topBar);
+
+      // Legend + live hover readout (for 3D view)
+      const hoverBar = fdEl('div', 'fd-shelf-hover-bar', 'Hover any filament box to inspect its Reel ID, colour, material & RFID · Click a box to select or move it');
+      const updateHover = (box, row) => {
+        if (!box) {
+          hoverBar.textContent = 'Hover any filament box to inspect its Reel ID, colour, material & RFID · Click a box to select or move it';
+          return;
+        }
+        hoverBar.replaceChildren();
+        const sw = fdEl('span', 'fd-shelf-mini-swatch');
+        sw.style.background = box.hex || '#64748b';
+        const code = box.reel_code || `Unlabelled #${box.stock_pk || '?'}`;
+        const parts = [
+          code,
+          box.brand || '',
+          box.type || '',
+          box.colour || '',
+          box.kind === 'refill' ? 'Refill' : 'Spool',
+          row ? `${row.quantity} ${row.unit || ''}`.trim() : '',
+          `RFID: ${box.rfid_state || 'missing'}`,
+          box._isOverflowZone ? '⚠ OVERFLOW (does not fit)' : (box.orientation || 'on_edge'),
+        ].filter(Boolean);
+        hoverBar.append(sw, fdEl('strong', '', parts[0]), fdEl('span', 'fd-dim', ` · ${parts.slice(1).join(' · ')}`));
+      };
+
+      if (mode === '3d' && sm && sm.layout_type !== 'rack') {
+        wrap.appendChild(this._buildShelfSvg(sm, items, {
+          selectedKey: selectedBox?.row_key || null,
+          onHover: updateHover,
+          onSelect: (box, row) => {
+            selectedBox = box;
+            selectedRow = row;
+            renderBody();
+          },
+        }));
+        wrap.appendChild(hoverBar);
+        const legend = fdEl('div', 'fd-shelf-legend');
+        legend.append(
+          fdBadge('On-edge', 'fd-badge-variant'),
+          fdBadge('Sky border = Overflow col', 'fd-badge-blue'),
+          fdBadge('Amber = Flat-stacked', 'fd-badge-amber'),
+          fdBadge('Red zone = Does not fit', 'fd-badge-red'),
+          fdEl('span', 'fd-dim', 'Top dot: Green=RFID linked · Blue=Deferred · Amber=Missing RFID'),
+        );
+        wrap.appendChild(legend);
+      } else if (mode === '2d' && sm) {
+        wrap.appendChild(this._buildShelf2DSpine(sm, items, {
+          selectedKey: selectedBox?.row_key || null,
+          onSelect: (box, row) => {
+            selectedBox = box;
+            selectedRow = row;
+            renderBody();
+          },
+        }));
+      } else if (loc.preview_url) {
+        const img = document.createElement('img');
+        img.className = 'fd-shelf-modal-img';
+        img.alt = `Isometric 3D shelf preview of ${loc.short_name}`;
+        img.src = `${loc.preview_url}&width=940&height=500&_t=${this.shelfLayouts.cacheBust}`;
+        wrap.appendChild(img);
+      }
+
+      // Selected box quick-inspector & move bar
+      if (selectedBox) {
+        const row = selectedRow || items.find(r => r.row_key === selectedBox.row_key);
+        const insp = fdEl('div', 'fd-shelf-inspector');
+        const left = fdEl('div', 'fd-shelf-insp-info');
+        const sw = fdEl('span', 'fd-shelf-mini-swatch');
+        sw.style.background = selectedBox.hex || '#64748b';
+        const titleTxt = `${selectedBox.reel_code || `Unlabelled Stock #${selectedBox.stock_pk || '?'}`} · ${selectedBox.title || `${selectedBox.brand || ''} ${selectedBox.type || ''} ${selectedBox.colour || ''}`.trim()}`;
+        left.append(sw, fdEl('strong', '', titleTxt));
+        const subParts = [
+          selectedBox.kind === 'refill' ? 'Refill' : 'Spool',
+          row ? `${row.quantity} ${row.unit || ''}`.trim() : '',
+          `RFID: ${selectedBox.rfid_state || 'missing'}`,
+          selectedBox.counted ? 'Counted' : 'Uncounted',
+          selectedBox._isOverflowZone ? 'OVERFLOW' : (selectedBox.orientation || 'on_edge'),
+        ].filter(Boolean);
+        left.appendChild(fdEl('span', 'fd-dim', subParts.join(' · ')));
+
+        const right = fdEl('div', 'fd-shelf-insp-actions');
+        const otherLocs = allLocations.filter(c => c.pk !== loc.pk);
+        if (otherLocs.length && (selectedBox.reel_code || selectedBox.stock_pk)) {
+          const moveSel = fdSelect(
+            [['', 'Move this item to\u2026'], ...otherLocs.map(c => [String(c.pk), `${c.short_name}${c.is_opened ? ' (Opened)' : ' (Sealed)'}`])],
+            '',
+          );
+          const moveBtn = fdButton('Move', async () => {
+            if (!moveSel.value) return;
+            moveBtn.disabled = true;
+            try {
+              await this._moveShelfItems({
+                reels: selectedBox.reel_code ? [selectedBox.reel_code] : [],
+                stock_items: !selectedBox.reel_code && selectedBox.stock_pk ? [Number(selectedBox.stock_pk)] : [],
+                location: Number(moveSel.value),
+              }, {
+                onDone: async () => {
+                  selectedBox = null;
+                  selectedRow = null;
+                  await fetchLive();
+                },
+              });
+            } finally {
+              moveBtn.disabled = false;
+            }
+          }, { variant: 'fd-btn-primary fd-btn-sm' });
+          right.append(moveSel, moveBtn);
+        }
+        right.appendChild(fdButton('Clear', () => { selectedBox = null; selectedRow = null; renderBody(); }, { variant: 'fd-btn-subtle fd-btn-sm' }));
+        insp.append(left, right);
+        wrap.appendChild(insp);
+      }
+
+      // Actionable Overflow Relocation Panel
+      const ovfPanel = this._buildOverflowActionPanel(loc, sm, allLocations, {
+        onMoved: async () => {
+          selectedBox = null;
+          selectedRow = null;
+          await fetchLive();
+        },
+      });
+      if (ovfPanel) wrap.appendChild(ovfPanel);
+    };
+
+    const fetchLive = async () => {
+      try {
+        latestResp = await fdFetch(`${FD_API}inventory/items/?location=${encodeURIComponent(loc.pk)}&limit=500`);
+        renderBody();
+      } catch (e) {
+        wrap.replaceChildren(fdInlineError(`Could not load interactive shelf map: ${e.message}`));
+      }
+    };
+    renderBody();
+    fetchLive();
   }
 
   renderShelvesSettings() {
@@ -7652,28 +8255,37 @@ class FilamentDashboard {
       }
     }, { variant: 'fd-btn-primary fd-btn-sm' });
     actions.appendChild(saveBtn);
-    if (loc.preview_url) {
-      actions.appendChild(fdButton('Expand preview', () => this.openShelfPreviewModal(loc), { variant: 'fd-btn-subtle fd-btn-sm' }));
+    if (loc.preview_url || layout.layout_type !== 'rack') {
+      actions.appendChild(fdButton('Interactive 3D view', () => this.openShelfPreviewModal(loc), { variant: 'fd-btn-subtle fd-btn-sm' }));
     }
 
     form.append(row1, dimsRow, volText, rackField, rackHelp, notesField, errBox, actions);
     body.appendChild(form);
 
-    // Right column: cached isometric PNG preview thumbnail (for shelf/bin)
+    // Right column: cached isometric PNG preview thumbnail (click opens interactive 3D SVG viewer)
     if (loc.preview_url) {
       const prevBox = fdEl('div', 'fd-shelf-preview-box');
       const img = document.createElement('img');
       img.className = 'fd-shelf-preview-img';
       img.loading = 'lazy';
       img.alt = `Isometric preview of ${loc.short_name}`;
-      img.src = `${loc.preview_url}&width=520&height=280&_t=${this.shelfLayouts.cacheBust}`;
+      img.src = `${loc.preview_url}&width=560&height=300&_t=${this.shelfLayouts.cacheBust}`;
       img.addEventListener('click', () => this.openShelfPreviewModal(loc));
       prevBox.appendChild(img);
-      prevBox.appendChild(fdEl('div', 'fd-dim fd-shelf-preview-cap', 'Click preview to enlarge'));
+      prevBox.appendChild(fdEl('div', 'fd-dim fd-shelf-preview-cap', 'Click for interactive 3D viewer & Reel IDs'));
       body.appendChild(prevBox);
     }
 
     card.appendChild(body);
+
+    // Inline actionable Overflow Relocation banner directly on the Shelf Manager card
+    if (Number(fit.overflow_count || 0) > 0) {
+      const cardOvf = this._buildOverflowActionPanel(loc, null, data.locations || [], {
+        onMoved: () => this.renderSettings(),
+      });
+      if (cardOvf) card.appendChild(cardOvf);
+    }
+
     return card;
   }
 
@@ -9329,8 +9941,35 @@ function fdInjectStyles() {
     .fd-shelf-preview-box { display: flex; flex-direction: column; gap: 4px; align-items: center; }
     .fd-shelf-preview-img { width: 100%; border-radius: 8px; border: 1px solid var(--mantine-color-default-border); background: #0f172a; cursor: zoom-in; display: block; }
     .fd-shelf-preview-cap { font-size: 0.76rem; }
-    .fd-shelf-modal-wrap { display: flex; flex-direction: column; gap: 8px; align-items: center; }
+    .fd-shelf-modal-wrap { display: flex; flex-direction: column; gap: 10px; align-items: stretch; }
+    .fd-shelf-modal-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+    .fd-shelf-modal-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     .fd-shelf-modal-img { width: 100%; max-height: 70vh; object-fit: contain; border-radius: 8px; border: 1px solid var(--mantine-color-default-border); background: #0f172a; }
+    .fd-shelf-svg { width: 100%; height: auto; max-height: 58vh; display: block; border-radius: 10px; border: 1px solid var(--mantine-color-default-border); background: #0f172a; user-select: none; }
+    .fd-shelf-box { cursor: pointer; transition: filter 120ms ease; }
+    .fd-shelf-box:hover { filter: brightness(1.18); }
+    .fd-shelf-box.is-selected { filter: brightness(1.14) drop-shadow(0 0 6px rgba(34, 197, 94, 0.7)); }
+    .fd-shelf-hover-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-default-hover); font-size: 0.84rem; min-height: 34px; }
+    .fd-shelf-mini-swatch { display: inline-block; width: 14px; height: 14px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.28); flex: 0 0 auto; }
+    .fd-shelf-legend { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.78rem; }
+    .fd-shelf-inspector { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--mantine-color-green-6, #40c057); background: color-mix(in srgb, var(--mantine-color-green-6, #40c057) 10%, transparent); }
+    .fd-shelf-insp-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.85rem; }
+    .fd-shelf-insp-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .fd-shelf-2d-wrap { display: flex; flex-direction: column; gap: 10px; max-height: 55vh; overflow-y: auto; }
+    .fd-shelf-2d-sec { display: flex; flex-direction: column; gap: 6px; }
+    .fd-shelf-2d-sec-title { font-weight: 700; font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.8; }
+    .fd-shelf-2d-strip { display: flex; flex-wrap: wrap; gap: 8px; }
+    .fd-shelf-2d-col { width: 108px; padding: 7px; border-radius: 8px; border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-default-hover); display: flex; flex-direction: column; gap: 4px; }
+    .fd-shelf-2d-col.is-ovf-col { border-color: #38bdf8; }
+    .fd-shelf-2d-swatch { height: 26px; border-radius: 5px; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.78rem; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.75); }
+    .fd-shelf-2d-colour { font-size: 0.76rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
+    .fd-shelf-2d-codes { display: flex; flex-direction: column; gap: 3px; }
+    .fd-shelf-ovf-panel { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--mantine-color-red-6, #fa5252); background: color-mix(in srgb, var(--mantine-color-red-6, #fa5252) 10%, transparent); }
+    .fd-shelf-ovf-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.86rem; }
+    .fd-shelf-ovf-list { display: flex; flex-direction: column; gap: 6px; }
+    .fd-shelf-ovf-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-body); }
+    .fd-shelf-ovf-info { display: flex; flex-direction: column; gap: 2px; font-size: 0.84rem; }
+    .fd-shelf-ovf-custom { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
     @media (max-width: 820px) {
       .fd-shelf-card-body { grid-template-columns: minmax(0, 1fr); }
       .fd-shelf-dims-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

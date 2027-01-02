@@ -745,13 +745,26 @@ def inventory_items(scope, params) -> dict:
     if selected_loc_obj is not None:
         layout_obj = LocationLayout.objects.filter(location_id=selected_loc_obj.pk).first()
         spool_dims, refill_dims = box_dims_settings(scope.plugin)
+        is_sel_opened = scope.is_opened(selected_loc_obj.pk)
         shelf_map, _ = _compute_location_map(
             layout_obj,
             all_rows,
-            is_opened=scope.is_opened(selected_loc_obj.pk),
+            is_opened=is_sel_opened,
             spool_dims=spool_dims,
             refill_dims=refill_dims,
         )
+        ovf_units = list(shelf_map.get("unplaced_overflow") or shelf_map.get("overflow_items") or [])
+        if ovf_units:
+            shelf_map["overflow_suggestions"] = _overflow_suggestions_for_location(
+                scope,
+                source_pk=selected_loc_obj.pk,
+                source_is_opened=is_sel_opened,
+                overflow_units=ovf_units,
+                spool_dims=spool_dims,
+                refill_dims=refill_dims,
+            )
+        else:
+            shelf_map["overflow_suggestions"] = []
 
     return {
         "location": selected_location,
@@ -1608,6 +1621,77 @@ def _format_dims_str(dims: tuple[float, float, float]) -> str:
     return ",".join(f"{v:g}" for v in dims)
 
 
+def _overflow_suggestions_for_location(
+    scope,
+    *,
+    source_pk: int,
+    source_is_opened: bool,
+    overflow_units: list[dict],
+    spool_dims,
+    refill_dims,
+    all_non_structural=None,
+    rows_by_loc: dict | None = None,
+    layouts_by_loc: dict | None = None,
+) -> list[dict]:
+    """Compute ranked destination shelves/racks for overflowing boxes on source_pk."""
+    if not overflow_units:
+        return []
+    printer_ids = scope.layout.printer_ids
+    unloaded_pk = scope.layout.unloaded.pk if scope.layout.unloaded else None
+
+    if layouts_by_loc is None:
+        layouts_by_loc = {ll.location_id: ll for ll in LocationLayout.objects.all()}
+    if rows_by_loc is None:
+        index = dashboard.PartIndex(scope)
+        part_ids = list(index.parts.keys())
+        stock_qs = list(
+            StockItem.objects.filter(StockItem.IN_STOCK_FILTER, part_id__in=part_ids)
+            .select_related("part", "location")
+        )
+        rows_by_loc = defaultdict(list)
+        for r in _build_inventory_rows(scope, stock_qs, index):
+            if r["location_pk"]:
+                rows_by_loc[r["location_pk"]].append(r)
+    if all_non_structural is None:
+        all_non_structural = list(
+            StockLocation.objects.filter(structural=False)
+            .exclude(pk__in=printer_ids)
+            .order_by("pathstring", "name")
+        )
+
+    active_pks = set(rows_by_loc.keys()) | set(scope.opened_ids) | set(layouts_by_loc.keys())
+    active_pks -= printer_ids
+
+    candidates = []
+    for loc in all_non_structural:
+        if loc.pk == source_pk or loc.pk not in active_pks:
+            continue
+        if unloaded_pk is not None and loc.pk == unloaded_pk:
+            continue
+        loc_opened = scope.is_opened(loc.pk)
+        if loc_opened != source_is_opened:
+            continue
+        ll = layouts_by_loc.get(loc.pk)
+        candidates.append({
+            "pk": loc.pk,
+            "name": reels.location_name(loc),
+            "short_name": loc.name,
+            "is_opened": loc_opened,
+            "layout": _serialize_layout(ll, is_opened=loc_opened),
+            "rows": rows_by_loc.get(loc.pk, []),
+        })
+
+    return shelf_layout.recommend_overflow_destinations(
+        source_pk=source_pk,
+        source_is_opened=source_is_opened,
+        overflow_units=overflow_units,
+        candidate_locations=candidates,
+        spool_box_in=spool_dims,
+        refill_box_in=refill_dims,
+        max_results=3,
+    )
+
+
 def list_location_layouts(scope) -> dict:
     """Return active filament storage locations with geometry, Sealed/Opened tree info, and add-location options."""
     spool_dims, refill_dims = box_dims_settings(scope.plugin)
@@ -1653,12 +1737,28 @@ def list_location_layouts(scope) -> dict:
         loc_rows = rows_by_loc.get(loc.pk, [])
         layout_obj = layouts_by_loc.get(loc.pk)
         layout_dict = _serialize_layout(layout_obj, is_opened=is_opened)
-        _, fit_summary = _compute_location_map(
+        loc_map, fit_summary = _compute_location_map(
             layout_obj,
             loc_rows,
             is_opened=is_opened,
             spool_dims=spool_dims,
             refill_dims=refill_dims,
+        )
+        ovf_units = list(loc_map.get("unplaced_overflow") or loc_map.get("overflow_items") or [])
+        ovf_suggestions = (
+            _overflow_suggestions_for_location(
+                scope,
+                source_pk=loc.pk,
+                source_is_opened=is_opened,
+                overflow_units=ovf_units,
+                spool_dims=spool_dims,
+                refill_dims=refill_dims,
+                all_non_structural=all_non_structural,
+                rows_by_loc=rows_by_loc,
+                layouts_by_loc=layouts_by_loc,
+            )
+            if ovf_units
+            else []
         )
 
         # Check whether this location can safely toggle Sealed <-> Opened
@@ -1689,6 +1789,7 @@ def list_location_layouts(scope) -> dict:
             "total_items": len(loc_rows),
             "layout": layout_dict,
             "fit_summary": fit_summary,
+            "overflow_suggestions": ovf_suggestions,
             "preview_hash": preview_hash,
             "preview_url": (
                 f"/plugin/tileview/filament/inventory/location-layouts/{loc.pk}/preview.png?h={(preview_hash or '')[:12]}"
