@@ -83,6 +83,10 @@ class FilamentReel(models.Model):
     unknown_alert_dismissed_at = models.DateTimeField(null=True, blank=True)
     # Set when a user explicitly records that this reel has no RFID tag associated with it.
     no_rfid_tag_at = models.DateTimeField(null=True, blank=True)
+    # Set when RFID is unreadable through sealed packaging; auto-cleared on link, open, or no_rfid_tag.
+    rfid_deferred_at = models.DateTimeField(null=True, blank=True)
+    # Stamped when a label print job succeeds for this reel.
+    label_printed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["code"]
@@ -125,9 +129,11 @@ class ReelEvent(AppendOnly):
         SEALED = "sealed", "Marked sealed"
         QTY_ACCEPTED = "qty_accepted", "Quantity change accepted"
         NO_RFID = "no_rfid", "No RFID tag marked"
+        RFID_DEFERRED = "rfid_deferred", "RFID deferred (sealed)"
+        LABEL_PRINTED = "label_printed", "Label printed"
 
     reel = models.ForeignKey(FilamentReel, on_delete=models.PROTECT, related_name="events")
-    action = models.CharField(max_length=12, choices=Action.choices)
+    action = models.CharField(max_length=20, choices=Action.choices)
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
     user_name = models.CharField(max_length=150, blank=True)
@@ -546,3 +552,67 @@ class LabelLayout(models.Model):
 
     def __str__(self):
         return f"{self.profile_id}:{self.label_id}"
+
+
+# ── Physical shelf / rack / bin geometry for virtual inventory maps ──────────
+
+
+class LocationLayout(models.Model):
+    """Physical shelf, rack, or bin dimensions for a StockLocation used by the 3D packing engine."""
+
+    class LayoutType(models.TextChoices):
+        SHELF = "shelf", "Shelf"
+        RACK = "rack", "Rack"
+        BIN = "bin", "Bin"
+
+    class OrientationMode(models.TextChoices):
+        AUTO = "auto", "Auto (on-edge, flat overflow)"
+        ON_EDGE = "on_edge", "On-edge (spine out)"
+        FLAT = "flat", "Flat stacked"
+        MIXED = "mixed", "Mixed"
+
+    location = models.OneToOneField(
+        "stock.StockLocation",
+        on_delete=models.CASCADE,
+        related_name="tileview_layout",
+    )
+    layout_type = models.CharField(
+        max_length=12, choices=LayoutType.choices, default=LayoutType.SHELF,
+    )
+    width_in = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
+    depth_in = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
+    usable_height_in = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
+    rack_column_rows = models.JSONField(default=list, blank=True)
+    orientation_mode = models.CharField(
+        max_length=12, choices=OrientationMode.choices, default=OrientationMode.AUTO,
+    )
+    notes = models.CharField(max_length=200, blank=True)
+    cached_preview_hash = models.CharField(max_length=64, blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["location_id"]
+
+    def __str__(self):
+        return f"{self.location_id}:{self.layout_type}"
+
+    @property
+    def volume_in3(self):
+        if self.width_in is None or self.depth_in is None or self.usable_height_in is None:
+            return None
+        return self.width_in * self.depth_in * self.usable_height_in
+
+    @property
+    def normalized_rack_column_rows(self) -> list[int]:
+        raw = self.rack_column_rows
+        if not isinstance(raw, list):
+            return [10]
+        out: list[int] = []
+        for entry in raw:
+            try:
+                val = int(entry)
+            except (TypeError, ValueError):
+                continue
+            if val > 0:
+                out.append(val)
+        return out or [10]
