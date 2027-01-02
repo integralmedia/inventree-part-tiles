@@ -7297,19 +7297,7 @@ class FilamentDashboard {
     }
   }
 
-  _buildShelfSvg(shelfMap, items, { onHover, onSelect, selectedKey } = {}) {
-    const SVG_NS = 'http://www.w3.org/2000/svg';
-    const svgEl = (tag, attrs = {}, text = null) => {
-      const el = document.createElementNS(SVG_NS, tag);
-      for (const [k, v] of Object.entries(attrs)) {
-        if (v !== undefined && v !== null) el.setAttribute(k, String(v));
-      }
-      if (text !== null) el.textContent = text;
-      return el;
-    };
-
-    const ISO_KX = 0.45;
-    const ISO_KY = 0.35;
+  _buildInteractive3DViewer(shelfMap, items, { onHover, onSelect, selectedKey, selectedBox, showOverflow = true, cameraState } = {}) {
     const dims = shelfMap.dimensions || {};
     const configured = Boolean(shelfMap.dimensions_configured);
     const shelfW = Number(dims.render_width_in || dims.width_in || 48);
@@ -7321,11 +7309,13 @@ class FilamentDashboard {
     const refillD = Array.isArray(boxDims.refill_in) ? boxDims.refill_in : [7.25, 7.25, 2.5];
     const rowByKey = new Map((items || []).map(r => [r.row_key, r]));
 
+    // Build overflow boxes right outside the shelf right boundary (togglable via showOverflow)
     const overflowUnits = Array.isArray(shelfMap.unplaced_overflow) ? shelfMap.unplaced_overflow : [];
-    const ovfGap = overflowUnits.length ? Math.max(3.5, shelfW * 0.07) : 0;
+    const displayOvf = Boolean(showOverflow && overflowUnits.length);
+    const ovfGap = displayOvf ? Math.max(3.5, shelfW * 0.07) : 0;
     const ovfBoxes = [];
     let ovfZoneW = 0;
-    if (overflowUnits.length) {
+    if (displayOvf) {
       let ox = shelfW + ovfGap;
       let oy = 0;
       let colW = 0;
@@ -7355,26 +7345,172 @@ class FilamentDashboard {
       }
     }
 
+    const allBoxes = [
+      ...(shelfMap.placements || []).map(b => ({ ...b, _isOverflowZone: false })),
+      ...ovfBoxes,
+    ];
     const totalW = shelfW + (ovfBoxes.length ? (ovfGap + ovfZoneW) : 0);
-    const maxH = Math.max(shelfH, ...ovfBoxes.map(b => b.z + b.h));
+    const maxH = Math.max(shelfH, ...allBoxes.map(b => Number(b.z || 0) + Number(b.h || 0)));
+    const center = { x: totalW / 2, y: shelfD / 2, z: maxH / 2 };
 
-    const W = 960;
-    const H = 450;
-    const padL = 62;
-    const padR = 66;
-    const padT = 36;
-    const padB = 56;
-    const projW = totalW + shelfD * ISO_KX;
-    const projH = maxH + shelfD * ISO_KY;
-    const scale = Math.min((W - padL - padR) / Math.max(projW, 1), (H - padT - padB) / Math.max(projH, 1));
-    const drawW = projW * scale;
-    const drawH = projH * scale;
-    const originX = padL + ((W - padL - padR) - drawW) / 2;
-    const originY = padT + ((H - padT - padB) - drawH) / 2 + drawH;
+    // Aggregate interactive Filament Legend entries
+    const legendMap = new Map();
+    for (const b of allBoxes) {
+      const mat = String(b.type || 'Other').trim() || 'Other';
+      const col = String(b.colour || 'Unknown').trim() || 'Unknown';
+      const hx = String(b.hex || '#64748B').trim() || '#64748B';
+      const lkey = `${mat}::${col}::${hx}`;
+      if (!legendMap.has(lkey)) {
+        legendMap.set(lkey, {
+          key: lkey,
+          type: mat,
+          brand: String(b.brand || ''),
+          colour: col,
+          hex: hx,
+          spools: 0,
+          refills: 0,
+          overflow: 0,
+          rfidLinked: 0,
+          codes: [],
+        });
+      }
+      const g = legendMap.get(lkey);
+      if (b.kind === 'refill') g.refills += 1;
+      else g.spools += 1;
+      if (b._isOverflowZone) g.overflow += 1;
+      if (b.rfid_state === 'linked') g.rfidLinked += 1;
+      if (b.reel_code && !g.codes.includes(b.reel_code)) g.codes.push(b.reel_code);
+      b._legendKey = lkey;
+    }
 
-    const pt = (x, y, z) => [originX + (x + y * ISO_KX) * scale, originY - (z + y * ISO_KY) * scale];
-    const ptsStr = pts => pts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+    // Shared persistent camera state (defaults to classic isometric)
+    const cam = cameraState || { yaw: -0.54, pitch: 0.42, zoom: 1.0, panX: 0, panY: 0 };
+    let hoveredBox = null;
+    let highlightLegendKey = null;
+    let lockedLegendKey = null;
+    let hitPolys = []; // [{box, poly:[{x,y}...]}] in draw order (topmost last)
 
+    // Outer split layout: left 3D interactive canvas + controls, right interactive Filament & Box Legend
+    const shell = fdEl('div', 'fd-shelf-3d-shell');
+    const stageWrap = fdEl('div', 'fd-shelf-3d-stage');
+
+    // Camera toolbar overlay
+    const ctrlBar = fdEl('div', 'fd-shelf-3d-controls');
+    const zoomReadout = fdEl('span', 'fd-shelf-3d-zoom-lbl', `${Math.round(cam.zoom * 100)}%`);
+    const setCamera = (yaw, pitch, zoom = null, resetPan = false) => {
+      cam.yaw = yaw;
+      cam.pitch = pitch;
+      if (zoom !== null) cam.zoom = Math.max(0.6, Math.min(4.5, zoom));
+      if (resetPan) { cam.panX = 0; cam.panY = 0; }
+      zoomReadout.textContent = `${Math.round(cam.zoom * 100)}%`;
+      drawScene();
+    };
+    const presetGroup = fdEl('div', 'fd-shelf-3d-btn-group');
+    presetGroup.append(
+      fdButton('Iso', () => setCamera(-0.54, 0.42, 1.0, true), { variant: 'fd-btn-xs fd-btn-subtle' }),
+      fdButton('Front', () => setCamera(0, 0.04, 1.05, true), { variant: 'fd-btn-xs fd-btn-subtle' }),
+      fdButton('Top', () => setCamera(0, 1.48, 1.0, true), { variant: 'fd-btn-xs fd-btn-subtle' }),
+      fdButton('Back', () => setCamera(Math.PI, 0.42, 1.0, true), { variant: 'fd-btn-xs fd-btn-subtle' }),
+    );
+    const zoomGroup = fdEl('div', 'fd-shelf-3d-btn-group');
+    zoomGroup.append(
+      fdButton('−', () => setCamera(cam.yaw, cam.pitch, cam.zoom / 1.25), { variant: 'fd-btn-xs fd-btn-subtle' }),
+      zoomReadout,
+      fdButton('+', () => setCamera(cam.yaw, cam.pitch, cam.zoom * 1.25), { variant: 'fd-btn-xs fd-btn-subtle' }),
+      fdButton('Reset', () => setCamera(-0.54, 0.42, 1.0, true), { variant: 'fd-btn-xs fd-btn-subtle' }),
+    );
+    const hint = fdEl('span', 'fd-shelf-3d-hint', 'Drag to orbit 360° · Scroll to zoom for box labels · Shift+drag to pan');
+    ctrlBar.append(presetGroup, hint, zoomGroup);
+    stageWrap.appendChild(ctrlBar);
+
+    const canvas = document.createElement('canvas');
+    canvas.className = 'fd-shelf-3d-canvas';
+    stageWrap.appendChild(canvas);
+    shell.appendChild(stageWrap);
+
+    // Interactive Filament & Box Key Legend sidebar
+    const legendPane = fdEl('aside', 'fd-shelf-legend-pane');
+    const legHeader = fdEl('div', 'fd-shelf-legend-head');
+    legHeader.appendChild(fdEl('strong', '', `Filaments (${legendMap.size})`));
+    const clearFilterBtn = fdButton('Show all', () => {
+      lockedLegendKey = null;
+      highlightLegendKey = null;
+      syncLegendActive();
+      drawScene();
+    }, { variant: 'fd-btn-xs fd-btn-subtle' });
+    clearFilterBtn.hidden = true;
+    legHeader.appendChild(clearFilterBtn);
+    legendPane.appendChild(legHeader);
+
+    const legList = fdEl('div', 'fd-shelf-legend-list');
+    const legRowNodes = [];
+    const syncLegendActive = () => {
+      clearFilterBtn.hidden = !lockedLegendKey;
+      for (const { key, el } of legRowNodes) {
+        el.classList.toggle('is-active', lockedLegendKey === key);
+      }
+    };
+
+    for (const entry of legendMap.values()) {
+      const item = fdEl('button', 'fd-shelf-legend-item');
+      item.type = 'button';
+      const sw = fdEl('span', 'fd-shelf-legend-swatch');
+      sw.style.background = entry.hex;
+      const body = fdEl('div', 'fd-shelf-legend-body');
+      const line1 = fdEl('div', 'fd-shelf-legend-title', entry.colour);
+      const cntParts = [];
+      if (entry.spools) cntParts.push(`${entry.spools}S`);
+      if (entry.refills) cntParts.push(`${entry.refills}R`);
+      const metaParts = [entry.type, cntParts.join('+')];
+      if (entry.overflow) metaParts.push(`+${entry.overflow} ovf`);
+      const line2 = fdEl('div', 'fd-shelf-legend-sub', metaParts.filter(Boolean).join(' · '));
+      body.append(line1, line2);
+      if (entry.codes.length) {
+        const preview = entry.codes.slice(0, 3).join(', ') + (entry.codes.length > 3 ? ` +${entry.codes.length - 3}` : '');
+        body.appendChild(fdEl('div', 'fd-shelf-legend-codes', preview));
+      }
+      item.append(sw, body);
+      item.addEventListener('mouseenter', () => {
+        highlightLegendKey = entry.key;
+        drawScene();
+      });
+      item.addEventListener('mouseleave', () => {
+        highlightLegendKey = null;
+        drawScene();
+      });
+      item.addEventListener('click', () => {
+        lockedLegendKey = lockedLegendKey === entry.key ? null : entry.key;
+        syncLegendActive();
+        drawScene();
+      });
+      legRowNodes.push({ key: entry.key, el: item });
+      legList.appendChild(item);
+    }
+    legendPane.appendChild(legList);
+
+    // Box & Border Symbol Key
+    const boxKey = fdEl('div', 'fd-shelf-box-key');
+    boxKey.appendChild(fdEl('div', 'fd-shelf-box-key-title', 'Box & Border Key'));
+    const keyRows = [
+      ['#94a3b8', 'Ⓢ Spool (8.5×8.5×2.75") · Ⓡ Refill (7.25×7.25×2.5")'],
+      ['#22d3ee', 'Selected type · Cyan = Spools · Magenta = Refills'],
+      ['#e879f9', 'Click any box to highlight all Spools & Refills of its type'],
+      ['#38bdf8', 'Sky border = Adjacent overflow column'],
+      ['#fbbf24', 'Amber border = Flat-stacked box'],
+      ['#f87171', 'Red zone / border = Overflow / Review'],
+      ['#22c55e', 'Dot: Green=RFID · Sky=Deferred · Amber=No RFID'],
+    ];
+    for (const [col, txt] of keyRows) {
+      const kr = fdEl('div', 'fd-shelf-box-key-row');
+      const chip = fdEl('span', 'fd-shelf-box-key-chip');
+      chip.style.borderColor = col;
+      kr.append(chip, fdEl('span', '', txt));
+      boxKey.appendChild(kr);
+    }
+    legendPane.appendChild(boxKey);
+    shell.appendChild(legendPane);
+
+    // Color helpers
     const parseHex = raw => {
       let s = String(raw || '').replace('#', '').trim();
       if (s.length === 3) s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
@@ -7390,203 +7526,552 @@ class FilamentDashboard {
       return `rgb(${Math.round(rgb[0] * factor)},${Math.round(rgb[1] * factor)},${Math.round(rgb[2] * factor)})`;
     };
     const inkFor = rgb => ((0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255 >= 0.58 ? '#0f172a' : '#f8fafc');
+    const isLightRgb = rgb => ((0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255 >= 0.58);
 
-    const svg = svgEl('svg', {
-      viewBox: `0 0 ${W} ${H}`,
-      class: 'fd-shelf-svg',
-      role: 'img',
-      'aria-label': 'Interactive 3D shelf map',
-    });
+    // Topological painter's depth sort for arbitrary 360° orbit on axis-aligned boxes
+    const sortBoxesForView = (boxes, vx, vy, vz) => {
+      const n = boxes.length;
+      if (n <= 1) return boxes.slice();
+      const adj = Array.from({ length: n }, () => []);
+      const indeg = new Int32Array(n);
+      const eps = 1e-3;
+      const depthOf = b => (b.x + b.w / 2) * vx + (b.y + b.d / 2) * vy + (b.z + b.h / 2) * vz;
+      const depths = boxes.map(depthOf);
 
-    // Background + subtle gradient
-    svg.appendChild(svgEl('rect', { x: 0, y: 0, width: W, height: H, rx: 10, fill: '#0f172a' }));
+      for (let i = 0; i < n; i += 1) {
+        const a = boxes[i];
+        for (let j = i + 1; j < n; j += 1) {
+          const b = boxes[j];
+          let aBehindB = null;
+          // Check strict axis separation (Z priority for stacked layers, then Y, then X)
+          if (a.z + a.h <= b.z + eps) aBehindB = vz < 0;
+          else if (b.z + b.h <= a.z + eps) aBehindB = vz >= 0;
+          else if (a.x + a.w <= b.x + eps) aBehindB = vx < 0;
+          else if (b.x + b.w <= a.x + eps) aBehindB = vx >= 0;
+          else if (a.y + a.d <= b.y + eps) aBehindB = vy < 0;
+          else if (b.y + b.d <= a.y + eps) aBehindB = vy >= 0;
+          if (aBehindB === true) {
+            adj[i].push(j);
+            indeg[j] += 1;
+          } else if (aBehindB === false) {
+            adj[j].push(i);
+            indeg[i] += 1;
+          }
+        }
+      }
 
-    // Shelf deck & back/left enclosure
-    const fl0 = pt(0, 0, 0), fr0 = pt(shelfW, 0, 0), br0 = pt(shelfW, shelfD, 0), bl0 = pt(0, shelfD, 0);
-    const fl1 = pt(0, 0, shelfH), fr1 = pt(shelfW, 0, shelfH), br1 = pt(shelfW, shelfD, shelfH), bl1 = pt(0, shelfD, shelfH);
-    svg.appendChild(svgEl('polygon', { points: ptsStr([bl0, br0, br1, bl1]), fill: '#162032', stroke: '#475569', 'stroke-width': 1 }));
-    svg.appendChild(svgEl('polygon', { points: ptsStr([fl0, bl0, bl1, fl1]), fill: '#141d2e', stroke: '#475569', 'stroke-width': 1 }));
-    svg.appendChild(svgEl('polygon', { points: ptsStr([fl0, fr0, br0, bl0]), fill: '#1e293b', stroke: '#94a3b8', 'stroke-width': 1.2 }));
+      // Kahn's topological sort breaking ties by farthest center depth first
+      const ready = [];
+      for (let i = 0; i < n; i += 1) if (indeg[i] === 0) ready.push(i);
+      const out = [];
+      while (ready.length) {
+        let bestIdx = 0;
+        for (let k = 1; k < ready.length; k += 1) {
+          if (depths[ready[k]] > depths[ready[bestIdx]]) bestIdx = k;
+        }
+        const cur = ready.splice(bestIdx, 1)[0];
+        out.push(boxes[cur]);
+        for (const nxt of adj[cur]) {
+          indeg[nxt] -= 1;
+          if (indeg[nxt] === 0) ready.push(nxt);
+        }
+      }
+      if (out.length < n) {
+        const seen = new Set(out);
+        const rem = boxes.filter(b => !seen.has(b)).sort((a, b) => depthOf(b) - depthOf(a));
+        out.push(...rem);
+      }
+      return out;
+    };
 
-    const stepY = shelfD >= 16 ? 8.5 : Math.max(4, shelfD / 2);
-    for (let gy = stepY; gy < shelfD - 0.5; gy += stepY) {
-      const a = pt(0, gy, 0), b = pt(shelfW, gy, 0);
-      svg.appendChild(svgEl('line', { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: '#2d3a4e', 'stroke-width': 1 }));
-    }
+    const fitCanvasText = (ctx, text, maxW) => {
+      const s = String(text || '');
+      if (ctx.measureText(s).width <= maxW) return s;
+      let out = s;
+      while (out.length > 2 && ctx.measureText(`${out}…`).width > maxW) out = out.slice(0, -1);
+      return `${out}…`;
+    };
 
-    // Highlighted red dashed OVERFLOW ZONE floor pad
-    if (ovfBoxes.length) {
-      const zx0 = shelfW + ovfGap - 0.6;
-      const zx1 = shelfW + ovfGap + ovfZoneW;
-      const zfl = pt(zx0, 0, 0), zfr = pt(zx1, 0, 0), zbr = pt(zx1, shelfD, 0), zbl = pt(zx0, shelfD, 0);
-      svg.appendChild(svgEl('polygon', {
-        points: ptsStr([zfl, zfr, zbr, zbl]),
-        fill: 'rgba(185, 28, 28, 0.24)',
-        stroke: '#ef4444',
-        'stroke-width': 2,
-        'stroke-dasharray': '7 4',
-      }));
-    }
+    // Draw zoom-adaptive box label right onto a projected 3D face parallelogram [TL, TR, BR, BL]
+    const drawFaceStickerLabel = (ctx, box, fullRow, quad, faceRgb, isPrimaryFace) => {
+      const [tl, tr, br, bl] = quad;
+      const ux = tr.x - tl.x, uy = tr.y - tl.y;
+      const vx = bl.x - tl.x, vy = bl.y - tl.y;
+      let lenU = Math.hypot(ux, uy);
+      let lenV = Math.hypot(vx, vy);
+      if (lenU < 12 || lenV < 12) return;
 
-    const drawBox = box => {
-      const isOvf = Boolean(box._isOverflowZone);
-      const isSel = selectedKey && box.row_key === selectedKey;
-      const rgb = parseHex(box.hex);
-      const frontFill = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
-      const topFill = shade(rgb, 1.24);
-      const sideFill = shade(rgb, 0.72);
-      const isFlat = box.orientation === 'flat_top' || box.orientation === 'flat_stack' || box.orientation === 'flat';
-      let stroke = shade(rgb, 0.45);
-      let sw = 1;
-      if (isSel) { stroke = '#22c55e'; sw = 2.6; }
-      else if (isOvf) { stroke = '#f87171'; sw = 2; }
-      else if (box.needs_review) { stroke = '#f87171'; sw = 2; }
-      else if (isFlat) { stroke = '#fbbf24'; sw = 1.8; }
-      else if (box.is_overflow_col) { stroke = '#38bdf8'; sw = 1.8; }
+      // Reject severely foreshortened grazing angles so labels stay sharp & readable
+      const crossArea = Math.abs(ux * vy - uy * vx);
+      const obliqueness = crossArea / (lenU * lenV + 1e-6);
+      if (obliqueness < 0.28) return;
 
-      const { x, y, z, w, d, h } = box;
-      const p000 = pt(x, y, z), p100 = pt(x + w, y, z), p101 = pt(x + w, y, z + h), p001 = pt(x, y, z + h);
-      const p110 = pt(x + w, y + d, z), p111 = pt(x + w, y + d, z + h), p011 = pt(x, y + d, z + h);
+      // Orient local label space so text runs horizontally along the wider screen axis (vertical on tall spines)
+      let a = ux, b = uy, c = vx, d = vy, tx = tl.x, ty = tl.y;
+      let wPx = lenU, hPx = lenV;
+      if (lenV > lenU * 1.45 && lenV >= 34) {
+        // Rotate 90° CCW in face space: new origin = BL, new +x = TL - BL (up spine), new +y = BR - BL (across spine)
+        a = tl.x - bl.x; b = tl.y - bl.y;
+        c = br.x - bl.x; d = br.y - bl.y;
+        tx = bl.x; ty = bl.y;
+        wPx = lenV; hPx = lenU;
+      }
 
-      const g = svgEl('g', { class: `fd-shelf-box${isSel ? ' is-selected' : ''}${isOvf ? ' is-overflow' : ''}` });
-      g.appendChild(svgEl('polygon', { points: ptsStr([p100, p110, p111, p101]), fill: sideFill, stroke, 'stroke-width': sw }));
-      g.appendChild(svgEl('polygon', { points: ptsStr([p001, p101, p111, p011]), fill: topFill, stroke, 'stroke-width': sw }));
-      g.appendChild(svgEl('polygon', { points: ptsStr([p000, p100, p101, p001]), fill: frontFill, stroke, 'stroke-width': sw }));
-
-      // Facing Reel ID or S/R badge directly on front face
-      const fw = p100[0] - p000[0];
-      const fh = p000[1] - p001[1];
-      const cx = (p000[0] + p100[0]) / 2;
-      const cy = (p001[1] + p000[1]) / 2;
-      const ink = inkFor(rgb);
       const code = String(box.reel_code || '').trim();
       const kindCh = box.kind === 'refill' ? 'R' : 'S';
+      const kindWord = box.kind === 'refill' ? 'Refill' : 'Spool';
+      const ink = inkFor(faceRgb);
+      const lightBg = isLightRgb(faceRgb);
+      const rState = String(box.rfid_state || 'missing');
+      const rfidCol = rState === 'linked' ? '#22c55e' : rState === 'deferred' ? '#38bdf8' : rState === 'no_tag' ? '#94a3b8' : '#f59e0b';
+      const rfidLbl = rState === 'linked' ? 'RFID ✓' : rState === 'deferred' ? 'Deferred' : rState === 'no_tag' ? 'No Tag' : 'No RFID';
 
-      if (code && fw >= 10 && fh >= 12) {
-        if (fh > fw * 1.4 && fh >= 32) {
-          const fs = Math.max(9, Math.min(fw * 0.62, fh * 0.24, 15));
-          g.appendChild(svgEl('text', {
-            x: cx.toFixed(1),
-            y: cy.toFixed(1),
-            fill: ink,
-            'font-size': fs.toFixed(1),
-            'font-weight': 700,
-            'text-anchor': 'middle',
-            'dominant-baseline': 'central',
-            transform: `rotate(-90 ${cx.toFixed(1)} ${cy.toFixed(1)})`,
-            'pointer-events': 'none',
-          }, code));
-        } else {
-          const fs = Math.max(8, Math.min(fw * 0.34, fh * 0.48, 14));
-          g.appendChild(svgEl('text', {
-            x: cx.toFixed(1),
-            y: cy.toFixed(1),
-            fill: ink,
-            'font-size': fs.toFixed(1),
-            'font-weight': 700,
-            'text-anchor': 'middle',
-            'dominant-baseline': 'central',
-            'pointer-events': 'none',
-          }, code));
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(tl.x, tl.y); ctx.lineTo(tr.x, tr.y); ctx.lineTo(br.x, br.y); ctx.lineTo(bl.x, bl.y);
+      ctx.closePath();
+      ctx.clip();
+      ctx.transform(a / wPx, b / wPx, c / hPx, d / hPx, tx, ty);
+
+      // Strict readability rule: never render text below 10px screen-equivalent!
+      if (hPx >= 76 && wPx >= 96) {
+        // ── LOD 3 (Zoomed In Close): Full Printed Box Sticker Label ──
+        const pad = Math.max(5, Math.min(10, hPx * 0.08));
+        const sw = wPx - pad * 2;
+        const sh = hPx - pad * 2;
+        ctx.fillStyle = lightBg ? 'rgba(15, 23, 42, 0.88)' : 'rgba(248, 250, 252, 0.92)';
+        ctx.strokeStyle = box._isOverflowZone ? '#ef4444' : (lightBg ? 'rgba(148,163,184,0.45)' : 'rgba(15,23,42,0.22)');
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(pad, pad, sw, sh, 5);
+        ctx.fill();
+        ctx.stroke();
+
+        const fgMain = lightBg ? '#f8fafc' : '#0f172a';
+        const fgSub = lightBg ? '#cbd5e1' : '#334155';
+        const innerX = pad + 7;
+        const maxW = sw - 14;
+        let cy = pad + 7;
+
+        const fsHead = Math.max(10, Math.min(12, sh * 0.14));
+        const fsTitle = Math.max(11.5, Math.min(15, sh * 0.19));
+        const fsMeta = Math.max(10, Math.min(11.5, sh * 0.14));
+
+        // Brand · Material Type
+        ctx.font = `600 ${fsHead.toFixed(1)}px Inter, system-ui, sans-serif`;
+        ctx.fillStyle = fgSub;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        const topMeta = [box.brand, box.type].filter(Boolean).join(' · ') || 'Filament';
+        ctx.fillText(fitCanvasText(ctx, topMeta, maxW), innerX, cy);
+        cy += fsHead + 4;
+
+        // Colour name (bold)
+        ctx.font = `700 ${fsTitle.toFixed(1)}px Inter, system-ui, sans-serif`;
+        ctx.fillStyle = fgMain;
+        ctx.fillText(fitCanvasText(ctx, box.colour || 'Unknown', maxW), innerX, cy);
+        cy += fsTitle + 5;
+
+        // Reel ID + Spool/Refill line
+        ctx.font = `700 ${fsMeta.toFixed(1)}px ui-monospace, SFMono-Regular, monospace`;
+        ctx.fillStyle = box._isOverflowZone ? '#ef4444' : (code ? '#0284c7' : '#d97706');
+        const idLine = code ? `${code} · ${kindWord}` : `Unlabelled #${box.stock_pk || '?'} · ${kindWord}`;
+        ctx.fillText(fitCanvasText(ctx, idLine, maxW), innerX, cy);
+        cy += fsMeta + 5;
+
+        // Qty · Counted · RFID (only if fits cleanly without crowding)
+        if (cy + fsMeta + 2 <= pad + sh - 4) {
+          ctx.font = `600 ${fsMeta.toFixed(1)}px Inter, system-ui, sans-serif`;
+          ctx.fillStyle = fgSub;
+          const qtyTxt = fullRow ? `${fullRow.quantity} ${fullRow.unit || ''}`.trim() : '';
+          const cntTxt = box.counted ? 'Counted' : 'Uncounted';
+          const botLine = [qtyTxt, cntTxt, rfidLbl].filter(Boolean).join(' · ');
+          ctx.fillText(fitCanvasText(ctx, botLine, maxW - 12), innerX + 10, cy);
+          ctx.fillStyle = rfidCol;
+          ctx.beginPath();
+          ctx.arc(innerX + 4, cy + fsMeta * 0.52, 3.5, 0, Math.PI * 2);
+          ctx.fill();
         }
-      } else if (fw >= 10 && fh >= 10) {
-        const r = Math.max(4.5, Math.min(7.5, fw * 0.28, fh * 0.28));
-        g.appendChild(svgEl('circle', { cx: cx.toFixed(1), cy: cy.toFixed(1), r: r.toFixed(1), fill: 'none', stroke: ink, 'stroke-width': 1.2, 'pointer-events': 'none' }));
-        g.appendChild(svgEl('text', {
-          x: cx.toFixed(1),
-          y: (cy + 0.5).toFixed(1),
-          fill: ink,
-          'font-size': Math.max(7, r * 1.25).toFixed(1),
-          'font-weight': 700,
-          'text-anchor': 'middle',
-          'dominant-baseline': 'central',
-          'pointer-events': 'none',
-        }, kindCh));
+      } else if (hPx >= 42 && wPx >= 72) {
+        // ── LOD 2 (Medium Zoom): Compact Sticker Card (Reel ID + Colour + Kind) ──
+        const pad = Math.max(3.5, Math.min(6, hPx * 0.1));
+        const sw = wPx - pad * 2;
+        const sh = hPx - pad * 2;
+        ctx.fillStyle = lightBg ? 'rgba(15, 23, 42, 0.82)' : 'rgba(248, 250, 252, 0.88)';
+        ctx.beginPath();
+        ctx.roundRect(pad, pad, sw, sh, 4);
+        ctx.fill();
+
+        const fgMain = lightBg ? '#f8fafc' : '#0f172a';
+        const fgSub = lightBg ? '#cbd5e1' : '#334155';
+        const innerX = pad + 5;
+        const maxW = sw - 10;
+        const fs1 = Math.max(10.5, Math.min(13.5, sh * 0.34));
+        const fs2 = Math.max(10, Math.min(11, sh * 0.28));
+
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.font = `700 ${fs1.toFixed(1)}px Inter, system-ui, sans-serif`;
+        ctx.fillStyle = fgMain;
+        const headTxt = code ? `${code} · ${kindCh}` : `${kindWord} #${box.stock_pk || '?'}`;
+        ctx.fillText(fitCanvasText(ctx, headTxt, maxW - 10), innerX, pad + 4);
+
+        ctx.fillStyle = rfidCol;
+        ctx.beginPath();
+        ctx.arc(pad + sw - 7, pad + 4 + fs1 * 0.5, 3, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (pad + 6 + fs1 + fs2 <= pad + sh - 2) {
+          ctx.font = `600 ${fs2.toFixed(1)}px Inter, system-ui, sans-serif`;
+          ctx.fillStyle = fgSub;
+          ctx.fillText(fitCanvasText(ctx, `${box.colour || ''} ${box.type ? `· ${box.type}` : ''}`.trim(), maxW), innerX, pad + 6 + fs1);
+        }
+      } else if (isPrimaryFace) {
+        // ── LOD 1 (Default 1× Isometric Zoom): Crisp Reel ID or Ⓢ / Ⓡ Badge ──
+        if (code && hPx >= 14 && wPx >= 28) {
+          const fs = Math.max(10, Math.min(hPx * 0.62, wPx * 0.28, 15));
+          ctx.font = `700 ${fs.toFixed(1)}px Inter, system-ui, sans-serif`;
+          ctx.fillStyle = ink;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(fitCanvasText(ctx, code, wPx - 8), wPx / 2, hPx / 2);
+          if (wPx >= 42) {
+            ctx.fillStyle = rfidCol;
+            ctx.beginPath();
+            ctx.arc(wPx - 7, hPx / 2, 2.8, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else if (hPx >= 13 && wPx >= 13) {
+          const rad = Math.max(5.5, Math.min(8, hPx * 0.34, wPx * 0.34));
+          ctx.strokeStyle = ink;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.arc(wPx / 2, hPx / 2, rad, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.font = `700 ${Math.max(8, rad * 1.15).toFixed(1)}px Inter, system-ui, sans-serif`;
+          ctx.fillStyle = ink;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(kindCh, wPx / 2, hPx / 2 + 0.5);
+        }
       }
 
-      // Micro RFID dot near top of front face for labelled reels
-      if (code && fw >= 10 && fh >= 26) {
-        const rState = String(box.rfid_state || 'missing');
-        const dotCol = rState === 'linked' ? '#22c55e' : rState === 'deferred' ? '#38bdf8' : rState === 'no_tag' ? '#94a3b8' : '#f59e0b';
-        g.appendChild(svgEl('circle', {
-          cx: cx.toFixed(1),
-          cy: (p001[1] + 6).toFixed(1),
-          r: 2.8,
-          fill: dotCol,
-          stroke: '#0f172a',
-          'stroke-width': 0.8,
-          'pointer-events': 'none',
-        }));
-      }
-
-      const fullRow = rowByKey.get(box.row_key) || null;
-      const tip = `${code || `Unlabelled #${box.stock_pk || '?'}`} · ${box.brand ? `${box.brand} ` : ''}${box.type || ''} ${box.colour || ''} (${box.kind === 'refill' ? 'Refill' : 'Spool'})${isOvf ? ' [OVERFLOW]' : ''}`;
-      g.appendChild(svgEl('title', {}, tip));
-      g.addEventListener('mouseenter', () => { if (onHover) onHover(box, fullRow); });
-      g.addEventListener('mouseleave', () => { if (onHover) onHover(null, null); });
-      g.addEventListener('click', () => { if (onSelect) onSelect(box, fullRow); });
-      svg.appendChild(g);
+      ctx.restore();
     };
 
-    const placedSorted = [...(shelfMap.placements || [])].sort(
-      (a, b) => (a.z - b.z) || (b.y - a.y) || (a.x - b.x),
-    );
-    for (const box of placedSorted) drawBox(box);
+    const pointInPoly = (px, py, poly) => {
+      let inside = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i, i += 1) {
+        const xi = poly[i].x, yi = poly[i].y;
+        const xj = poly[j].x, yj = poly[j].y;
+        if (((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / ((yj - yi) || 1e-9) + xi)) {
+          inside = !inside;
+        }
+      }
+      return inside;
+    };
 
-    // Front shelf wireframe ceiling + right physical boundary highlight
-    const boundCol = ovfBoxes.length ? '#f87171' : '#475569';
-    svg.appendChild(svgEl('line', { x1: fl1[0], y1: fl1[1], x2: fr1[0], y2: fr1[1], stroke: '#475569', 'stroke-width': 1 }));
-    svg.appendChild(svgEl('line', { x1: fl0[0], y1: fl0[1], x2: fl1[0], y2: fl1[1], stroke: '#475569', 'stroke-width': 1 }));
-    svg.appendChild(svgEl('line', { x1: fr0[0], y1: fr0[1], x2: fr1[0], y2: fr1[1], stroke: boundCol, 'stroke-width': ovfBoxes.length ? 2.2 : 1 }));
-    svg.appendChild(svgEl('line', { x1: fr1[0], y1: fr1[1], x2: br1[0], y2: br1[1], stroke: boundCol, 'stroke-width': ovfBoxes.length ? 1.8 : 1 }));
+    const drawScene = () => {
+      const rect = canvas.getBoundingClientRect();
+      const W = Math.max(360, Math.round(rect.width || 680));
+      const H = Math.max(320, Math.round(rect.height || 440));
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+        canvas.width = Math.round(W * dpr);
+        canvas.height = Math.round(H * dpr);
+      }
 
-    // Draw overflow boxes + OVERFLOW banner pill
-    if (ovfBoxes.length) {
-      const ovfSorted = [...ovfBoxes].sort((a, b) => (b.y - a.y) || (a.x - b.x));
-      for (const ob of ovfSorted) drawBox(ob);
-      const zTop = pt(shelfW + ovfGap + ovfZoneW / 2, shelfD, maxH);
-      const lx = Math.min(W - 86, zTop[0]);
-      const ly = Math.max(20, zTop[1] - 18);
-      const txt = `OVERFLOW (+${overflowUnits.length})`;
-      const pw = txt.length * 7.4 + 18;
-      svg.appendChild(svgEl('rect', { x: lx - pw / 2, y: ly - 11, width: pw, height: 22, rx: 6, fill: '#7f1d1d', stroke: '#f87171', 'stroke-width': 1.4 }));
-      svg.appendChild(svgEl('text', { x: lx, y: ly, fill: '#fecaca', 'font-size': 11, 'font-weight': 700, 'text-anchor': 'middle', 'dominant-baseline': 'central' }, txt));
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+
+      // Background
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, W, H);
+
+      const cyaw = Math.cos(cam.yaw), syaw = Math.sin(cam.yaw);
+      const cpitch = Math.cos(cam.pitch), spitch = Math.sin(cam.pitch);
+      // Camera view direction (from viewer into scene)
+      const vx = syaw * cpitch;
+      const vy = cyaw * cpitch;
+      const vz = -spitch;
+
+      // Fit scene bounding sphere comfortably at zoom = 1.0
+      const diag = Math.hypot(totalW, shelfD, maxH);
+      const baseScale = Math.min((W - 92) / Math.max(diag * 0.92, 12), (H - 84) / Math.max(diag * 0.62, 10));
+      const scale = baseScale * cam.zoom;
+      const cx0 = W / 2 + cam.panX;
+      const cy0 = H / 2 + cam.panY;
+
+      const proj = (wx, wy, wz) => {
+        const dx = wx - center.x;
+        const dy = wy - center.y;
+        const dz = wz - center.z;
+        const rx = dx * cyaw - dy * syaw;
+        const ry = dx * syaw + dy * cyaw;
+        const sx = cx0 + rx * scale;
+        const sy = cy0 - (dz * cpitch + ry * spitch) * scale;
+        return { x: sx, y: sy };
+      };
+
+      const drawPoly = (pts, { fill, stroke, lineWidth = 1, dash = null } = {}) => {
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.closePath();
+        if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+        if (stroke) {
+          ctx.save();
+          if (dash) ctx.setLineDash(dash);
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = lineWidth;
+          ctx.stroke();
+          ctx.restore();
+        }
+      };
+
+      // Shelf floor deck
+      const fl0 = proj(0, 0, 0), fr0 = proj(shelfW, 0, 0), br0 = proj(shelfW, shelfD, 0), bl0 = proj(0, shelfD, 0);
+      const fl1 = proj(0, 0, shelfH), fr1 = proj(shelfW, 0, shelfH), br1 = proj(shelfW, shelfD, shelfH), bl1 = proj(0, shelfD, shelfH);
+      drawPoly([fl0, fr0, br0, bl0], { fill: '#1e293b', stroke: '#64748b', lineWidth: 1.2 });
+
+      // Subtle depth gridlines on floor
+      ctx.strokeStyle = '#2d3a4e';
+      ctx.lineWidth = 1;
+      const stepY = shelfD >= 16 ? 8.5 : Math.max(4, shelfD / 2);
+      for (let gy = stepY; gy < shelfD - 0.5; gy += stepY) {
+        const a = proj(0, gy, 0), b = proj(shelfW, gy, 0);
+        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+      }
+
+      // Highlighted red dashed OVERFLOW ZONE floor pad
+      if (ovfBoxes.length) {
+        const zx0 = shelfW + ovfGap - 0.6;
+        const zx1 = shelfW + ovfGap + ovfZoneW;
+        drawPoly(
+          [proj(zx0, 0, 0), proj(zx1, 0, 0), proj(zx1, shelfD, 0), proj(zx0, shelfD, 0)],
+          { fill: 'rgba(185, 28, 28, 0.24)', stroke: '#ef4444', lineWidth: 2, dash: [7, 4] },
+        );
+      }
+
+      // Render all boxes in pop-free 360° topological painter's order
+      const sorted = sortBoxesForView(allBoxes, vx, vy, vz);
+      const activeFilterKey = highlightLegendKey || lockedLegendKey;
+      hitPolys = [];
+
+      // 6 faces with outward normals & canonical [TL, TR, BR, BL] corners for upright label orientation
+      const faceDefs = [
+        { name: 'front', n: [0, -1, 0], shade: 1.0, primary: true, corners: b => [proj(b.x, b.y, b.z + b.h), proj(b.x + b.w, b.y, b.z + b.h), proj(b.x + b.w, b.y, b.z), proj(b.x, b.y, b.z)] },
+        { name: 'back', n: [0, 1, 0], shade: 0.92, primary: true, corners: b => [proj(b.x + b.w, b.y + b.d, b.z + b.h), proj(b.x, b.y + b.d, b.z + b.h), proj(b.x, b.y + b.d, b.z), proj(b.x + b.w, b.y + b.d, b.z)] },
+        { name: 'left', n: [-1, 0, 0], shade: 0.76, primary: false, corners: b => [proj(b.x, b.y + b.d, b.z + b.h), proj(b.x, b.y, b.z + b.h), proj(b.x, b.y, b.z), proj(b.x, b.y + b.d, b.z)] },
+        { name: 'right', n: [1, 0, 0], shade: 0.72, primary: false, corners: b => [proj(b.x + b.w, b.y, b.z + b.h), proj(b.x + b.w, b.y + b.d, b.z + b.h), proj(b.x + b.w, b.y + b.d, b.z), proj(b.x + b.w, b.y, b.z)] },
+        { name: 'top', n: [0, 0, 1], shade: 1.22, primary: false, corners: b => [proj(b.x, b.y + b.d, b.z + b.h), proj(b.x + b.w, b.y + b.d, b.z + b.h), proj(b.x + b.w, b.y, b.z + b.h), proj(b.x, b.y, b.z + b.h)] },
+        { name: 'bottom', n: [0, 0, -1], shade: 0.62, primary: false, corners: b => [proj(b.x, b.y, b.z), proj(b.x + b.w, b.y, b.z), proj(b.x + b.w, b.y + b.d, b.z), proj(b.x, b.y + b.d, b.z)] },
+      ];
+
+      // Determine visible faces once for current camera angle
+      const visibleFaces = faceDefs.filter(f => (f.n[0] * vx + f.n[1] * vy + f.n[2] * vz) < -1e-4);
+      const selectedType = selectedBox ? String(selectedBox.type || '').trim() : '';
+
+      for (const box of sorted) {
+        const isSel = selectedKey && box.row_key === selectedKey;
+        const isHov = hoveredBox === box;
+        const sameTypeMatch = Boolean(selectedType && String(box.type || '').trim() === selectedType);
+        const isDimmed = Boolean(
+          (activeFilterKey && box._legendKey !== activeFilterKey && !isSel)
+          || (!activeFilterKey && selectedType && !sameTypeMatch),
+        );
+        const rgb = parseHex(box.hex);
+        const isFlat = box.orientation === 'flat_top' || box.orientation === 'flat_stack' || box.orientation === 'flat';
+
+        let stroke = shade(rgb, 0.42);
+        let sw = 1;
+        let highlightTint = null;
+        if (isSel) {
+          stroke = '#22c55e';
+          sw = 3.0;
+          highlightTint = box.kind === 'refill' ? 'rgba(232, 121, 249, 0.20)' : 'rgba(34, 211, 238, 0.20)';
+        } else if (sameTypeMatch) {
+          // Two distinct highlight colors for same filament type: Cyan for Spools, Magenta for Refills
+          stroke = box.kind === 'refill' ? '#e879f9' : '#22d3ee';
+          sw = 2.6;
+          highlightTint = box.kind === 'refill' ? 'rgba(232, 121, 249, 0.16)' : 'rgba(34, 211, 238, 0.16)';
+        } else if (isHov) {
+          stroke = '#f8fafc';
+          sw = 2.2;
+        } else if (box._isOverflowZone || box.needs_review) {
+          stroke = '#f87171';
+          sw = 1.9;
+        } else if (isFlat) {
+          stroke = '#fbbf24';
+          sw = 1.7;
+        } else if (box.is_overflow_col) {
+          stroke = '#38bdf8';
+          sw = 1.7;
+        }
+
+        const fullRow = rowByKey.get(box.row_key) || null;
+        ctx.save();
+        if (isDimmed) ctx.globalAlpha = 0.22;
+
+        for (const f of visibleFaces) {
+          const quad = f.corners(box);
+          const shadedFill = shade(rgb, isHov ? Math.min(1.35, f.shade + 0.1) : f.shade);
+          drawPoly(quad, { fill: shadedFill, stroke, lineWidth: sw });
+          if (highlightTint) {
+            drawPoly(quad, { fill: highlightTint });
+          }
+          drawFaceStickerLabel(ctx, box, fullRow, quad, rgb, f.primary);
+          hitPolys.push({ box, poly: quad });
+        }
+        ctx.restore();
+      }
+
+      // Shelf wireframe overlay (subtle edges showing full usable W x D x H envelope)
+      const wireEdges = [
+        [fl0, fl1], [fr0, fr1], [br0, br1], [bl0, bl1],
+        [fl1, fr1], [fr1, br1], [br1, bl1], [bl1, fl1],
+      ];
+      ctx.save();
+      for (const [pA, pB] of wireEdges) {
+        const isRightBound = ovfBoxes.length && ((pA === fr0 && pB === fr1) || (pA === fr1 && pB === br1));
+        ctx.strokeStyle = isRightBound ? '#f87171' : 'rgba(148, 163, 184, 0.34)';
+        ctx.lineWidth = isRightBound ? 2 : 1;
+        ctx.beginPath(); ctx.moveTo(pA.x, pA.y); ctx.lineTo(pB.x, pB.y); ctx.stroke();
+      }
+      ctx.restore();
+
+      // Dynamic 3D Dimension Pill Callouts (rotate cleanly with the shelf!)
+      const rulerCol = configured ? '#94a3b8' : '#fbbf24';
+      const pillBg = configured ? 'rgba(22, 34, 52, 0.92)' : 'rgba(66, 42, 10, 0.94)';
+      const pillFg = configured ? '#e2e8f0' : '#fde047';
+      const drawPill3D = (pt2, label, bg = pillBg, border = rulerCol, fg = pillFg) => {
+        ctx.save();
+        ctx.font = '700 11px Inter, system-ui, sans-serif';
+        const tw = ctx.measureText(label).width;
+        const pw = tw + 14;
+        const ph = 20;
+        const px = Math.max(pw / 2 + 6, Math.min(W - pw / 2 - 6, pt2.x));
+        const py = Math.max(ph / 2 + 38, Math.min(H - ph / 2 - 8, pt2.y));
+        ctx.fillStyle = bg;
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.roundRect(px - pw / 2, py - ph / 2, pw, ph, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = fg;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, px, py + 0.5);
+        ctx.restore();
+      };
+
+      drawPill3D(proj(shelfW / 2, -2.2, 0), configured ? `W: ${shelfW}"` : `W: ~${shelfW}" (unset)`);
+      drawPill3D(proj(-2.2, 0, shelfH / 2), configured ? `H: ${shelfH}"` : `H: ~${shelfH}"`);
+      drawPill3D(proj(shelfW + (ovfBoxes.length ? ovfGap + ovfZoneW : 0) + 2.2, shelfD / 2, 0), configured ? `D: ${shelfD}"` : `D: ~${shelfD}"`);
+
+      if (ovfBoxes.length) {
+        drawPill3D(
+          proj(shelfW + ovfGap + ovfZoneW / 2, shelfD / 2, maxH + 2.2),
+          `OVERFLOW (+${overflowUnits.length})`,
+          'rgba(127, 29, 29, 0.94)',
+          '#f87171',
+          '#fecaca',
+        );
+      }
+    };
+
+    // Pointer interaction: drag to orbit 360°, Shift/right-drag to pan, wheel to zoom, click to select
+    let dragging = false;
+    let dragMode = 'orbit';
+    let dragMoved = false;
+    let lastX = 0;
+    let lastY = 0;
+
+    const hitTest = (clientX, clientY) => {
+      const rect = canvas.getBoundingClientRect();
+      const px = clientX - rect.left;
+      const py = clientY - rect.top;
+      for (let i = hitPolys.length - 1; i >= 0; i -= 1) {
+        if (pointInPoly(px, py, hitPolys[i].poly)) return hitPolys[i].box;
+      }
+      return null;
+    };
+
+    canvas.addEventListener('contextmenu', e => e.preventDefault());
+    canvas.addEventListener('pointerdown', e => {
+      dragging = true;
+      dragMoved = false;
+      dragMode = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit';
+      lastX = e.clientX;
+      lastY = e.clientY;
+      canvas.setPointerCapture(e.pointerId);
+      canvas.style.cursor = 'grabbing';
+    });
+    canvas.addEventListener('pointermove', e => {
+      if (dragging) {
+        const dx = e.clientX - lastX;
+        const dy = e.clientY - lastY;
+        if (Math.hypot(dx, dy) > 2) dragMoved = true;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        if (dragMode === 'pan') {
+          cam.panX += dx;
+          cam.panY += dy;
+        } else {
+          cam.yaw -= dx * 0.009;
+          cam.pitch = Math.max(-0.25, Math.min(1.52, cam.pitch + dy * 0.008));
+        }
+        drawScene();
+        return;
+      }
+      const hit = hitTest(e.clientX, e.clientY);
+      if (hit !== hoveredBox) {
+        hoveredBox = hit;
+        canvas.style.cursor = hit ? 'pointer' : 'grab';
+        drawScene();
+        if (onHover) onHover(hit, hit ? (rowByKey.get(hit.row_key) || null) : null);
+      }
+    });
+    const endDrag = e => {
+      if (!dragging) return;
+      dragging = false;
+      try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+      canvas.style.cursor = hoveredBox ? 'pointer' : 'grab';
+      if (!dragMoved && e.button === 0) {
+        const hit = hitTest(e.clientX, e.clientY);
+        if (hit && onSelect) onSelect(hit, rowByKey.get(hit.row_key) || null);
+      }
+    };
+    canvas.addEventListener('pointerup', endDrag);
+    canvas.addEventListener('pointercancel', endDrag);
+    canvas.addEventListener('mouseleave', () => {
+      if (!dragging && hoveredBox) {
+        hoveredBox = null;
+        drawScene();
+        if (onHover) onHover(null, null);
+      }
+    });
+    canvas.addEventListener('wheel', e => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      cam.zoom = Math.max(0.6, Math.min(4.5, cam.zoom * factor));
+      zoomReadout.textContent = `${Math.round(cam.zoom * 100)}%`;
+      drawScene();
+    }, { passive: false });
+
+    // Trigger initial render once attached to DOM + respond to resize
+    requestAnimationFrame(drawScene);
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => drawScene());
+      ro.observe(stageWrap);
     }
 
-    // Crisp vector dimension rulers (Width, Height, Depth)
-    const rulerCol = configured ? '#94a3b8' : '#fbbf24';
-    const pillBg = configured ? '#162234' : '#422a0a';
-    const pillFg = configured ? '#e2e8f0' : '#fde047';
-    const drawPill = (cx, cy, label) => {
-      const pw = label.length * 6.8 + 16;
-      svg.appendChild(svgEl('rect', { x: cx - pw / 2, y: cy - 10, width: pw, height: 20, rx: 5, fill: pillBg, stroke: rulerCol, 'stroke-width': 1 }));
-      svg.appendChild(svgEl('text', { x: cx, y: cy, fill: pillFg, 'font-size': 11, 'font-weight': 700, 'text-anchor': 'middle', 'dominant-baseline': 'central' }, label));
-    };
-
-    // Width ruler (bottom front)
-    const wy = fl0[1] + 22;
-    svg.appendChild(svgEl('line', { x1: fl0[0], y1: fl0[1] + 4, x2: fl0[0], y2: wy + 5, stroke: rulerCol, 'stroke-width': 1.2 }));
-    svg.appendChild(svgEl('line', { x1: fr0[0], y1: fr0[1] + 4, x2: fr0[0], y2: wy + 5, stroke: rulerCol, 'stroke-width': 1.2 }));
-    svg.appendChild(svgEl('line', { x1: fl0[0], y1: wy, x2: fr0[0], y2: wy, stroke: rulerCol, 'stroke-width': 1.2 }));
-    drawPill((fl0[0] + fr0[0]) / 2, wy, configured ? `W: ${shelfW}"` : `W: ~${shelfW}" (unset)`);
-
-    // Height ruler (left front)
-    const hx = fl0[0] - 18;
-    svg.appendChild(svgEl('line', { x1: fl0[0] - 4, y1: fl0[1], x2: hx - 5, y2: fl0[1], stroke: rulerCol, 'stroke-width': 1.2 }));
-    svg.appendChild(svgEl('line', { x1: fl1[0] - 4, y1: fl1[1], x2: hx - 5, y2: fl1[1], stroke: rulerCol, 'stroke-width': 1.2 }));
-    svg.appendChild(svgEl('line', { x1: hx, y1: fl0[1], x2: hx, y2: fl1[1], stroke: rulerCol, 'stroke-width': 1.2 }));
-    drawPill(Math.max(34, hx - 12), (fl0[1] + fl1[1]) / 2, configured ? `H: ${shelfH}"` : `H: ~${shelfH}"`);
-
-    // Depth ruler (right side)
-    const dAnchorX = ovfBoxes.length ? (shelfW + ovfGap + ovfZoneW) : shelfW;
-    const df0 = pt(dAnchorX, 0, 0), db0 = pt(dAnchorX, shelfD, 0);
-    svg.appendChild(svgEl('line', { x1: df0[0] + 12, y1: df0[1] + 6, x2: db0[0] + 12, y2: db0[1] + 6, stroke: rulerCol, 'stroke-width': 1.2 }));
-    drawPill(Math.min(W - 36, (df0[0] + db0[0]) / 2 + 24), (df0[1] + db0[1]) / 2 + 6, configured ? `D: ${shelfD}"` : `D: ~${shelfD}"`);
-
-    return svg;
+    return shell;
   }
 
-  _buildShelf2DSpine(shelfMap, items, { onSelect, selectedKey } = {}) {
+  _buildShelf2DSpine(shelfMap, items, { onSelect, selectedKey, selectedType } = {}) {
     const rowByKey = new Map((items || []).map(r => [r.row_key, r]));
     const wrap = fdEl('div', 'fd-shelf-2d-wrap');
     const sections = shelfMap.sections || [];
@@ -7595,7 +8080,9 @@ class FilamentDashboard {
       return wrap;
     }
     for (const sec of sections) {
-      const secBox = fdEl('div', 'fd-shelf-2d-sec');
+      const secMatch = Boolean(selectedType && sec.type === selectedType);
+      const secDim = Boolean(selectedType && !secMatch);
+      const secBox = fdEl('div', `fd-shelf-2d-sec${secDim ? ' is-dimmed' : ''}`);
       secBox.appendChild(fdEl('div', 'fd-shelf-2d-sec-title', sec.type || 'Other'));
       const strip = fdEl('div', 'fd-shelf-2d-strip');
       for (const col of (sec.columns || [])) {
@@ -7611,6 +8098,10 @@ class FilamentDashboard {
           const pBtn = fdButton(lbl, () => { if (onSelect && row) onSelect(row, row); }, {
             variant: `fd-btn-xs ${selectedKey === rk ? 'fd-btn-primary' : 'fd-btn-subtle'}`,
           });
+          if (secMatch && row) {
+            pBtn.style.borderColor = row.kind === 'refill' ? '#e879f9' : '#22d3ee';
+            pBtn.style.borderWidth = '2px';
+          }
           pills.appendChild(pBtn);
         }
         card.appendChild(pills);
@@ -7709,16 +8200,18 @@ class FilamentDashboard {
     const modal = fdModal({
       title: `Virtual Shelf Viewer · ${loc.short_name}`,
       subtitle: `${loc.name}${loc.fit_summary?.headline ? ` · ${loc.fit_summary.headline}` : ''}`,
-      width: 1020,
+      width: 1120,
     });
     const wrap = fdEl('div', 'fd-shelf-modal-wrap');
     modal.body.replaceChildren(wrap);
     modal.setFooter(fdButton('Close', () => modal.close(), { variant: 'fd-btn-subtle' }));
 
     let mode = '3d';
+    let showOverflow = true;
     let selectedBox = null;
     let selectedRow = null;
     let latestResp = null;
+    const cameraState = { yaw: -0.54, pitch: 0.42, zoom: 1.0, panX: 0, panY: 0 };
 
     const allLocations = this.shelfLayouts.data?.locations || [];
 
@@ -7732,8 +8225,9 @@ class FilamentDashboard {
       const items = latestResp.items || [];
       const dims = sm?.dimensions || {};
       const fit = sm?.fit || loc.fit_summary || {};
+      const ovfCount = (sm?.unplaced_overflow || []).length || Number(fit.overflow_count || 0);
 
-      // Top bar: view mode switcher + dimension/volume badges
+      // Top bar: view mode switcher + overflow toggle + dimension/volume badges
       const topBar = fdEl('div', 'fd-shelf-modal-bar');
       const seg = fdEl('div', 'fd-shelf-seg');
       for (const [k, label] of [['3d', 'Interactive 3D'], ['2d', '2D Front-Spine'], ['png', 'Static PNG']]) {
@@ -7742,6 +8236,16 @@ class FilamentDashboard {
           mode = k;
           renderBody();
         }, { variant: `fd-btn-sm ${mode === k ? 'fd-btn-primary' : 'fd-btn-subtle'}` }));
+      }
+      if (ovfCount > 0 && (mode === '3d' || mode === 'png')) {
+        seg.appendChild(fdButton(
+          `${showOverflow ? '✓ ' : ''}Show Overflow (+${ovfCount})`,
+          () => {
+            showOverflow = !showOverflow;
+            renderBody();
+          },
+          { variant: `fd-btn-sm ${showOverflow ? 'fd-btn-danger-subtle' : 'fd-btn-subtle'}` },
+        ));
       }
       topBar.appendChild(seg);
 
@@ -7784,31 +8288,36 @@ class FilamentDashboard {
       };
 
       if (mode === '3d' && sm && sm.layout_type !== 'rack') {
-        wrap.appendChild(this._buildShelfSvg(sm, items, {
+        wrap.appendChild(this._buildInteractive3DViewer(sm, items, {
           selectedKey: selectedBox?.row_key || null,
+          selectedBox,
+          showOverflow,
+          cameraState,
           onHover: updateHover,
           onSelect: (box, row) => {
-            selectedBox = box;
-            selectedRow = row;
+            if (selectedBox && selectedBox.row_key === box.row_key) {
+              selectedBox = null;
+              selectedRow = null;
+            } else {
+              selectedBox = box;
+              selectedRow = row;
+            }
             renderBody();
           },
         }));
         wrap.appendChild(hoverBar);
-        const legend = fdEl('div', 'fd-shelf-legend');
-        legend.append(
-          fdBadge('On-edge', 'fd-badge-variant'),
-          fdBadge('Sky border = Overflow col', 'fd-badge-blue'),
-          fdBadge('Amber = Flat-stacked', 'fd-badge-amber'),
-          fdBadge('Red zone = Does not fit', 'fd-badge-red'),
-          fdEl('span', 'fd-dim', 'Top dot: Green=RFID linked · Blue=Deferred · Amber=Missing RFID'),
-        );
-        wrap.appendChild(legend);
       } else if (mode === '2d' && sm) {
         wrap.appendChild(this._buildShelf2DSpine(sm, items, {
           selectedKey: selectedBox?.row_key || null,
+          selectedType: selectedBox?.type || '',
           onSelect: (box, row) => {
-            selectedBox = box;
-            selectedRow = row;
+            if (selectedBox && selectedBox.row_key === box.row_key) {
+              selectedBox = null;
+              selectedRow = null;
+            } else {
+              selectedBox = box;
+              selectedRow = row;
+            }
             renderBody();
           },
         }));
@@ -7816,11 +8325,11 @@ class FilamentDashboard {
         const img = document.createElement('img');
         img.className = 'fd-shelf-modal-img';
         img.alt = `Isometric 3D shelf preview of ${loc.short_name}`;
-        img.src = `${loc.preview_url}&width=940&height=500&_t=${this.shelfLayouts.cacheBust}`;
+        img.src = `${loc.preview_url}&width=960&height=520&overflow=${showOverflow ? '1' : '0'}&_t=${this.shelfLayouts.cacheBust}`;
         wrap.appendChild(img);
       }
 
-      // Selected box quick-inspector & move bar
+      // Selected box quick-inspector + filament type Spool/Refill highlight summary & move bar
       if (selectedBox) {
         const row = selectedRow || items.find(r => r.row_key === selectedBox.row_key);
         const insp = fdEl('div', 'fd-shelf-inspector');
@@ -7837,6 +8346,20 @@ class FilamentDashboard {
           selectedBox._isOverflowZone ? 'OVERFLOW' : (selectedBox.orientation || 'on_edge'),
         ].filter(Boolean);
         left.appendChild(fdEl('span', 'fd-dim', subParts.join(' · ')));
+
+        // Count same-type Spools vs Refills highlighted on this shelf
+        const selType = String(selectedBox.type || '').trim();
+        if (selType && sm) {
+          const allU = [...(sm.placements || []), ...(showOverflow ? (sm.unplaced_overflow || []) : [])];
+          const sameType = allU.filter(b => String(b.type || '').trim() === selType);
+          const spCnt = sameType.filter(b => b.kind !== 'refill').length;
+          const rfCnt = sameType.filter(b => b.kind === 'refill').length;
+          const hlWrap = fdEl('span', 'fd-shelf-hl-pills');
+          const spPill = fdEl('span', 'fd-shelf-hl-spool', `Cyan: ${spCnt} ${selType} Spool${spCnt === 1 ? '' : 's'}`);
+          const rfPill = fdEl('span', 'fd-shelf-hl-refill', `Magenta: ${rfCnt} ${selType} Refill${rfCnt === 1 ? '' : 's'}`);
+          hlWrap.append(spPill, rfPill);
+          left.appendChild(hlWrap);
+        }
 
         const right = fdEl('div', 'fd-shelf-insp-actions');
         const otherLocs = allLocations.filter(c => c.pk !== loc.pk);
@@ -9691,320 +10214,4 @@ function fdInjectStyles() {
     .fd-printer-row .fd-item-title { display: flex; align-items: center; gap: 8px; }
     .fd-ams-settings { padding: 4px 12px 6px 24px; }
     .fd-cert { margin: 4px 12px 8px; }
-    .fd-fingerprint { word-break: break-all; font-size: 0.78rem; }
-    .fd-tag-list { display: flex; flex-direction: column; gap: 2px; }
-    .fd-tag-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .fd-printer-banner { flex-direction: row; align-items: center; gap: 12px; margin-bottom: 8px; }
-    .fd-printer-banner .fd-banner-text { flex: 1; }
-
-    /* Color spectrum */
-    .fd-spectrum-wrap { margin: 8px 12px 2px; }
-    .fd-spectrum-wrap:empty { display: none; }
-    .fd-spectrum {
-      border: 1px solid var(--mantine-color-default-border); border-radius: 10px;
-      background: var(--mantine-color-body); padding: 10px 14px 12px;
-    }
-    .fd-sp-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; }
-    .fd-sp-head-left, .fd-sp-head-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
-    .fd-sp-title-btn {
-      border: none; background: transparent; padding: 2px 4px 2px 0; font-weight: 600; font-size: 0.88rem;
-      color: var(--mantine-color-text); gap: 5px;
-    }
-    .fd-sp-title-btn:hover:not(:disabled) { background: transparent; color: var(--mantine-color-blue-text, var(--mantine-color-text)); }
-    .fd-sp-title-btn .fd-icon { color: var(--mantine-color-dimmed); transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1); }
-    .fd-sp-chev-shut { transform: rotate(-90deg); }
-    .fd-sp-totals { font-size: 0.78rem; }
-    .fd-sp-filter-chip {
-      padding: 2px 8px; border-radius: 999px; font-size: 0.74rem; gap: 5px;
-      background: var(--mantine-color-blue-light); color: var(--mantine-color-blue-text, var(--mantine-color-blue-filled));
-      border-color: transparent;
-    }
-    .fd-sp-legend { display: inline-flex; align-items: center; gap: 10px; font-size: 0.73rem; margin-right: 4px; }
-    .fd-sp-legend-item { display: inline-flex; align-items: center; gap: 5px; }
-    .fd-sp-key { display: inline-block; width: 9px; height: 9px; border-radius: 2.5px; }
-    .fd-sp-key-sealed { background: var(--mantine-color-dimmed); }
-    .fd-sp-key-open {
-      background: repeating-linear-gradient(-45deg, var(--mantine-color-dimmed) 0 1.5px, transparent 1.5px 3.5px);
-      box-shadow: inset 0 0 0 1px var(--mantine-color-dimmed);
-    }
-    .fd-sp-key-empty { height: 3.5px; border-radius: 999px; background: var(--mantine-color-dimmed); opacity: 0.45; }
-    .fd-sp-seg {
-      display: inline-flex; padding: 2px; border-radius: 7px;
-      background: var(--mantine-color-default-hover); border: 1px solid var(--mantine-color-default-border);
-    }
-    .fd-sp-seg-btn {
-      border: none; background: transparent; padding: 3px 9px; border-radius: 5px; font-size: 0.74rem;
-      color: var(--mantine-color-dimmed); font-weight: 500;
-    }
-    .fd-sp-seg-btn:hover:not(:disabled) { background: transparent; color: var(--mantine-color-text); }
-    .fd-sp-seg-on {
-      background: var(--mantine-color-body) !important; color: var(--mantine-color-text) !important;
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
-    }
-    .fd-sp-pill {
-      padding: 4px 10px; border-radius: 999px; font-size: 0.74rem; background: transparent;
-      color: var(--mantine-color-dimmed); border-color: var(--mantine-color-default-border);
-    }
-    .fd-sp-pill-on {
-      background: var(--mantine-color-default-hover); color: var(--mantine-color-text);
-      border-color: color-mix(in srgb, var(--mantine-color-text) 24%, var(--mantine-color-default-border));
-    }
-    .fd-sp-body { margin-top: 10px; }
-    .fd-sp-empty-msg { padding: 18px 0; text-align: center; font-size: 0.82rem; }
-    .fd-sp-row { display: flex; align-items: flex-end; gap: 20px; overflow-x: auto; padding: 2px 2px 2px; }
-    .fd-sp-section { display: flex; flex-direction: column; min-width: 0; }
-    .fd-sp-top {
-      display: flex; justify-content: flex-end; min-height: 15px; padding-bottom: 2px;
-      border-top: 1px solid color-mix(in srgb, var(--mantine-color-default-border) 55%, transparent);
-    }
-    .fd-sp-max { font-size: 0.67rem; letter-spacing: 0.01em; line-height: 1.2; padding-top: 2px; white-space: nowrap; }
-    .fd-sp-track { height: 112px; display: flex; align-items: flex-end; gap: 2px; padding: 4px 0 2px; }
-    .fd-sp-bar {
-      position: relative; flex: 1 1 0; min-width: 5px; max-width: 32px; height: 100%;
-      padding: 0; margin: 0; border: none; background: transparent; cursor: pointer;
-      display: flex; align-items: flex-end; border-radius: 5px;
-      transition: opacity 150ms ease, transform 150ms ease;
-    }
-    .fd-sp-bar:focus-visible { outline: 2px solid var(--mantine-color-blue-filled); outline-offset: 2px; }
-    .fd-sp-bar-dim { opacity: 0.28; }
-    .fd-sp-bar-dim:hover, .fd-sp-bar-dim:focus-visible { opacity: 0.78; }
-    .fd-sp-bar-selected .fd-sp-stack, .fd-sp-bar-selected .fd-sp-empty {
-      box-shadow: 0 0 0 2px var(--mantine-color-body), 0 0 0 3.5px var(--mantine-color-blue-filled);
-    }
-    .fd-sp-stack {
-      width: 100%; display: flex; flex-direction: column; border-radius: 5px 5px 3px 3px; overflow: hidden;
-      transition: height 260ms cubic-bezier(0.22, 1, 0.36, 1), transform 150ms ease, filter 150ms ease;
-    }
-    .fd-sp-bar:hover .fd-sp-stack { filter: brightness(1.04); transform: translateY(-1px); }
-    .fd-sp-seg-sealed {
-      width: 100%; min-height: 2px; border-radius: 3px 3px 2px 2px;
-      box-shadow: inset 0 0 0 1px var(--fd-bar-edge, rgba(0, 0, 0, 0.14));
-    }
-    .fd-sp-seg-open {
-      position: relative; width: 100%; min-height: 3px; border-radius: 5px 5px 2px 2px; overflow: hidden;
-      box-shadow: inset 0 0 0 1px var(--fd-bar-edge, rgba(0, 0, 0, 0.14));
-    }
-    .fd-sp-seg-open::after {
-      content: ''; position: absolute; inset: 0; pointer-events: none;
-      background: repeating-linear-gradient(
-        -45deg,
-        var(--fd-hatch-a, rgba(255, 255, 255, 0.28)) 0 2.5px,
-        var(--fd-hatch-b, rgba(0, 0, 0, 0.05)) 2.5px 5px
-      );
-    }
-    .fd-sp-seg-gap { margin-bottom: 1.5px; }
-    .fd-sp-empty {
-      width: 100%; height: 4px; border-radius: 999px; opacity: 0.42;
-      box-shadow: inset 0 0 0 0.5px var(--fd-bar-edge, rgba(0, 0, 0, 0.18));
-      transition: opacity 150ms ease, transform 150ms ease;
-    }
-    .fd-sp-bar:hover .fd-sp-empty, .fd-sp-bar:focus-visible .fd-sp-empty { opacity: 0.95; transform: scaleY(1.4); }
-    .fd-sp-line { height: 2px; border-radius: 999px; margin-top: 2px; opacity: 0.85; }
-    .fd-sp-line-rainbow { background: linear-gradient(90deg, #b8292f, #e8590c, #f0b400, #2f9e44, #0ca678, #1971c2, #6741d9, #d6336c); }
-    .fd-sp-line-shades { background: linear-gradient(90deg, #f1f3f5, #adb5bd, #495057, #111315); }
-    .fd-sp-line-multi { background: linear-gradient(90deg, #7f3696, #006ec9, #20c997, #ffd43b, #ff6b6b); }
-    .fd-sp-line-missing { background: repeating-linear-gradient(90deg, var(--mantine-color-dimmed) 0 4px, transparent 4px 7px); opacity: 0.5; }
-    .fd-sp-caption { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; font-size: 0.7rem; color: var(--mantine-color-text); }
-
-    /* By-type matrix */
-    .fd-sp-matrix { display: flex; flex-direction: column; overflow-x: auto; padding-bottom: 2px; }
-    .fd-sp-type-row {
-      display: flex; align-items: flex-end; gap: 14px; padding: 6px 2px;
-      width: max-content; min-width: 100%; box-sizing: border-box;
-      border-top: 1px solid color-mix(in srgb, var(--mantine-color-default-border) 50%, transparent);
-    }
-    .fd-sp-type-head { border-top: none; padding-top: 0; padding-bottom: 4px; }
-    .fd-sp-type-label { flex: 0 0 132px; display: flex; flex-direction: column; justify-content: flex-end; min-width: 0; padding-bottom: 2px; }
-    .fd-sp-type-name { font-size: 0.78rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .fd-sp-type-qty { font-size: 0.69rem; }
-    .fd-sp-type-cols { flex: 1; display: flex; align-items: flex-end; gap: 20px; min-width: 0; }
-    .fd-sp-col-head { display: flex; flex-direction: column; min-width: 0; }
-    .fd-sp-col-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 0.7rem; }
-    .fd-sp-type-track { height: 54px; display: flex; align-items: flex-end; gap: 2px; }
-
-    /* Gliding spectrum popover */
-    .fd-sp-pop {
-      min-width: 210px; max-width: 290px; pointer-events: none; z-index: 1100;
-      padding: 10px 12px; display: flex; flex-direction: column; gap: 5px;
-    }
-    .fd-sp-pop[hidden] { display: none; }
-    .fd-sp-pop-glide { transition: left 90ms cubic-bezier(0.22, 1, 0.36, 1), top 90ms cubic-bezier(0.22, 1, 0.36, 1); }
-    .fd-sp-pop-head { display: flex; align-items: center; gap: 7px; font-size: 0.84rem; line-height: 1.25; }
-    .fd-sp-pop-meta { font-size: 0.72rem; }
-    .fd-sp-pop-rows { display: flex; flex-direction: column; gap: 2px; font-size: 0.78rem; }
-    .fd-sp-pop-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 7px; }
-    .fd-sp-pop-val { font-weight: 600; }
-    .fd-sp-pop-note { font-size: 0.71rem; }
-    .fd-sp-pop-hint { font-size: 0.7rem; margin-top: 2px; border-top: 1px solid color-mix(in srgb, var(--mantine-color-default-border) 50%, transparent); padding-top: 4px; }
-
-    @media (prefers-reduced-motion: reduce) {
-      .fd-sp-stack, .fd-sp-bar, .fd-sp-empty, .fd-sp-pop-glide, .fd-sp-title-btn .fd-icon { transition: none !important; }
-    }
-
-    /* Settings view (staff) */
-    .fd-settings-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 18px; align-items: start; margin-top: 4px; }
-    .fd-settings-nav { display: flex; flex-direction: column; gap: 4px; position: sticky; top: 12px; min-width: 0; overflow: hidden; }
-    .fd-settings-nav-btn {
-      display: flex; align-items: flex-start; gap: 10px; width: 100%; max-width: 100%; min-width: 0; text-align: left;
-      padding: 10px 12px; border-radius: 6px; border: 1px solid transparent; background: transparent;
-      color: var(--mantine-color-text); cursor: pointer; white-space: normal; box-sizing: border-box;
-    }
-    .fd-settings-nav-btn:hover { background: var(--mantine-color-default-hover); }
-    .fd-settings-nav-on {
-      background: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 12%, transparent);
-      border-color: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 35%, transparent);
-    }
-    .fd-settings-nav-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; white-space: normal; }
-    .fd-settings-nav-title { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 0.88rem; white-space: normal; }
-    .fd-settings-nav-help { font-size: 0.72rem; color: var(--mantine-color-dimmed); line-height: 1.3; white-space: normal; overflow-wrap: break-word; }
-    .fd-settings-nav-badge { margin-left: auto; }
-    .fd-settings-pane { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-    .fd-settings-actions { margin-top: 10px; justify-content: flex-start; }
-    .fd-settings-cli { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
-    .fd-settings-cmds { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
-    .fd-cmd-row { padding: 8px 12px; font-size: 0.82rem; }
-    .fd-alert-blue {
-      background: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 12%, transparent);
-      border-color: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 35%, transparent);
-    }
-    .fd-settings-form { display: flex; flex-direction: column; gap: 10px; max-width: 620px; }
-    .fd-settings-bool { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
-    .fd-settings-bool-text { display: flex; flex-direction: column; gap: 2px; font-size: 0.84rem; }
-    .fd-settings-num { max-width: 140px; }
-    .fd-token-row { display: flex; gap: 8px; align-items: center; }
-    .fd-code-block {
-      flex: 1; min-width: 0; overflow-x: auto; padding: 8px 10px; border-radius: 4px;
-      border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-body);
-      font-size: 0.8rem; user-select: all;
-    }
-    .fd-pairing-card { padding: 12px 14px; }
-    .fd-pairing-card + .fd-pairing-card { margin-top: 10px; }
-    .fd-pairing-main { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
-    .fd-pairing-code-wrap { flex: 0 0 auto; min-width: 132px; text-align: center; padding: 8px 12px; border-radius: 6px; border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-body); }
-    .fd-pairing-label { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.06em; }
-    .fd-pairing-code { font-size: 1.35rem; font-weight: 700; letter-spacing: 0.1em; }
-    .fd-pairing-info { flex: 1 1 220px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-    .fd-pairing-actions { display: flex; gap: 8px; align-items: center; }
-    .fd-scanner-row .fd-item-title { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-    .fd-status-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; }
-    .fd-dot-on { background: var(--mantine-color-green-6, #40c057); box-shadow: 0 0 0 2px color-mix(in srgb, var(--mantine-color-green-6, #40c057) 25%, transparent); }
-    .fd-dot-off { background: var(--mantine-color-gray-5, #868e96); }
-    @media (max-width: 760px) {
-      .fd-settings-layout { grid-template-columns: minmax(0, 1fr); }
-      .fd-settings-nav { flex-direction: row; overflow-x: auto; position: static; }
-      .fd-settings-nav-btn { width: auto; flex: 0 0 auto; }
-      .fd-settings-nav-help { display: none; }
-    }
-    /* Inventory Walk-Through, Print Dialog, Batch Sealed & Label Printers */
-    .fd-card-head-right { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex-shrink: 0; }
-    .fd-inv-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
-    .fd-inv-loc-wrap { min-width: 220px; max-width: 320px; flex: 1 1 220px; }
-    .fd-inv-barcode-wrap { display: flex; gap: 6px; align-items: center; flex: 1 1 220px; max-width: 320px; }
-    .fd-inv-progress { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 10px 14px; border: 1px solid var(--mantine-color-default-border); border-radius: 8px; background: var(--mantine-color-default-hover); margin-bottom: 10px; font-size: 0.85rem; }
-    .fd-inv-stat { display: inline-flex; gap: 6px; align-items: center; }
-    .fd-inv-stat strong { font-variant-numeric: tabular-nums; }
-    .fd-inv-bulk { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; border: 1px solid var(--mantine-color-blue-6, #228be6); border-radius: 8px; background: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 8%, transparent); margin-bottom: 10px; }
-    .fd-inv-row-highlight { outline: 2px solid var(--mantine-color-blue-6, #228be6); outline-offset: 2px; border-radius: 8px; }
-    .fd-print-preview { display: flex; align-items: center; justify-content: center; min-height: 180px; padding: 14px; border: 1px solid var(--mantine-color-default-border); border-radius: 8px; background: #f8f9fa; overflow: hidden; }
-    .fd-print-preview img { max-width: 100%; max-height: 260px; image-rendering: pixelated; image-rendering: crisp-edges; border: 1px solid #ced4da; background: #fff; }
-    .fd-print-pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 0.84rem; }
-    .fd-print-qty-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--mantine-color-default-border); border-radius: 8px; background: var(--mantine-color-default-hover); }
-    .fd-print-qty-row input[type=number] { width: 80px; }
-    .fd-batch-row { display: grid; grid-template-columns: minmax(0, 1fr) 120px 120px; gap: 10px; align-items: center; padding: 10px; border: 1px solid var(--mantine-color-default-border); border-radius: 8px; }
-    .fd-rfid-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-    @media (max-width: 680px) { .fd-rfid-grid { grid-template-columns: minmax(0, 1fr); } .fd-batch-row { grid-template-columns: minmax(0, 1fr); } }
-    .fd-rfid-pick { display: flex; flex-direction: column; gap: 6px; max-height: 280px; overflow-y: auto; }
-    .fd-rfid-opt { text-align: left; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-body); cursor: pointer; display: flex; flex-direction: column; gap: 2px; color: inherit; }
-    .fd-rfid-opt.is-selected { border-color: var(--mantine-color-blue-6, #228be6); background: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 10%, transparent); }
-    .fd-layout-editor { width: 100%; min-height: 220px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; padding: 8px; border-radius: 6px; border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-body); color: inherit; }
-    .fd-lp-card { padding: 12px; border: 1px solid var(--mantine-color-default-border); border-radius: 8px; display: flex; flex-direction: column; gap: 6px; }
-    /* Shelf & Geometry Manager */
-    .fd-shelf-box-grid { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
-    .fd-shelf-box-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-    .fd-shelf-num { width: 82px; }
-    .fd-shelf-vol-inline { margin-left: 6px; font-size: 0.82rem; font-variant-numeric: tabular-nums; }
-    .fd-shelf-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
-    .fd-shelf-filter-pills { display: flex; flex-wrap: wrap; gap: 6px; }
-    .fd-shelf-add-wrap { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-    .fd-shelf-list { display: flex; flex-direction: column; gap: 12px; }
-    .fd-shelf-card { padding: 14px; border: 1px solid var(--mantine-color-default-border); border-radius: 10px; background: var(--mantine-color-body); display: flex; flex-direction: column; gap: 10px; }
-    .fd-shelf-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
-    .fd-shelf-card-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    .fd-shelf-class-wrap { display: flex; align-items: center; gap: 6px; }
-    .fd-shelf-seg { display: inline-flex; gap: 4px; }
-    .fd-shelf-parent-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 6px; background: var(--mantine-color-default-hover); font-size: 0.85rem; }
-    .fd-shelf-card-body { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 14px; align-items: start; }
-    .fd-shelf-form { display: flex; flex-direction: column; gap: 8px; }
-    .fd-shelf-row-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-    .fd-shelf-dims-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-    .fd-shelf-vol-readout { font-size: 0.82rem; font-variant-numeric: tabular-nums; }
-    .fd-shelf-preview-box { display: flex; flex-direction: column; gap: 4px; align-items: center; }
-    .fd-shelf-preview-img { width: 100%; border-radius: 8px; border: 1px solid var(--mantine-color-default-border); background: #0f172a; cursor: zoom-in; display: block; }
-    .fd-shelf-preview-cap { font-size: 0.76rem; }
-    .fd-shelf-modal-wrap { display: flex; flex-direction: column; gap: 10px; align-items: stretch; }
-    .fd-shelf-modal-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
-    .fd-shelf-modal-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-    .fd-shelf-modal-img { width: 100%; max-height: 70vh; object-fit: contain; border-radius: 8px; border: 1px solid var(--mantine-color-default-border); background: #0f172a; }
-    .fd-shelf-svg { width: 100%; height: auto; max-height: 58vh; display: block; border-radius: 10px; border: 1px solid var(--mantine-color-default-border); background: #0f172a; user-select: none; }
-    .fd-shelf-box { cursor: pointer; transition: filter 120ms ease; }
-    .fd-shelf-box:hover { filter: brightness(1.18); }
-    .fd-shelf-box.is-selected { filter: brightness(1.14) drop-shadow(0 0 6px rgba(34, 197, 94, 0.7)); }
-    .fd-shelf-hover-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-default-hover); font-size: 0.84rem; min-height: 34px; }
-    .fd-shelf-mini-swatch { display: inline-block; width: 14px; height: 14px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.28); flex: 0 0 auto; }
-    .fd-shelf-legend { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.78rem; }
-    .fd-shelf-inspector { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--mantine-color-green-6, #40c057); background: color-mix(in srgb, var(--mantine-color-green-6, #40c057) 10%, transparent); }
-    .fd-shelf-insp-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.85rem; }
-    .fd-shelf-insp-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-    .fd-shelf-2d-wrap { display: flex; flex-direction: column; gap: 10px; max-height: 55vh; overflow-y: auto; }
-    .fd-shelf-2d-sec { display: flex; flex-direction: column; gap: 6px; }
-    .fd-shelf-2d-sec-title { font-weight: 700; font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.8; }
-    .fd-shelf-2d-strip { display: flex; flex-wrap: wrap; gap: 8px; }
-    .fd-shelf-2d-col { width: 108px; padding: 7px; border-radius: 8px; border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-default-hover); display: flex; flex-direction: column; gap: 4px; }
-    .fd-shelf-2d-col.is-ovf-col { border-color: #38bdf8; }
-    .fd-shelf-2d-swatch { height: 26px; border-radius: 5px; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.78rem; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,0.75); }
-    .fd-shelf-2d-colour { font-size: 0.76rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
-    .fd-shelf-2d-codes { display: flex; flex-direction: column; gap: 3px; }
-    .fd-shelf-ovf-panel { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--mantine-color-red-6, #fa5252); background: color-mix(in srgb, var(--mantine-color-red-6, #fa5252) 10%, transparent); }
-    .fd-shelf-ovf-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.86rem; }
-    .fd-shelf-ovf-list { display: flex; flex-direction: column; gap: 6px; }
-    .fd-shelf-ovf-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-body); }
-    .fd-shelf-ovf-info { display: flex; flex-direction: column; gap: 2px; font-size: 0.84rem; }
-    .fd-shelf-ovf-custom { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-    @media (max-width: 820px) {
-      .fd-shelf-card-body { grid-template-columns: minmax(0, 1fr); }
-      .fd-shelf-dims-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    }
-  `;
-  document.head.appendChild(style);
-}
-
-// ── Panel entry point ────────────────────────────────────────────────────────
-
-export async function renderPanel(target, data) {
-  if (!target) return;
-  fdPanels.get(target)?.dispose();
-  fdInjectStyles();
-  if (data?.context?.app_ready === false) {
-    fdRenderUnavailable(target);
-    return;
-  }
-  const view = new FilamentDashboard(target, data?.id, data?.context);
-  fdPanels.set(target, view);
-  try {
-    target.textContent = 'Loading Filament Dashboard\u2026';
-    await view.loadPreferences();
-    if (fdPanels.get(target) === view) view.init();
-  } catch (error) {
-    if (error.status === 503) {
-      fdRenderUnavailable(target);
-      return;
-    }
-    target.innerHTML = '';
-    const box = fdEl('div', 'fd-alert fd-alert-red fd-unavailable');
-    box.setAttribute('role', 'alert');
-    box.appendChild(fdEl('strong', '', 'Filament Dashboard failed to load'));
-    box.appendChild(fdEl('div', '', error?.message || 'An unexpected error occurred.'));
-    target.appendChild(box);
-    console.error('[FilamentDashboard] renderPanel error:', error);
-  }
-}
+... [truncated for diff preview]

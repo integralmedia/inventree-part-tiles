@@ -385,9 +385,13 @@ class ShelfLayoutEngineTests(unittest.TestCase):
         ]
         res = sl.compute_shelf_layout(layout, items)
         self.assertGreater(res["fit"]["overflow_count"], 0)
-        png = sl.render_isometric_png(res, width=900, height=480, use_cache=False)
+        png = sl.render_isometric_png(res, width=900, height=480, show_overflow=True, use_cache=False)
+        png_no_ovf = sl.render_isometric_png(res, width=900, height=480, show_overflow=False, use_cache=False)
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(png_no_ovf.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertNotEqual(png, png_no_ovf)
         self.assertEqual(Image.open(io.BytesIO(png)).size, (900, 480))
+        self.assertEqual(Image.open(io.BytesIO(png_no_ovf)).size, (900, 480))
 
     def test_recommend_overflow_destinations_ranks_fit_and_material_similarity(self):
         overflow_units = [

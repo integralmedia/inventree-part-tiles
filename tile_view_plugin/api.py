@@ -893,10 +893,11 @@ def _preview_png_response(request, scope, pk):
     except (TypeError, ValueError):
         raise ValidationError({"detail": "Use numeric width and height."})
     inc_children = str(request.query_params.get("include_children", "true")).lower() not in ("false", "0", "no")
+    show_ovf = str(request.query_params.get("overflow", "true")).lower() not in ("false", "0", "no")
     png_bytes, preview_hash = inventory.render_location_preview_png(
-        scope, pk, width=width, height=height, include_children=inc_children,
+        scope, pk, width=width, height=height, include_children=inc_children, show_overflow=show_ovf,
     )
-    etag = f'"{preview_hash[:24]}-{width}x{height}"'
+    etag = f'"{preview_hash[:24]}-{width}x{height}-{"ovf" if show_ovf else "noovf"}"'
     if request.headers.get("If-None-Match") == etag:
         resp = HttpResponse(status=304)
         resp["ETag"] = etag

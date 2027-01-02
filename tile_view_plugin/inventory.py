@@ -1991,6 +1991,7 @@ def render_location_preview_png(
     width: int = 900,
     height: int = 480,
     include_children: bool = True,
+    show_overflow: bool = True,
 ) -> tuple[bytes, str]:
     """Render (and cache) the deterministic isometric PNG preview for a storage location."""
     loc = StockLocation.objects.filter(pk=int(loc_pk), structural=False).first()
@@ -2029,6 +2030,7 @@ def render_location_preview_png(
         shelf_res,
         width=width,
         height=height,
+        show_overflow=show_overflow,
         cache_dir=ISO_PREVIEW_CACHE_DIR,
     )
     return png_bytes, preview_hash

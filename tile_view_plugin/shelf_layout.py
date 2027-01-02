@@ -1160,7 +1160,7 @@ def layout_payload_hash(layout_result: dict[str, Any]) -> str:
     dims = layout_result.get("dimensions") or {}
     fit = layout_result.get("fit") or {}
     canonical = {
-        "render_v": 2,
+        "render_v": 3,
         "dimensions": {
             "width_in": dims.get("width_in"),
             "depth_in": dims.get("depth_in"),
@@ -1570,21 +1570,23 @@ def render_isometric_png(
     width: int = 900,
     height: int = 480,
     *,
+    show_overflow: bool = True,
     cache_dir: str | Path | None = None,
     use_cache: bool = True,
 ) -> bytes:
     """Render a crisp 2x-supersampled isometric 3D PNG preview using Pillow.
 
     Includes clear Noto/TrueType dimension rulers along W/D/H shelf edges,
-    rotated facing Reel IDs on front spines, and a highlighted red/amber
-    OVERFLOW ZONE beside the shelf whenever boxes exceed shelf capacity.
+    rotated facing Reel IDs on front spines, a right-hand filament & box legend,
+    and a togglable highlighted red/amber OVERFLOW ZONE beside the shelf.
     """
     from PIL import Image, ImageDraw  # type: ignore[import-not-found]
 
     width = max(160, int(width))
     height = max(100, int(height))
+    show_ovf = bool(show_overflow)
     payload_hash = layout_result.get("preview_hash") or layout_payload_hash(layout_result)
-    cache_key = (payload_hash, width, height)
+    cache_key = (payload_hash, width, height, show_ovf)
 
     if use_cache and cache_key in _PNG_CACHE:
         _PNG_CACHE.move_to_end(cache_key)
@@ -1593,7 +1595,8 @@ def render_isometric_png(
     disk_path: Path | None = None
     if use_cache and cache_dir is not None:
         cdir = Path(cache_dir)
-        disk_path = cdir / f"iso_{payload_hash[:24]}_{width}x{height}.png"
+        ovf_tag = "" if show_ovf else "_noovf"
+        disk_path = cdir / f"iso_{payload_hash[:24]}_{width}x{height}{ovf_tag}.png"
         if disk_path.is_file():
             raw = disk_path.read_bytes()
             _PNG_CACHE[cache_key] = raw
@@ -1619,15 +1622,15 @@ def render_isometric_png(
     shelf_d = float(dims.get("render_depth_in") or dims.get("depth_in") or DEFAULT_VIRTUAL_DEPTH_IN)
     shelf_h = float(dims.get("render_height_in") or dims.get("usable_height_in") or DEFAULT_VIRTUAL_HEIGHT_IN)
 
-    # Prepare overflow zone boxes if any units couldn't fit inside the shelf
+    # Prepare overflow zone boxes if any units couldn't fit inside the shelf (togglable via show_overflow)
     overflow_units = list(layout_result.get("unplaced_overflow") or [])
     spool_dims = parse_box_dims((layout_result.get("box_dimensions") or {}).get("spool_in"), DEFAULT_SPOOL_BOX_IN)
     refill_dims = parse_box_dims((layout_result.get("box_dimensions") or {}).get("refill_in"), DEFAULT_REFILL_BOX_IN)
 
-    ovf_gap = max(3.5, shelf_w * 0.07) if overflow_units else 0.0
+    ovf_gap = max(3.5, shelf_w * 0.07) if (show_ovf and overflow_units) else 0.0
     ovf_boxes: list[dict[str, Any]] = []
     ovf_zone_w = 0.0
-    if overflow_units:
+    if show_ovf and overflow_units:
         ox = shelf_w + ovf_gap
         oy = 0.0
         col_w = 0.0
@@ -1660,10 +1663,51 @@ def render_isometric_png(
     proj_h_units = max_scene_h + shelf_d * ISO_KY
 
     header_h = 46 * ss
-    footer_h = 44 * ss
+    footer_h = 42 * ss
     pad_left = 54 * ss
-    pad_right = 56 * ss
     pad_y = 18 * ss
+
+    # Aggregate filament colour legend entries from placed + overflow boxes
+    all_scene_units = list(layout_result.get("placements") or []) + overflow_units
+    legend_groups: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
+    for u in all_scene_units:
+        mat = str(u.get("type") or "Other").strip() or "Other"
+        col_name = str(u.get("colour") or "Unknown").strip() or "Unknown"
+        hx = str(u.get("hex") or "#64748B").strip() or "#64748B"
+        key = (mat, col_name, hx)
+        if key not in legend_groups:
+            legend_groups[key] = {
+                "type": mat,
+                "colour": col_name,
+                "hex": hx,
+                "spools": 0,
+                "refills": 0,
+                "overflow": 0,
+                "codes": [],
+            }
+        g = legend_groups[key]
+        if str(u.get("kind") or "") == "refill":
+            g["refills"] += 1
+        else:
+            g["spools"] += 1
+        rc = str(u.get("reel_code") or "").strip()
+        if rc and rc not in g["codes"]:
+            g["codes"].append(rc)
+    for u in overflow_units:
+        mat = str(u.get("type") or "Other").strip() or "Other"
+        col_name = str(u.get("colour") or "Unknown").strip() or "Unknown"
+        hx = str(u.get("hex") or "#64748B").strip() or "#64748B"
+        key = (mat, col_name, hx)
+        if key in legend_groups:
+            legend_groups[key]["overflow"] += 1
+
+    show_legend = width >= 520 and len(legend_groups) > 0
+    legend_w = 0
+    if show_legend:
+        legend_w = min(int(cw * 0.28), 255 * ss) if width >= 740 else min(int(cw * 0.32), 180 * ss)
+    legend_gap = (16 * ss) if show_legend else 0
+    pad_right = (44 * ss + legend_w + legend_gap) if show_legend else (56 * ss)
+
     avail_w = max(40, cw - pad_left - pad_right)
     avail_h = max(40, ch - header_h - footer_h - pad_y * 2)
     scale = min(avail_w / max(proj_w_units, 1.0), avail_h / max(proj_h_units, 1.0))
@@ -1823,9 +1867,10 @@ def render_isometric_png(
     d_off_y = 6 * ss
     draw.line([(df0[0] + d_off_x, df0[1] + d_off_y), (db0[0] + d_off_x, db0[1] + d_off_y)], fill=ruler_col, width=ss)
     d_lbl = f'D: {shelf_d:g}"' if dims_configured else f'D: ~{shelf_d:g}"'
+    max_d_pill_x = (cw - legend_w - legend_gap - 24 * ss) if show_legend else (cw - 28 * ss)
     _draw_dim_pill(
         draw,
-        min(cw - 28 * ss, (df0[0] + db0[0]) / 2.0 + d_off_x + 14 * ss),
+        min(max_d_pill_x, (df0[0] + db0[0]) / 2.0 + d_off_x + 14 * ss),
         (df0[1] + db0[1]) / 2.0 + d_off_y,
         d_lbl,
         dim_font,
@@ -1834,6 +1879,103 @@ def render_isometric_png(
         fg=pill_fg_dim,
         ss=ss,
     )
+
+    # ── Right-Hand Filament Colour & Box Key Legend Panel ────────────────────
+    if show_legend:
+        lx0 = cw - legend_w - 14 * ss
+        ly0 = header_h + 4 * ss
+        lx1 = cw - 14 * ss
+        ly1 = ch - footer_h + 6 * ss
+        draw.rounded_rectangle([lx0, ly0, lx1, ly1], radius=8 * ss, fill=(20, 29, 46), outline=(51, 65, 85), width=max(1, ss))
+
+        leg_head_f = _load_pil_font((10 if width >= 740 else 9) * ss, bold=True)
+        leg_main_f = _load_pil_font((10 if width >= 740 else 8) * ss, bold=True)
+        leg_sub_f = _load_pil_font((9 if width >= 740 else 8) * ss, bold=False)
+
+        pad_in = 10 * ss
+        cur_y = ly0 + 8 * ss
+        draw.text((lx0 + pad_in, cur_y), f"FILAMENTS ({len(legend_groups)})", fill=(148, 163, 184), font=leg_head_f)
+        cur_y += 17 * ss
+        draw.line([(lx0 + pad_in, cur_y - 3 * ss), (lx1 - pad_in, cur_y - 3 * ss)], fill=(45, 58, 78), width=max(1, ss))
+
+        # Reserve bottom area for Box Key
+        key_h = (74 if width >= 740 else 62) * ss
+        list_max_y = ly1 - key_h - 6 * ss
+        row_h = (28 if width >= 740 else 22) * ss
+        entries = list(legend_groups.values())
+        max_rows = max(1, int((list_max_y - cur_y) // row_h))
+        overflow_entries = len(entries) - max_rows
+        shown_entries = entries[:max_rows - 1] if overflow_entries > 0 and max_rows > 1 else entries[:max_rows]
+
+        def _fit_text(txt: str, font, max_w: float) -> str:
+            if draw.textbbox((0, 0), txt, font=font)[2] <= max_w:
+                return txt
+            out = txt
+            while len(out) > 2 and draw.textbbox((0, 0), out + "…", font=font)[2] > max_w:
+                out = out[:-1]
+            return out + "…"
+
+        sw_sz = (12 if width >= 740 else 10) * ss
+        text_x = lx0 + pad_in + sw_sz + 7 * ss
+        max_text_w = (lx1 - pad_in) - text_x
+
+        for entry in shown_entries:
+            rgb = hex_to_rgb(entry["hex"]) or (100, 116, 139)
+            draw.rounded_rectangle(
+                [lx0 + pad_in, cur_y + 2 * ss, lx0 + pad_in + sw_sz, cur_y + 2 * ss + sw_sz],
+                radius=3 * ss,
+                fill=rgb,
+                outline=(148, 163, 184),
+                width=max(1, ss // 2),
+            )
+            title_lbl = _fit_text(f"{entry['colour']} · {entry['type']}", leg_main_f, max_text_w)
+            draw.text((text_x, cur_y), title_lbl, fill=(241, 245, 249), font=leg_main_f)
+
+            cnt_parts = []
+            if entry["spools"]:
+                cnt_parts.append(f"{entry['spools']}S")
+            if entry["refills"]:
+                cnt_parts.append(f"{entry['refills']}R")
+            sub_str = "+".join(cnt_parts)
+            if entry["codes"]:
+                shown_codes = ",".join(entry["codes"][:2])
+                if len(entry["codes"]) > 2:
+                    shown_codes += f"+{len(entry['codes']) - 2}"
+                sub_str += f" · {shown_codes}"
+            if entry["overflow"]:
+                sub_str += f" · +{entry['overflow']} ovf"
+            sub_col = (252, 165, 165) if entry["overflow"] else (148, 163, 184)
+            draw.text((text_x, cur_y + (12 if width >= 740 else 10) * ss), _fit_text(sub_str, leg_sub_f, max_text_w), fill=sub_col, font=leg_sub_f)
+            cur_y += row_h
+
+        if overflow_entries > 0 and max_rows > 1:
+            rem = len(entries) - len(shown_entries)
+            draw.text((lx0 + pad_in, cur_y + 2 * ss), f"+{rem} more colour{'s' if rem != 1 else ''}", fill=(148, 163, 184), font=leg_sub_f)
+
+        # Box & Border Key pinned at bottom of legend sidebar
+        ky = ly1 - key_h
+        draw.line([(lx0 + pad_in, ky), (lx1 - pad_in, ky)], fill=(51, 65, 85), width=max(1, ss))
+        ky += 6 * ss
+        draw.text((lx0 + pad_in, ky), "BOX & BORDER KEY", fill=(148, 163, 184), font=leg_head_f)
+        ky += (15 if width >= 740 else 13) * ss
+
+        key_items = [
+            ((148, 163, 184), "S = Spool · R = Refill"),
+            ((56, 189, 248), "Sky = Overflow column"),
+            ((251, 191, 36), "Amber = Flat-stacked"),
+            ((248, 113, 113), "Red = Overflow / Review"),
+        ]
+        k_step = (13 if width >= 740 else 11) * ss
+        for kcol, klbl in key_items:
+            draw.rounded_rectangle(
+                [lx0 + pad_in, ky + 2 * ss, lx0 + pad_in + 8 * ss, ky + 10 * ss],
+                radius=2 * ss,
+                fill=(30, 41, 59),
+                outline=kcol,
+                width=max(2, ss),
+            )
+            draw.text((lx0 + pad_in + 13 * ss, ky), _fit_text(klbl, leg_sub_f, (lx1 - pad_in) - (lx0 + pad_in + 13 * ss)), fill=(203, 213, 225), font=leg_sub_f)
+            ky += k_step
 
     # Header bar: dimensions + fit status pill
     fit = layout_result.get("fit") or {}
