@@ -116,8 +116,10 @@ class InvenTree:
         path = f"reader/reels/unlinked-rfid/?{qs}" if qs else "reader/reels/unlinked-rfid/"
         return self.request("GET", path)[1]
 
-    def reader_inventory_locations(self):
-        return self.request("GET", "reader/inventory/locations/")[1]
+    def reader_inventory_locations(self, params=None):
+        qs = urllib.parse.urlencode({k: v for k, v in (params or {}).items() if v not in (None, "")})
+        path = f"reader/inventory/locations/?{qs}" if qs else "reader/inventory/locations/"
+        return self.request("GET", path)[1]
 
     def reader_inventory_items(self, params=None):
         qs = urllib.parse.urlencode({k: v for k, v in (params or {}).items() if v not in (None, "")})
@@ -132,6 +134,32 @@ class InvenTree:
 
     def reader_inventory_resolve_barcode(self, payload):
         return self.request("POST", "reader/inventory/resolve-barcode/", payload)[1]
+
+    def reader_mark_label_printed(self, payload):
+        return self.request("POST", "reader/reels/mark-label-printed/", payload)[1]
+
+    def reader_link_supplier_barcode_direct(self, payload):
+        return self.request("POST", "reader/supplier-barcodes/link/", payload)[1]
+
+    def reader_location_preview(self, loc_pk, params=None):
+        qs = urllib.parse.urlencode({k: v for k, v in (params or {}).items() if v not in (None, "")})
+        url = f"{self.url}{BASE}reader/inventory/location-layouts/{int(loc_pk)}/preview.png"
+        if qs:
+            url = f"{url}?{qs}"
+        request = urllib.request.Request(url, method="GET")
+        request.add_header("Authorization", f"Token {self.token}")
+        request.add_header("X-Collector-Key", self.fingerprint)
+        request.add_header("User-Agent", f"part-tiles-bambu-collector/{self.version}")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout, context=self.context) as response:
+                ctype = response.headers.get("Content-Type", "image/png").split(";", 1)[0].strip()
+                etag = response.headers.get("ETag") or ""
+                return ctype, response.read(), etag
+        except urllib.error.HTTPError as error:
+            detail = error.read()[:300].decode(errors="replace")
+            raise ApiError(error.code, detail) from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+            raise ApiError(0, str(getattr(error, "reason", error))) from None
 
     def reader_thumbnail(self, part_pk):
         request = urllib.request.Request(f"{self.url}{BASE}reader/thumbnail/{int(part_pk)}/", method="GET")

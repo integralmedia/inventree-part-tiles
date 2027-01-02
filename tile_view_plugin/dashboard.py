@@ -879,11 +879,23 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
         and tags
         and (placement is None or placement.get("kind") != "external")
     )
+    rfid_state = (
+        "linked" if tags else (
+            "no_tag" if reel.no_rfid_tag_at else (
+                "deferred" if (reel.rfid_deferred_at and reel.sealed) else "missing"
+            )
+        )
+    )
     payload = {
         "code": reel.code,
         "rfid_uuid": tags[0]["identifier"] if tags else None,
         "no_rfid_tag": bool(reel.no_rfid_tag_at) and not tags,
         "no_rfid_tag_at": stamp(reel.no_rfid_tag_at) if reel.no_rfid_tag_at else None,
+        "rfid_deferred": bool(reel.rfid_deferred_at) and not tags and not reel.no_rfid_tag_at and reel.sealed,
+        "rfid_deferred_at": stamp(reel.rfid_deferred_at) if reel.rfid_deferred_at else None,
+        "rfid_state": rfid_state,
+        "label_printed": bool(reel.label_printed_at),
+        "label_printed_at": stamp(reel.label_printed_at) if reel.label_printed_at else None,
         "supplier_part": {
             "pk": sp.pk,
             "sku": sp.SKU or "",

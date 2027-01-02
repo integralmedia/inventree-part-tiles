@@ -1268,9 +1268,15 @@ def link_tag(plugin, user, data):
     if reel_tag is not None:
         raise ReelConflict(f"Reel {reel.code} already has RFID tag \u2026{reel_tag.identifier[-8:]} linked. Unlink it first.")
     link = ReelTag.objects.create(namespace=namespace, identifier=identifier, reel=reel, linked_by=user, linked_by_name=user_name(user))
+    clear_fields = []
     if reel.no_rfid_tag_at is not None:
         reel.no_rfid_tag_at = None
-        reel.save(update_fields=["no_rfid_tag_at"])
+        clear_fields.append("no_rfid_tag_at")
+    if reel.rfid_deferred_at is not None:
+        reel.rfid_deferred_at = None
+        clear_fields.append("rfid_deferred_at")
+    if clear_fields:
+        reel.save(update_fields=clear_fields)
     event("tag_linked", audit=True, user=user, reel=reel, namespace=namespace, identifier=identifier,
           message=f"Linked tag \u2026{identifier[-8:]} to {reel.code}")
     record_event(reel, ReelEvent.Action.TAGGED, user, source="printers", after={"tag": f"{namespace}:{identifier}"})
@@ -2049,11 +2055,17 @@ def set_no_rfid(user, code, *, no_rfid=True, reason="", source="dashboard"):
     flag = bool(no_rfid)
     if flag and ReelTag.objects.filter(reel=reel, active=True).exists():
         raise ReelConflict(f"Reel {reel.code} already has an RFID tag linked.")
-    before = {"no_rfid_tag": bool(reel.no_rfid_tag_at)}
+    before = {"no_rfid_tag": bool(reel.no_rfid_tag_at), "rfid_deferred": bool(reel.rfid_deferred_at)}
     new_val = timezone.now() if flag else None
+    update_fields = []
     if (reel.no_rfid_tag_at is not None) != flag:
         reel.no_rfid_tag_at = new_val
-        reel.save(update_fields=["no_rfid_tag_at"])
+        update_fields.append("no_rfid_tag_at")
+    if flag and reel.rfid_deferred_at is not None:
+        reel.rfid_deferred_at = None
+        update_fields.append("rfid_deferred_at")
+    if update_fields:
+        reel.save(update_fields=update_fields)
         record_event(
             reel,
             ReelEvent.Action.NO_RFID,
@@ -2061,7 +2073,7 @@ def set_no_rfid(user, code, *, no_rfid=True, reason="", source="dashboard"):
             source=str(source or "dashboard")[:30],
             reason=str(reason or "")[:250],
             before=before,
-            after={"no_rfid_tag": flag},
+            after={"no_rfid_tag": flag, "rfid_deferred": bool(reel.rfid_deferred_at)},
         )
     return reel
 
@@ -2243,11 +2255,13 @@ def reader_unlinked_rfid_reels(plugin, params):
     return inventory.unlinked_rfid_reels(FilamentScope(plugin), params)
 
 
-def reader_inventory_locations(plugin):
+def reader_inventory_locations(plugin, params=None):
     from . import inventory
     from .scope import FilamentScope
 
-    return inventory.inventory_locations(FilamentScope(plugin))
+    raw = (params or {}).get("include_printers", "")
+    include_printers = str(raw).strip().lower() in ("1", "true", "yes")
+    return inventory.inventory_locations(FilamentScope(plugin), include_printers=include_printers)
 
 
 def reader_inventory_items(plugin, params):
@@ -2255,6 +2269,46 @@ def reader_inventory_items(plugin, params):
     from .scope import FilamentScope
 
     return inventory.inventory_items(FilamentScope(plugin), params)
+
+
+def reader_set_rfid_deferred(plugin, user, code, data):
+    from . import inventory
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    raw_flag = data.get("deferred", True)
+    flag = raw_flag if isinstance(raw_flag, bool) else str(raw_flag).strip().lower() not in ("0", "false", "no", "off")
+    reason = str(data.get("reason") or "")[:250]
+    reel = inventory.set_rfid_deferred(user, code, deferred=flag, reason=reason, source="pi_reader")
+    reel.refresh_from_db()
+    return _reader_reel_response(scope, reel)
+
+
+def reader_mark_label_printed(plugin, user, data):
+    from . import inventory
+
+    del plugin
+    codes = data.get("codes") if "codes" in data else data.get("code")
+    reason = str(data.get("reason") or "")[:250]
+    return inventory.mark_label_printed(user, codes, source="pi_reader", reason=reason)
+
+
+def reader_link_supplier_barcode_direct(plugin, user, data):
+    from . import inventory
+    from .scope import FilamentScope
+
+    raw_force = data.get("force_reassign", False)
+    force = raw_force if isinstance(raw_force, bool) else str(raw_force).strip().lower() in ("1", "true", "yes")
+    return inventory.link_supplier_barcode_direct(
+        FilamentScope(plugin),
+        user,
+        barcode=data.get("barcode") or "",
+        supplier_part_pk=data.get("supplier_part_pk"),
+        part_pk=data.get("part_pk"),
+        stock_item=data.get("stock_item"),
+        reel_code=data.get("reel_code"),
+        force_reassign=force,
+    )
 
 
 def reader_inventory_count(plugin, user, data):

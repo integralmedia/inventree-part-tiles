@@ -19,6 +19,7 @@ const FD_SETTINGS_SECTIONS = [
   { key: 'scanners', label: 'Pi Scanners', icon: 'scanner', help: 'Pairing approvals & registered RFID readers' },
   { key: 'printers', label: 'Printers & Slots', icon: 'layers', help: 'Discovered printers, AMS units & slot locations' },
   { key: 'label_printers', label: 'Label Printers', icon: 'printer', help: 'Dymo/Brother printers, layouts & scan-verify policy' },
+  { key: 'shelves', label: 'Shelves & Geometry', icon: 'layers', help: 'Shelf W×D×H, rack columns, Sealed/Opened sync & previews' },
 ];
 const FD_PRINT_DEFAULTS_KEY = 'inventree_filament_label_print_defaults';
 const FD_LAST_SHELF_KEY = 'inventree_filament_last_shelf';
@@ -1665,6 +1666,9 @@ class FilamentDashboard {
     this.settings = {
       section: savedSection, data: null, loading: false, version: 0, timer: null, error: '',
       draftNames: new Map(),
+    };
+    this.shelfLayouts = {
+      data: null, loading: false, error: '', version: 0, filter: 'all', cacheBust: Date.now(),
     };
     this.attentionRequest = 0;
     this.details = new Map();
@@ -6365,6 +6369,7 @@ class FilamentDashboard {
     if (this.settings.section === 'scanners') view = this.renderScannerSettings(data, send);
     else if (this.settings.section === 'printers') view = this.renderPrintersSettings(data, printerSend);
     else if (this.settings.section === 'label_printers') view = this.renderLabelPrintersSettings(data, send);
+    else if (this.settings.section === 'shelves') view = this.renderShelvesSettings();
     else view = this.renderCollectorSettings(data, send, printerSend);
     this.settingsContentEl.replaceChildren(view);
   }
@@ -7240,6 +7245,436 @@ class FilamentDashboard {
       card.appendChild(actions);
       this.invListEl.appendChild(card);
     }
+  }
+
+  // ── Settings: Shelf & Geometry Manager ────────────────────────────────────
+
+  async loadShelfLayouts({ silent = false } = {}) {
+    if (!this.isStaff) return;
+    const version = ++this.shelfLayouts.version;
+    this.shelfLayouts.loading = true;
+    if (!silent && this.settings.section === 'shelves') this.renderSettings();
+    try {
+      const next = await fdFetch(`${FD_API}inventory/location-layouts/`);
+      if (this.disposed || version !== this.shelfLayouts.version) return;
+      this.shelfLayouts.data = next;
+      this.shelfLayouts.error = '';
+      this.shelfLayouts.cacheBust = Date.now();
+    } catch (error) {
+      if (this.disposed || version !== this.shelfLayouts.version) return;
+      this.shelfLayouts.error = error.message || 'Could not load shelf layouts.';
+    } finally {
+      if (version === this.shelfLayouts.version) {
+        this.shelfLayouts.loading = false;
+        if (this.settings.section === 'shelves') this.renderSettings();
+      }
+    }
+  }
+
+  openShelfPreviewModal(loc) {
+    if (!loc?.preview_url) return;
+    const modal = fdModal({
+      title: `Isometric preview · ${loc.short_name}`,
+      subtitle: `${loc.name}${loc.fit_summary?.headline ? ` · ${loc.fit_summary.headline}` : ''}`,
+      width: 940,
+    });
+    const wrap = fdEl('div', 'fd-shelf-modal-wrap');
+    const img = document.createElement('img');
+    img.className = 'fd-shelf-modal-img';
+    img.alt = `Isometric 3D shelf preview of ${loc.short_name}`;
+    img.src = `${loc.preview_url}&width=900&height=480&_t=${this.shelfLayouts.cacheBust}`;
+    wrap.appendChild(img);
+    if (loc.fit_summary?.headline) {
+      wrap.appendChild(fdEl('div', 'fd-dim', loc.fit_summary.headline));
+    }
+    modal.body.replaceChildren(wrap);
+    modal.setFooter(fdButton('Close', () => modal.close(), { variant: 'fd-btn-subtle' }));
+  }
+
+  renderShelvesSettings() {
+    const wrap = fdEl('div', 'fd-settings-pane');
+    const st = this.shelfLayouts;
+    if (!st.data && !st.loading && !st.error) {
+      this.loadShelfLayouts({ silent: true });
+    }
+    if (st.loading && !st.data) {
+      wrap.appendChild(fdEl('div', 'fd-dim fd-detail-loading', 'Loading shelf geometry & layouts\u2026'));
+      return wrap;
+    }
+    if (st.error && !st.data) {
+      wrap.appendChild(fdInlineError(`Could not load shelf geometry: ${st.error}`));
+      wrap.appendChild(fdButton('Retry', () => this.loadShelfLayouts(), { variant: 'fd-btn-sm' }));
+      return wrap;
+    }
+    const data = st.data;
+    if (!data) {
+      wrap.appendChild(fdEl('div', 'fd-dim fd-detail-loading', 'Loading shelf geometry\u2026'));
+      return wrap;
+    }
+
+    // 1. Default Spool & Refill Box Dimensions
+    const boxSec = fdEl('section', 'fd-section');
+    const boxHead = fdEl('div', 'fd-section-head');
+    boxHead.appendChild(fdEl('h3', 'fd-section-title', 'Default Filament Box Dimensions'));
+    boxHead.appendChild(fdEl('span', 'fd-section-help', 'Used by the 3D shelf packing solver & isometric previews (inches: Length × Height × Thickness)'));
+    boxSec.appendChild(boxHead);
+
+    const spoolDims = data.box_dims?.spool || [8.5, 8.5, 2.75];
+    const refillDims = data.box_dims?.refill || [7.25, 7.25, 2.5];
+    const makeDimInput = (val, placeholder) => {
+      const inp = document.createElement('input');
+      inp.type = 'number';
+      inp.step = '0.05';
+      inp.min = '0.25';
+      inp.max = '48';
+      inp.value = val ?? '';
+      inp.placeholder = placeholder;
+      inp.className = 'fd-input fd-shelf-num';
+      return inp;
+    };
+    const spL = makeDimInput(spoolDims[0], '8.5');
+    const spH = makeDimInput(spoolDims[1], '8.5');
+    const spT = makeDimInput(spoolDims[2], '2.75');
+    const rfL = makeDimInput(refillDims[0], '7.25');
+    const rfH = makeDimInput(refillDims[1], '7.25');
+    const rfT = makeDimInput(refillDims[2], '2.5');
+    const spVol = fdEl('span', 'fd-dim fd-shelf-vol-inline');
+    const rfVol = fdEl('span', 'fd-dim fd-shelf-vol-inline');
+    const updateBoxVols = () => {
+      const sv = Number(spL.value) * Number(spH.value) * Number(spT.value);
+      const rv = Number(rfL.value) * Number(rfH.value) * Number(rfT.value);
+      spVol.textContent = sv > 0 ? `${sv.toFixed(1)} in\u00b3 / box` : '';
+      rfVol.textContent = rv > 0 ? `${rv.toFixed(1)} in\u00b3 / box` : '';
+    };
+    for (const inp of [spL, spH, spT, rfL, rfH, rfT]) inp.addEventListener('input', updateBoxVols);
+    updateBoxVols();
+
+    const boxGrid = fdEl('div', 'fd-shelf-box-grid');
+    const spRow = fdEl('div', 'fd-shelf-box-row');
+    spRow.append(fdEl('strong', '', 'Spool box (in):'), spL, fdEl('span', 'fd-dim', '×'), spH, fdEl('span', 'fd-dim', '×'), spT, spVol);
+    const rfRow = fdEl('div', 'fd-shelf-box-row');
+    rfRow.append(fdEl('strong', '', 'Refill box (in):'), rfL, fdEl('span', 'fd-dim', '×'), rfH, fdEl('span', 'fd-dim', '×'), rfT, rfVol);
+    boxGrid.append(spRow, rfRow);
+    const boxErr = fdErrorBox();
+    const boxActions = fdEl('div', 'fd-item-actions');
+    const saveBoxBtn = fdButton('Save box dimensions', async () => {
+      boxErr.hidden = true;
+      saveBoxBtn.disabled = true;
+      try {
+        const next = await fdSend(`${FD_API}inventory/location-layouts/`, 'PUT', {
+          box_dims: {
+            spool: `${spL.value},${spH.value},${spT.value}`,
+            refill: `${rfL.value},${rfH.value},${rfT.value}`,
+          },
+        });
+        this.shelfLayouts.data = next;
+        this.shelfLayouts.cacheBust = Date.now();
+        this.inventory.stale = true;
+        fdToast('Saved default filament box dimensions');
+        this.renderSettings();
+      } catch (e) {
+        boxErr.textContent = e.message;
+        boxErr.hidden = false;
+      } finally {
+        saveBoxBtn.disabled = false;
+      }
+    }, { variant: 'fd-btn-primary fd-btn-sm' });
+    boxActions.appendChild(saveBoxBtn);
+    boxSec.append(boxGrid, boxErr, boxActions);
+    wrap.appendChild(boxSec);
+
+    // 2. Storage Locations & Shelf Geometry
+    const locSec = fdEl('section', 'fd-section');
+    const locHead = fdEl('div', 'fd-section-head');
+    locHead.appendChild(fdEl('h3', 'fd-section-title', 'Storage Locations & Shelf Geometry'));
+    locHead.appendChild(fdEl('span', 'fd-section-help', `Sealed / Opened syncs directly with InvenTree's "${data.opened_root?.name || 'Opened'}" location tree · Printer slots excluded`));
+    locHead.appendChild(fdButton('Refresh', () => this.loadShelfLayouts(), { variant: 'fd-btn-subtle fd-btn-sm' }));
+    locSec.appendChild(locHead);
+
+    // Filter pills + Add Location picker
+    const toolbar = fdEl('div', 'fd-shelf-toolbar');
+    const pills = fdEl('div', 'fd-shelf-filter-pills');
+    const allLocs = data.locations || [];
+    const filterDefs = [
+      ['all', `All (${allLocs.length})`],
+      ['sealed', `Sealed (${allLocs.filter(l => !l.is_opened).length})`],
+      ['opened', `Opened (${allLocs.filter(l => l.is_opened).length})`],
+    ];
+    for (const [key, label] of filterDefs) {
+      const btn = fdButton(label, () => {
+        this.shelfLayouts.filter = key;
+        this.renderSettings();
+      }, { variant: `fd-btn-sm ${st.filter === key ? 'fd-btn-primary' : 'fd-btn-subtle'}` });
+      pills.appendChild(btn);
+    }
+    toolbar.appendChild(pills);
+
+    const avail = data.available_locations || [];
+    if (avail.length) {
+      const addWrap = fdEl('div', 'fd-shelf-add-wrap');
+      const addSel = fdSelect(
+        [['', 'Add / configure another location\u2026'], ...avail.map(l => [String(l.pk), `${l.name}${l.is_opened ? ' (Opened)' : ' (Sealed)'}`])],
+        '',
+      );
+      const addBtn = fdButton('Add location', async () => {
+        if (!addSel.value) return;
+        const chosen = avail.find(l => String(l.pk) === addSel.value);
+        addBtn.disabled = true;
+        try {
+          const next = await fdSend(`${FD_API}inventory/location-layouts/`, 'PUT', {
+            location_pk: Number(addSel.value),
+            layout_type: chosen?.is_opened ? 'rack' : 'shelf',
+            orientation_mode: 'auto',
+          });
+          this.shelfLayouts.data = next;
+          this.shelfLayouts.cacheBust = Date.now();
+          this.inventory.stale = true;
+          fdToast(`Added ${chosen?.short_name || 'location'} to Shelf Manager`);
+          this.renderSettings();
+        } catch (e) {
+          fdToast(e.message, 'error');
+        } finally {
+          addBtn.disabled = false;
+        }
+      }, { variant: 'fd-btn-sm' });
+      addWrap.append(addSel, addBtn);
+      toolbar.appendChild(addWrap);
+    }
+    locSec.appendChild(toolbar);
+
+    const visibleLocs = allLocs.filter(loc => {
+      if (st.filter === 'sealed') return !loc.is_opened;
+      if (st.filter === 'opened') return loc.is_opened;
+      return true;
+    });
+
+    if (!visibleLocs.length) {
+      locSec.appendChild(fdEl('div', 'fd-empty', 'No storage locations match this filter.'));
+    } else {
+      const list = fdEl('div', 'fd-shelf-list');
+      for (const loc of visibleLocs) {
+        list.appendChild(this._renderShelfLocationCard(loc, data));
+      }
+      locSec.appendChild(list);
+    }
+    wrap.appendChild(locSec);
+    return wrap;
+  }
+
+  _renderShelfLocationCard(loc, data) {
+    const card = fdEl('div', 'fd-shelf-card');
+    const layout = loc.layout || {};
+    const fit = loc.fit_summary || {};
+    let draftOpened = Boolean(loc.is_opened);
+
+    // Header: location name, badges, Sealed/Opened toggle
+    const head = fdEl('div', 'fd-shelf-card-head');
+    const titleWrap = fdEl('div', 'fd-shelf-card-title');
+    titleWrap.appendChild(fdEl('strong', '', loc.short_name));
+    if (loc.name !== loc.short_name) {
+      titleWrap.appendChild(fdEl('span', 'fd-dim', loc.name));
+    }
+    titleWrap.appendChild(fdBadge(fdPlural(loc.total_items || 0, 'item'), 'fd-badge-variant'));
+    const fitBadgeTone = fit.status === 'overflow' ? 'fd-badge-red'
+      : (fit.status === 'tight' || fit.status === 'unconfigured') ? 'fd-badge-amber'
+        : 'fd-badge-green';
+    if (fit.headline) {
+      titleWrap.appendChild(fdBadge(fit.headline, fitBadgeTone));
+    }
+    head.appendChild(titleWrap);
+
+    // Sealed / Opened class switcher
+    const classWrap = fdEl('div', 'fd-shelf-class-wrap');
+    const sealedParentRow = fdEl('div', 'fd-shelf-parent-row');
+    sealedParentRow.hidden = true;
+    const defaultSealedParent = data.opened_root?.parent_pk == null ? '' : String(data.opened_root.parent_pk);
+    const parentOpts = (data.sealed_parents || []).map(p => [p.pk == null ? '' : String(p.pk), p.name]);
+    const sealedParentSel = fdSelect(parentOpts, defaultSealedParent);
+    sealedParentRow.append(fdEl('span', 'fd-dim', 'Move under sealed parent:'), sealedParentSel);
+
+    if (loc.can_toggle_class) {
+      const seg = fdEl('div', 'fd-shelf-seg');
+      const btnSealed = fdButton('Sealed', () => {
+        draftOpened = false;
+        syncClassUi();
+      }, { variant: 'fd-btn-sm' });
+      const btnOpened = fdButton('Opened', () => {
+        draftOpened = true;
+        syncClassUi();
+      }, { variant: 'fd-btn-sm' });
+      const syncClassUi = () => {
+        btnSealed.className = `fd-btn fd-btn-sm ${!draftOpened ? 'fd-btn-primary' : 'fd-btn-subtle'}`;
+        btnOpened.className = `fd-btn fd-btn-sm ${draftOpened ? 'fd-btn-primary' : 'fd-btn-subtle'}`;
+        sealedParentRow.hidden = !(loc.is_opened && !draftOpened);
+      };
+      syncClassUi();
+      seg.append(btnSealed, btnOpened);
+      classWrap.appendChild(seg);
+    } else {
+      classWrap.appendChild(fdBadge(
+        loc.is_opened ? 'Opened (locked)' : 'Sealed (locked)',
+        'fd-badge-variant',
+        loc.toggle_block_reason || '',
+      ));
+    }
+    head.appendChild(classWrap);
+    card.append(head, sealedParentRow);
+
+    // Body: left form + right isometric preview
+    const body = fdEl('div', 'fd-shelf-card-body');
+    const form = fdEl('div', 'fd-shelf-form');
+
+    const typeSel = fdSelect([
+      ['shelf', 'Shelf (3D Isometric + 2D Spine)'],
+      ['rack', 'Rack (Variable-Row Columns)'],
+      ['bin', 'Bin (3D Box Container)'],
+    ], layout.layout_type || (loc.is_opened ? 'rack' : 'shelf'));
+
+    const orientSel = fdSelect([
+      ['auto', 'Auto (on-edge → flat)'],
+      ['on_edge', 'On-edge only'],
+      ['flat', 'Flat stacks'],
+      ['mixed', 'Mixed (spine + flat)'],
+    ], layout.orientation_mode || 'auto');
+
+    const makeNum = (val, placeholder) => {
+      const inp = document.createElement('input');
+      inp.type = 'number';
+      inp.step = '0.25';
+      inp.min = '0.5';
+      inp.max = '9999';
+      inp.value = val ?? '';
+      inp.placeholder = placeholder;
+      inp.className = 'fd-input fd-shelf-num';
+      return inp;
+    };
+    const wInp = makeNum(layout.width_in, '48');
+    const dInp = makeNum(layout.depth_in, '24');
+    const hInp = makeNum(layout.usable_height_in, '12');
+    const volText = fdEl('div', 'fd-dim fd-shelf-vol-readout');
+
+    const rackInp = document.createElement('input');
+    rackInp.type = 'text';
+    rackInp.className = 'fd-input';
+    rackInp.placeholder = 'e.g. 10, 8, 5';
+    rackInp.value = Array.isArray(layout.rack_column_rows) && layout.rack_column_rows.length
+      ? layout.rack_column_rows.join(', ')
+      : '';
+    const rackHelp = fdEl('div', 'fd-dim fd-shelf-vol-readout');
+
+    const notesInp = document.createElement('input');
+    notesInp.type = 'text';
+    notesInp.className = 'fd-input';
+    notesInp.maxLength = 200;
+    notesInp.placeholder = 'Optional shelf notes (e.g. Top steel shelf, Spools front)';
+    notesInp.value = layout.notes || '';
+
+    const updateReadouts = () => {
+      const w = Number(wInp.value);
+      const d = Number(dInp.value);
+      const h = Number(hInp.value);
+      if (w > 0 && d > 0 && h > 0) {
+        const in3 = w * d * h;
+        const ft3 = in3 / 1728;
+        volText.textContent = `Volume: ${in3.toLocaleString(undefined, { maximumFractionDigits: 1 })} in\u00b3 (${ft3.toFixed(2)} ft\u00b3)`;
+      } else {
+        volText.textContent = 'Enter Width, Depth & Usable Height to calculate cubic volume';
+      }
+      const nums = rackInp.value.split(/[,\s]+/).map(s => parseInt(s, 10)).filter(n => Number.isFinite(n) && n > 0);
+      if (nums.length) {
+        const total = nums.reduce((a, b) => a + b, 0);
+        rackHelp.textContent = `${total} total slots across ${fdPlural(nums.length, 'column')} ([${nums.join(', ')}])`;
+      } else {
+        rackHelp.textContent = 'Comma-separated row counts per column (empty defaults to [10])';
+      }
+    };
+    for (const inp of [wInp, dInp, hInp, rackInp]) inp.addEventListener('input', updateReadouts);
+
+    const row1 = fdEl('div', 'fd-shelf-row-grid');
+    const typeField = fdField('Layout type', typeSel);
+    const orientField = fdField('Orientation mode', orientSel);
+    row1.append(typeField, orientField);
+
+    const dimsRow = fdEl('div', 'fd-shelf-dims-grid');
+    dimsRow.append(
+      fdField('Width (in)', wInp),
+      fdField('Depth (in)', dInp),
+      fdField('Usable height (in)', hInp),
+    );
+    const rackField = fdField('Rack column rows', rackInp);
+    const notesField = fdField('Notes', notesInp);
+
+    const syncModeVisibility = () => {
+      const isRack = typeSel.value === 'rack';
+      orientField.hidden = isRack;
+      rackField.hidden = !isRack;
+      rackHelp.hidden = !isRack;
+      volText.hidden = isRack && !(Number(wInp.value) > 0 && Number(dInp.value) > 0 && Number(hInp.value) > 0);
+    };
+    typeSel.addEventListener('change', syncModeVisibility);
+    updateReadouts();
+    syncModeVisibility();
+
+    const errBox = fdErrorBox();
+    const actions = fdEl('div', 'fd-item-actions');
+    const saveBtn = fdButton('Save shelf layout', async () => {
+      errBox.hidden = true;
+      saveBtn.disabled = true;
+      try {
+        const payload = {
+          location_pk: loc.pk,
+          layout_type: typeSel.value,
+          orientation_mode: orientSel.value,
+          width_in: wInp.value === '' ? null : wInp.value,
+          depth_in: dInp.value === '' ? null : dInp.value,
+          usable_height_in: hInp.value === '' ? null : hInp.value,
+          rack_column_rows: rackInp.value,
+          notes: notesInp.value,
+        };
+        if (loc.can_toggle_class && draftOpened !== Boolean(loc.is_opened)) {
+          payload.is_opened = draftOpened;
+          if (!draftOpened) {
+            payload.sealed_parent_pk = sealedParentSel.value === '' ? null : Number(sealedParentSel.value);
+          }
+        }
+        const next = await fdSend(`${FD_API}inventory/location-layouts/`, 'PUT', payload);
+        this.shelfLayouts.data = next;
+        this.shelfLayouts.cacheBust = Date.now();
+        this.inventory.stale = true;
+        this.locations = null;
+        fdToast(`Saved geometry for ${loc.short_name}`);
+        this.renderSettings();
+      } catch (e) {
+        errBox.textContent = e.message;
+        errBox.hidden = false;
+      } finally {
+        saveBtn.disabled = false;
+      }
+    }, { variant: 'fd-btn-primary fd-btn-sm' });
+    actions.appendChild(saveBtn);
+    if (loc.preview_url) {
+      actions.appendChild(fdButton('Expand preview', () => this.openShelfPreviewModal(loc), { variant: 'fd-btn-subtle fd-btn-sm' }));
+    }
+
+    form.append(row1, dimsRow, volText, rackField, rackHelp, notesField, errBox, actions);
+    body.appendChild(form);
+
+    // Right column: cached isometric PNG preview thumbnail (for shelf/bin)
+    if (loc.preview_url) {
+      const prevBox = fdEl('div', 'fd-shelf-preview-box');
+      const img = document.createElement('img');
+      img.className = 'fd-shelf-preview-img';
+      img.loading = 'lazy';
+      img.alt = `Isometric preview of ${loc.short_name}`;
+      img.src = `${loc.preview_url}&width=520&height=280&_t=${this.shelfLayouts.cacheBust}`;
+      img.addEventListener('click', () => this.openShelfPreviewModal(loc));
+      prevBox.appendChild(img);
+      prevBox.appendChild(fdEl('div', 'fd-dim fd-shelf-preview-cap', 'Click preview to enlarge'));
+      body.appendChild(prevBox);
+    }
+
+    card.appendChild(body);
+    return card;
   }
 
   // ── Settings: Label Printers & Layouts ─────────────────────────────────────
@@ -8871,6 +9306,35 @@ function fdInjectStyles() {
     .fd-rfid-opt.is-selected { border-color: var(--mantine-color-blue-6, #228be6); background: color-mix(in srgb, var(--mantine-color-blue-6, #228be6) 10%, transparent); }
     .fd-layout-editor { width: 100%; min-height: 220px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; padding: 8px; border-radius: 6px; border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-body); color: inherit; }
     .fd-lp-card { padding: 12px; border: 1px solid var(--mantine-color-default-border); border-radius: 8px; display: flex; flex-direction: column; gap: 6px; }
+    /* Shelf & Geometry Manager */
+    .fd-shelf-box-grid { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+    .fd-shelf-box-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .fd-shelf-num { width: 82px; }
+    .fd-shelf-vol-inline { margin-left: 6px; font-size: 0.82rem; font-variant-numeric: tabular-nums; }
+    .fd-shelf-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
+    .fd-shelf-filter-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .fd-shelf-add-wrap { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .fd-shelf-list { display: flex; flex-direction: column; gap: 12px; }
+    .fd-shelf-card { padding: 14px; border: 1px solid var(--mantine-color-default-border); border-radius: 10px; background: var(--mantine-color-body); display: flex; flex-direction: column; gap: 10px; }
+    .fd-shelf-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+    .fd-shelf-card-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .fd-shelf-class-wrap { display: flex; align-items: center; gap: 6px; }
+    .fd-shelf-seg { display: inline-flex; gap: 4px; }
+    .fd-shelf-parent-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 6px; background: var(--mantine-color-default-hover); font-size: 0.85rem; }
+    .fd-shelf-card-body { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 14px; align-items: start; }
+    .fd-shelf-form { display: flex; flex-direction: column; gap: 8px; }
+    .fd-shelf-row-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .fd-shelf-dims-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .fd-shelf-vol-readout { font-size: 0.82rem; font-variant-numeric: tabular-nums; }
+    .fd-shelf-preview-box { display: flex; flex-direction: column; gap: 4px; align-items: center; }
+    .fd-shelf-preview-img { width: 100%; border-radius: 8px; border: 1px solid var(--mantine-color-default-border); background: #0f172a; cursor: zoom-in; display: block; }
+    .fd-shelf-preview-cap { font-size: 0.76rem; }
+    .fd-shelf-modal-wrap { display: flex; flex-direction: column; gap: 8px; align-items: center; }
+    .fd-shelf-modal-img { width: 100%; max-height: 70vh; object-fit: contain; border-radius: 8px; border: 1px solid var(--mantine-color-default-border); background: #0f172a; }
+    @media (max-width: 820px) {
+      .fd-shelf-card-body { grid-template-columns: minmax(0, 1fr); }
+      .fd-shelf-dims-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
   `;
   document.head.appendChild(style);
 }

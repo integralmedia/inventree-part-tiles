@@ -467,7 +467,11 @@ def opened_now(reel, user=None, *, actor="", source="dashboard", reason="", befo
     if not reel.sealed:
         return False
     reel.opened_at = timezone.now()
-    reel.save(update_fields=["opened_at"])
+    update_fields = ["opened_at"]
+    if reel.rfid_deferred_at is not None:
+        reel.rfid_deferred_at = None
+        update_fields.append("rfid_deferred_at")
+    reel.save(update_fields=update_fields)
     before = {"sealed": True}
     if before_location is not None:
         before.update(before_location)

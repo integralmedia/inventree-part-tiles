@@ -27,6 +27,8 @@ AUTO_SLOT_LOCATIONS = "AUTO_SLOT_LOCATIONS"
 PRINTERS_LOCATION = "PRINTERS_LOCATION"
 UNLOADED_LOCATION = "UNLOADED_LOCATION"
 UNLOADED_REMINDER_HOURS = "UNLOADED_REMINDER_HOURS"
+SPOOL_BOX_DIMS_IN = "SPOOL_BOX_DIMS_IN"
+REFILL_BOX_DIMS_IN = "REFILL_BOX_DIMS_IN"
 SPOOL_PARAMETER = "With Spool"
 INFO_PARAMETERS = {
     "code": ("Filament Code",),
@@ -70,6 +72,27 @@ def setting_int(plugin, key):
         return int(plugin.get_setting(key))
     except (TypeError, ValueError):
         return None
+
+
+def box_dims_settings(plugin):
+    """Return configured (spool_dims_in, refill_dims_in) tuples from plugin settings."""
+    from .shelf_layout import DEFAULT_REFILL_BOX_IN, DEFAULT_SPOOL_BOX_IN, parse_box_dims
+
+    raw_spool = None
+    raw_refill = None
+    if plugin is not None:
+        try:
+            raw_spool = plugin.get_setting(SPOOL_BOX_DIMS_IN)
+        except Exception:
+            raw_spool = None
+        try:
+            raw_refill = plugin.get_setting(REFILL_BOX_DIMS_IN)
+        except Exception:
+            raw_refill = None
+    return (
+        parse_box_dims(raw_spool, DEFAULT_SPOOL_BOX_IN),
+        parse_box_dims(raw_refill, DEFAULT_REFILL_BOX_IN),
+    )
 
 
 def remaining_thresholds(plugin):

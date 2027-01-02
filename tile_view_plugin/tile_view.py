@@ -31,6 +31,8 @@ from .scope import (
     FORECAST_COVER_DAYS,
     LOW_REMAINING_PERCENT,
     OPENED_LOCATION,
+    REFILL_BOX_DIMS_IN,
+    SPOOL_BOX_DIMS_IN,
     app_ready,
     filament_category,
 )
@@ -74,6 +76,14 @@ validate_pushall_minutes = range_validator(5, 1440, "minutes")
 validate_reminder_hours = range_validator(0, 720, "hours")
 validate_retire_percent = range_validator(0, 50, "a percentage")
 validate_retention_days = range_validator(7, 3650, "days")
+
+
+def validate_box_dims(value):
+    from .shelf_layout import parse_box_dims
+
+    parsed = parse_box_dims(value, (0.0, 0.0, 0.0))
+    if any(v <= 0 or v > 48.0 for v in parsed):
+        raise ValidationError({"value": "Enter three positive numbers in inches as L,H,T (e.g. 8.5,8.5,2.75)."})
 
 
 def install_stock_hooks():
@@ -239,6 +249,18 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             "default": False,
             "validator": bool,
         },
+        SPOOL_BOX_DIMS_IN: {
+            "name": "Default spool box dimensions (in)",
+            "description": "Physical box dimensions (Length,Height,Thickness in inches) for sealed spools.",
+            "default": "8.5,8.5,2.75",
+            "validator": [str, validate_box_dims],
+        },
+        REFILL_BOX_DIMS_IN: {
+            "name": "Default refill box dimensions (in)",
+            "description": "Physical box dimensions (Length,Height,Thickness in inches) for sealed refills.",
+            "default": "7.25,7.25,2.5",
+            "validator": [str, validate_box_dims],
+        },
     }
 
     def __init__(self, *args, **kwargs):
@@ -273,6 +295,10 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/inventory/count/", self.filament_view("inventory-count"), name="filament-inventory-count"),
             path("filament/inventory/move/", self.filament_view("inventory-move"), name="filament-inventory-move"),
             path("filament/inventory/resolve-barcode/", self.filament_view("inventory-resolve-barcode"), name="filament-inventory-resolve-barcode"),
+            path("filament/inventory/supplier-barcodes/link/", self.filament_view("supplier-barcode-link"), name="filament-supplier-barcode-link"),
+            path("filament/inventory/location-layouts/", self.filament_view("inventory-location-layouts"), name="filament-inventory-location-layouts"),
+            path("filament/inventory/location-layouts/<int:pk>/preview.png", self.filament_view("inventory-location-layout-preview"), name="filament-inventory-location-layout-preview"),
+            path("filament/reels/mark-label-printed/", self.filament_view("mark-label-printed"), name="filament-mark-label-printed"),
             path("filament/labels/bundle/", self.filament_view("labels-bundle"), name="filament-labels-bundle"),
             path("filament/labels/render/", self.filament_view("labels-render"), name="filament-labels-render"),
             path("filament/labels/print/", self.filament_view("labels-print"), name="filament-labels-print"),
@@ -296,6 +322,7 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/reels/<str:code>/dismiss/", self.filament_view("dismiss"), name="filament-dismiss"),
             path("filament/reels/<str:code>/dismiss-unknown/", self.filament_view("dismiss-unknown"), name="filament-dismiss-unknown"),
             path("filament/reels/<str:code>/no-rfid/", self.filament_view("no-rfid"), name="filament-no-rfid"),
+            path("filament/reels/<str:code>/rfid-deferred/", self.filament_view("rfid-deferred"), name="filament-rfid-deferred"),
             path("filament/reels/<str:code>/relink/", self.filament_view("relink"), name="filament-relink"),
             path("filament/reels/<str:code>/void/", self.filament_view("void"), name="filament-void"),
             path("filament/reels/<str:code>/to-slot/", self.filament_view("reel-to-slot"), name="filament-reel-to-slot"),
@@ -344,6 +371,9 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/collector/reader/inventory/count/", self.filament_view("collector-reader-inventory-count"), name="filament-collector-reader-inventory-count"),
             path("filament/collector/reader/inventory/move/", self.filament_view("collector-reader-inventory-move"), name="filament-collector-reader-inventory-move"),
             path("filament/collector/reader/inventory/resolve-barcode/", self.filament_view("collector-reader-inventory-resolve-barcode"), name="filament-collector-reader-inventory-resolve-barcode"),
+            path("filament/collector/reader/inventory/location-layouts/<int:pk>/preview.png", self.filament_view("collector-reader-location-preview"), name="filament-collector-reader-location-preview"),
+            path("filament/collector/reader/supplier-barcodes/link/", self.filament_view("collector-reader-supplier-barcode-link"), name="filament-collector-reader-supplier-barcode-link"),
+            path("filament/collector/reader/reels/mark-label-printed/", self.filament_view("collector-reader-mark-label-printed"), name="filament-collector-reader-mark-label-printed"),
             path("filament/collector/reader/reels/<str:code>/remaining/", self.filament_view("collector-reader-remaining"), name="filament-collector-reader-remaining"),
             path("filament/collector/reader/reels/<str:code>/retire/", self.filament_view("collector-reader-retire"), name="filament-collector-reader-retire"),
             path("filament/collector/reader/reels/<str:code>/unretire/", self.filament_view("collector-reader-unretire"), name="filament-collector-reader-unretire"),
@@ -352,6 +382,7 @@ class PartTilePlugin(AppMixin, SettingsMixin, UrlsMixin, UserInterfaceMixin, Inv
             path("filament/collector/reader/reels/<str:code>/mark-sealed/", self.filament_view("collector-reader-mark-sealed"), name="filament-collector-reader-mark-sealed"),
             path("filament/collector/reader/reels/<str:code>/dismiss-unknown/", self.filament_view("collector-reader-dismiss-unknown"), name="filament-collector-reader-dismiss-unknown"),
             path("filament/collector/reader/reels/<str:code>/no-rfid/", self.filament_view("collector-reader-no-rfid"), name="filament-collector-reader-no-rfid"),
+            path("filament/collector/reader/reels/<str:code>/rfid-deferred/", self.filament_view("collector-reader-rfid-deferred"), name="filament-collector-reader-rfid-deferred"),
             path("filament/collector/reader/reels/<str:code>/supplier-barcode/", self.filament_view("collector-reader-supplier-barcode"), name="filament-collector-reader-supplier-barcode"),
             path("filament/collector/reader/reels/<str:code>/accept-quantity/", self.filament_view("collector-reader-accept-quantity"), name="filament-collector-reader-accept-quantity"),
             path("filament/collector/reader/tags/unlinked/", self.filament_view("collector-reader-unlinked-tags"), name="filament-collector-reader-unlinked-tags"),

@@ -774,6 +774,191 @@ class ReaderAPITests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_phase2_rfid_deferred_and_mark_label_printed_and_sse(self):
+        from bambu_collector.reader_api import EventHub, REEL_ACTION_RE
+
+        self.assertIsNotNone(REEL_ACTION_RE.match("/api/v1/reels/M2SX/rfid-deferred"))
+
+        published = []
+        hub = EventHub()
+        orig_pub = hub.publish
+
+        def spy_pub(ev_type, data=None):
+            published.append((ev_type, dict(data or {})))
+            return orig_pub(ev_type, data)
+
+        hub.publish = spy_pub
+
+        seen_actions = []
+        self.collector.api.reader_action = lambda subpath, payload: (
+            seen_actions.append((subpath, payload)) or {
+                "match_state": "code",
+                "reel": {
+                    "code": "M2SX",
+                    "sealed": True,
+                    "rfid_deferred": True,
+                    "rfid_deferred_at": "2027-01-01T12:00:00Z",
+                    "rfid_state": "deferred",
+                    "label_printed": True,
+                    "label_printed_at": "2027-01-01T11:55:00Z",
+                },
+            }
+        )
+        marked_payloads = []
+        self.collector.api.reader_mark_label_printed = lambda payload: (
+            marked_payloads.append(payload) or {
+                "marked": ["M2SX", "K7P2"],
+                "not_found": [],
+                "label_printed_at": "2027-01-01T12:05:00Z",
+            }
+        )
+
+        row, token = self.registry.create_preissued("Phase2 Pi", "pi-p2-1")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.collector, self.registry, event_hub=hub))
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            def post(path, payload):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(payload).encode(),
+                    method="POST",
+                )
+                req.add_header("Content-Type", "application/json")
+                req.add_header("Authorization", f"Bearer {token}")
+                req.add_header("X-Reader-Id", row["reader_id"])
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode())
+
+            st, body = post("/api/v1/reels/m2sx/rfid-deferred", {"deferred": True, "reason": "sealed_box"})
+            self.assertEqual(st, 200)
+            self.assertTrue(body["reel"]["rfid_deferred"])
+            self.assertEqual(body["reel"]["rfid_state"], "deferred")
+            self.assertTrue(body["reel"]["label_printed"])
+            self.assertEqual(seen_actions, [("reels/M2SX/rfid-deferred/", {"deferred": True, "reason": "sealed_box"})])
+
+            st, body = post("/api/v1/reels/mark-label-printed", {"codes": ["M2SX", "K7P2"]})
+            self.assertEqual(st, 200)
+            self.assertEqual(body["marked"], ["M2SX", "K7P2"])
+            self.assertEqual(marked_payloads, [{"codes": ["M2SX", "K7P2"]}])
+
+            self.assertEqual([ev for ev, _ in published], ["reel_updated", "reel_updated"])
+            self.assertEqual(published[1][1]["action"], "mark-label-printed")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_phase2_supplier_barcode_direct_link_choice_and_409(self):
+        from bambu_collector.reader_api import EventHub
+
+        published = []
+        hub = EventHub()
+        orig_pub = hub.publish
+
+        def spy_pub(ev_type, data=None):
+            published.append((ev_type, dict(data or {})))
+            return orig_pub(ev_type, data)
+
+        hub.publish = spy_pub
+
+        def fake_link(payload):
+            if payload.get("barcode") == "MULTI123":
+                return {
+                    "ok": False,
+                    "needs_supplier_part_choice": True,
+                    "part_pk": 142,
+                    "supplier_parts": [{"pk": 1, "sku": "S1"}, {"pk": 2, "sku": "S2"}],
+                }
+            if payload.get("barcode") == "COLLIDE99" and not payload.get("force_reassign"):
+                raise ApiError(409, "collision", payload={
+                    "detail": "Barcode already assigned",
+                    "code": "barcode_collision",
+                    "existing_supplier_part": {"pk": 77, "sku": "OLD-SKU"},
+                })
+            return {"ok": True, "needs_supplier_part_choice": False, "part_pk": 142, "supplier_part": {"pk": 1, "barcode_data": payload["barcode"]}}
+
+        self.collector.api.reader_link_supplier_barcode_direct = fake_link
+        row, token = self.registry.create_preissued("SP Pi", "pi-sp-1")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.collector, self.registry, event_hub=hub))
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            def post(payload):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/v1/supplier-barcodes/link",
+                    data=json.dumps(payload).encode(),
+                    method="POST",
+                )
+                req.add_header("Content-Type", "application/json")
+                req.add_header("Authorization", f"Bearer {token}")
+                req.add_header("X-Reader-Id", row["reader_id"])
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode())
+                except urllib.error.HTTPError as err:
+                    return err.code, json.loads(err.read().decode())
+
+            st, body = post({"barcode": "MULTI123", "part_pk": 142})
+            self.assertEqual(st, 200)
+            self.assertTrue(body["needs_supplier_part_choice"])
+            self.assertEqual(len(published), 0)
+
+            st, body = post({"barcode": "COLLIDE99", "part_pk": 142})
+            self.assertEqual(st, 409)
+            self.assertEqual(body["code"], "barcode_collision")
+            self.assertEqual(body["existing_supplier_part"]["pk"], 77)
+            self.assertEqual(len(published), 0)
+
+            st, body = post({"barcode": "COLLIDE99", "part_pk": 142, "force_reassign": True})
+            self.assertEqual(st, 200)
+            self.assertTrue(body["ok"])
+            self.assertEqual(len(published), 1)
+            self.assertEqual(published[0][1]["action"], "supplier-barcode-link")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_phase2_location_preview_png_and_etag_304(self):
+        calls = []
+
+        def fake_preview(loc_pk, params=None):
+            calls.append((loc_pk, dict(params or {})))
+            return "image/png", b"\x89PNG\r\n\x1a\nfakeiso", '"hash123456-900x480"'
+
+        self.collector.api.reader_location_preview = fake_preview
+        row, token = self.registry.create_preissued("Prev Pi", "pi-prev-1")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.collector, self.registry))
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/inventory/location-layouts/10/preview.png?width=640&height=320",
+                method="GET",
+            )
+            req.add_header("Authorization", f"Bearer {token}")
+            req.add_header("X-Reader-Id", row["reader_id"])
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("Content-Type"), "image/png")
+                etag = resp.headers.get("ETag")
+                self.assertEqual(etag, '"hash123456-900x480"')
+                self.assertTrue(resp.read().startswith(b"\x89PNG"))
+
+            req2 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/inventory/location-layouts/10/preview.png?width=640&height=320",
+                method="GET",
+            )
+            req2.add_header("Authorization", f"Bearer {token}")
+            req2.add_header("X-Reader-Id", row["reader_id"])
+            req2.add_header("If-None-Match", etag)
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req2, timeout=5)
+            self.assertEqual(ctx.exception.code, 304)
+            self.assertEqual(calls[0], (10, {"width": "640", "height": "320"}))
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

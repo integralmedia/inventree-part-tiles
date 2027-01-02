@@ -30,9 +30,10 @@ REGISTER_RATE_LIMIT = 15
 REGISTER_WINDOW_S = 60.0
 
 THUMB_PATH_RE = re.compile(r"^/api/v1/thumbnails/(\d+)$")
+LOCATION_PREVIEW_RE = re.compile(r"^/api/v1/inventory/location-layouts/(\d+)/preview\.png$")
 RELAY_ACK_RE = re.compile(r"^/api/v1/labels/jobs/([a-zA-Z0-9_-]+)/relay-ack$")
 REEL_PATH_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})$", re.IGNORECASE)
-REEL_ACTION_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})/(remaining|retire|unretire|shelve|open-sealed|mark-sealed|dismiss-unknown|accept-quantity|no-rfid|supplier-barcode)$", re.IGNORECASE)
+REEL_ACTION_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})/(remaining|retire|unretire|shelve|open-sealed|mark-sealed|dismiss-unknown|accept-quantity|no-rfid|rfid-deferred|supplier-barcode)$", re.IGNORECASE)
 HEX_RE = re.compile(r"^[0-9A-F]{4,64}$")
 CODE_RE = re.compile(r"^[A-HJ-NP-Z2-9]{4}$")
 
@@ -268,6 +269,17 @@ def _compile_scan_response(upstream_data, tag_out, *, cached=False):
             "rfid_uuid": reel_raw.get("rfid_uuid"),
             "no_rfid_tag": bool(reel_raw.get("no_rfid_tag")),
             "no_rfid_tag_at": reel_raw.get("no_rfid_tag_at"),
+            "rfid_deferred": bool(reel_raw.get("rfid_deferred")),
+            "rfid_deferred_at": reel_raw.get("rfid_deferred_at"),
+            "rfid_state": reel_raw.get("rfid_state") or (
+                "linked" if reel_raw.get("rfid_uuid") else (
+                    "no_tag" if reel_raw.get("no_rfid_tag") else (
+                        "deferred" if reel_raw.get("rfid_deferred") else "missing"
+                    )
+                )
+            ),
+            "label_printed": bool(reel_raw.get("label_printed")),
+            "label_printed_at": reel_raw.get("label_printed_at"),
             "supplier_part": {
                 "pk": reel_raw["supplier_part"].get("pk"),
                 "sku": reel_raw["supplier_part"].get("sku") or "",
@@ -746,13 +758,53 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                 if collector.key_status != "approved":
                     self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
                     return
+                qs = self._query()
+                params = {k: v[0] for k, v in qs.items() if v and v[0]}
                 try:
-                    data = collector.api.reader_inventory_locations() or {}
+                    data = (
+                        collector.api.reader_inventory_locations(params)
+                        if params
+                        else collector.api.reader_inventory_locations()
+                    ) or {}
                 except ApiError as error:
                     status = 503 if error.status in (0, 502, 503, 504) else 502
                     self._send_json(status, error.payload or {"error": str(error), "code": "upstream_error"})
                     return
                 self._send_json(200, data)
+                return
+
+            preview_match = LOCATION_PREVIEW_RE.match(path)
+            if preview_match:
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                loc_pk = int(preview_match.group(1))
+                qs = self._query()
+                params = {k: v[0] for k, v in qs.items() if v and v[0]}
+                try:
+                    ctype, data, etag = collector.api.reader_location_preview(loc_pk, params)
+                except ApiError as error:
+                    status = 404 if error.status == 404 else (503 if error.status in (0, 502, 503, 504) else 502)
+                    self._send_json(status, {"error": str(error), "code": "preview_unavailable"})
+                    return
+                etag = etag or f'"{hashlib.sha256(data).hexdigest()[:24]}"'
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "private, max-age=60")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "private, max-age=60")
+                self.end_headers()
+                self.wfile.write(data)
                 return
 
             if path == "/api/v1/inventory/items":
@@ -1194,6 +1246,64 @@ def make_handler(collector, registry, *, scan_cache=None, thumb_cache=None, rate
                     status = error.status if error.status in (400, 404, 409) else (503 if error.status in (0, 502, 503, 504) else 502)
                     self._send_json(status, error.payload or {"error": str(error), "code": "action_error"})
                     return
+                self._send_json(200, data)
+                return
+
+            if path == "/api/v1/reels/mark-label-printed":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                body, err = self._read_json(MAX_SCAN_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                try:
+                    data = collector.api.reader_mark_label_printed(body) or {}
+                except ApiError as error:
+                    status = error.status if error.status in (400, 404, 409) else (503 if error.status in (0, 502, 503, 504) else 502)
+                    self._send_json(status, error.payload or {"error": str(error), "code": "action_error"})
+                    return
+                scan_cache.clear()
+                alerts_cache.clear()
+                event_hub.publish("reel_updated", {
+                    "action": "mark-label-printed",
+                    "codes": list(data.get("marked") or []),
+                    "origin_reader_id": reader["reader_id"],
+                })
+                self._send_json(200, data)
+                return
+
+            if path == "/api/v1/supplier-barcodes/link":
+                reader = self._require_auth()
+                if reader is None:
+                    return
+                body, err = self._read_json(MAX_SCAN_BODY)
+                if err:
+                    self._send_json(*err)
+                    return
+                if collector.key_status != "approved":
+                    self._send_json(503, {"error": "Collector key is not approved in InvenTree yet.", "code": "collector_not_approved"})
+                    return
+                try:
+                    data = collector.api.reader_link_supplier_barcode_direct(body) or {}
+                except ApiError as error:
+                    status = error.status if error.status in (400, 404, 409) else (503 if error.status in (0, 502, 503, 504) else 502)
+                    payload_out = dict(error.payload) if error.payload else {"error": str(error), "code": "action_error"}
+                    if "error" not in payload_out and "detail" in payload_out:
+                        payload_out["error"] = str(payload_out["detail"])
+                    self._send_json(status, payload_out)
+                    return
+                if data.get("ok"):
+                    scan_cache.clear()
+                    alerts_cache.clear()
+                    event_hub.publish("reel_updated", {
+                        "action": "supplier-barcode-link",
+                        "part_pk": data.get("part_pk"),
+                        "origin_reader_id": reader["reader_id"],
+                    })
                 self._send_json(200, data)
                 return
 

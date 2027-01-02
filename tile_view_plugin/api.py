@@ -1,6 +1,7 @@
 """Filament Dashboard API. Views only authenticate, authorize and translate; services do the work."""
 
 from django.db import transaction
+from django.http import HttpResponse
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -296,6 +297,40 @@ class NoRfidView(FilamentChangeView):
         return self.reel_response(reel)
 
 
+class RfidDeferredView(FilamentChangeView):
+    def post(self, request, code):
+        raw_flag = request.data.get("deferred", True)
+        flag = raw_flag if isinstance(raw_flag, bool) else str(raw_flag).strip().lower() not in ("0", "false", "no", "off")
+        reason = str(request.data.get("reason") or "")[:250]
+        reel = inventory.set_rfid_deferred(request.user, code, deferred=flag, reason=reason, source="dashboard")
+        return self.reel_response(reel)
+
+
+class MarkLabelPrintedView(FilamentChangeView):
+    def post(self, request):
+        data = request.data
+        codes = data.get("codes") if "codes" in data else data.get("code")
+        reason = str(data.get("reason") or "")[:250]
+        return Response(inventory.mark_label_printed(request.user, codes, source="dashboard", reason=reason))
+
+
+class SupplierBarcodeLinkView(FilamentChangeView):
+    def post(self, request):
+        d = request.data
+        raw_force = d.get("force_reassign", False)
+        force = raw_force if isinstance(raw_force, bool) else str(raw_force).strip().lower() in ("1", "true", "yes")
+        return Response(inventory.link_supplier_barcode_direct(
+            self.scope(),
+            request.user,
+            barcode=d.get("barcode") or "",
+            supplier_part_pk=d.get("supplier_part_pk"),
+            part_pk=d.get("part_pk"),
+            stock_item=d.get("stock_item"),
+            reel_code=d.get("reel_code"),
+            force_reassign=force,
+        ))
+
+
 class RelinkView(FilamentChangeView):
     staff_only = True
 
@@ -476,6 +511,30 @@ class CollectorReaderNoRfidView(CollectorView):
         if key is None or key.status != key.Status.APPROVED:
             raise PermissionDenied("The collector key is not approved.")
         return Response(printers.reader_set_no_rfid(self.plugin, request.user, code, request.data))
+
+
+class CollectorReaderRfidDeferredView(CollectorView):
+    def post(self, request, code):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_set_rfid_deferred(self.plugin, request.user, code, request.data))
+
+
+class CollectorReaderMarkLabelPrintedView(CollectorView):
+    def post(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_mark_label_printed(self.plugin, request.user, request.data))
+
+
+class CollectorReaderSupplierBarcodeLinkView(CollectorView):
+    def post(self, request):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_link_supplier_barcode_direct(self.plugin, request.user, request.data))
 
 
 class CollectorReaderSupplierBarcodeView(CollectorView):
@@ -798,7 +857,61 @@ class UnlinkedRfidReelsView(FilamentView):
 class InventoryLocationsView(FilamentView):
     def get(self, request):
         self.check_view(request)
-        return Response(inventory.inventory_locations(self.scope()))
+        inc = str(request.query_params.get("include_printers", "")).strip().lower() in ("1", "true", "yes")
+        return Response(inventory.inventory_locations(self.scope(), include_printers=inc))
+
+
+class InventoryLocationLayoutsView(FilamentView):
+    http_method_names = ["get", "put", "post", "options"]
+
+    def get(self, request):
+        self.check_view(request)
+        return Response(inventory.list_location_layouts(self.scope()), headers={"Cache-Control": "no-store"})
+
+    def put(self, request):
+        return self._save(request)
+
+    def post(self, request):
+        return self._save(request)
+
+    def _save(self, request):
+        self.check_view(request)
+        if not request.user.is_staff:
+            raise PermissionDenied("Only staff can edit shelf geometry and location layouts.")
+        return Response(
+            inventory.save_location_layouts(self.scope(), request.user, request.data),
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+def _preview_png_response(request, scope, pk):
+    raw_w = request.query_params.get("width")
+    raw_h = request.query_params.get("height")
+    try:
+        width = int(raw_w) if raw_w else 900
+        height = int(raw_h) if raw_h else 480
+    except (TypeError, ValueError):
+        raise ValidationError({"detail": "Use numeric width and height."})
+    inc_children = str(request.query_params.get("include_children", "true")).lower() not in ("false", "0", "no")
+    png_bytes, preview_hash = inventory.render_location_preview_png(
+        scope, pk, width=width, height=height, include_children=inc_children,
+    )
+    etag = f'"{preview_hash[:24]}-{width}x{height}"'
+    if request.headers.get("If-None-Match") == etag:
+        resp = HttpResponse(status=304)
+        resp["ETag"] = etag
+        resp["Cache-Control"] = "private, max-age=60"
+        return resp
+    resp = HttpResponse(png_bytes, content_type="image/png")
+    resp["ETag"] = etag
+    resp["Cache-Control"] = "private, max-age=60"
+    return resp
+
+
+class InventoryLocationLayoutPreviewView(FilamentView):
+    def get(self, request, pk):
+        self.check_view(request)
+        return _preview_png_response(request, self.scope(), pk)
 
 
 class InventoryItemsView(FilamentView):
@@ -919,7 +1032,15 @@ class CollectorReaderInventoryLocationsView(CollectorView):
         key = self.collector_key(request)
         if key is None or key.status != key.Status.APPROVED:
             raise PermissionDenied("The collector key is not approved.")
-        return Response(printers.reader_inventory_locations(self.plugin))
+        return Response(printers.reader_inventory_locations(self.plugin, request.query_params))
+
+
+class CollectorReaderLocationPreviewView(CollectorView):
+    def get(self, request, pk):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return _preview_png_response(request, FilamentScope(self.plugin), pk)
 
 
 class CollectorReaderInventoryItemsView(CollectorView):
@@ -970,6 +1091,10 @@ VIEWS = {
     "inventory-count": InventoryCountView,
     "inventory-move": InventoryMoveView,
     "inventory-resolve-barcode": InventoryResolveBarcodeView,
+    "inventory-location-layouts": InventoryLocationLayoutsView,
+    "inventory-location-layout-preview": InventoryLocationLayoutPreviewView,
+    "supplier-barcode-link": SupplierBarcodeLinkView,
+    "mark-label-printed": MarkLabelPrintedView,
     "labels-bundle": LabelsBundleView,
     "labels-render": LabelsRenderView,
     "labels-print": LabelsPrintView,
@@ -992,6 +1117,7 @@ VIEWS = {
     "dismiss": DismissView,
     "dismiss-unknown": DismissUnknownView,
     "no-rfid": NoRfidView,
+    "rfid-deferred": RfidDeferredView,
     "relink": RelinkView,
     "void": VoidView,
     "reverse": ReverseView,
@@ -1042,7 +1168,10 @@ VIEWS = {
     "collector-reader-mark-sealed": CollectorReaderMarkSealedView,
     "collector-reader-dismiss-unknown": CollectorReaderDismissUnknownView,
     "collector-reader-no-rfid": CollectorReaderNoRfidView,
+    "collector-reader-rfid-deferred": CollectorReaderRfidDeferredView,
+    "collector-reader-mark-label-printed": CollectorReaderMarkLabelPrintedView,
     "collector-reader-supplier-barcode": CollectorReaderSupplierBarcodeView,
+    "collector-reader-supplier-barcode-link": CollectorReaderSupplierBarcodeLinkView,
     "collector-reader-accept-quantity": CollectorReaderAcceptQuantityView,
     "collector-reader-unlinked-tags": CollectorReaderUnlinkedTagsView,
     "collector-reader-link-tag": CollectorReaderLinkTagView,
@@ -1053,6 +1182,7 @@ VIEWS = {
     "collector-reader-batch-register-sealed": CollectorReaderBatchRegisterSealedView,
     "collector-reader-unlinked-rfid": CollectorReaderUnlinkedRfidView,
     "collector-reader-inventory-locations": CollectorReaderInventoryLocationsView,
+    "collector-reader-location-preview": CollectorReaderLocationPreviewView,
     "collector-reader-inventory-items": CollectorReaderInventoryItemsView,
     "collector-reader-inventory-count": CollectorReaderInventoryCountView,
     "collector-reader-inventory-move": CollectorReaderInventoryMoveView,
