@@ -1268,6 +1268,9 @@ def link_tag(plugin, user, data):
     if reel_tag is not None:
         raise ReelConflict(f"Reel {reel.code} already has RFID tag \u2026{reel_tag.identifier[-8:]} linked. Unlink it first.")
     link = ReelTag.objects.create(namespace=namespace, identifier=identifier, reel=reel, linked_by=user, linked_by_name=user_name(user))
+    if reel.no_rfid_tag_at is not None:
+        reel.no_rfid_tag_at = None
+        reel.save(update_fields=["no_rfid_tag_at"])
     event("tag_linked", audit=True, user=user, reel=reel, namespace=namespace, identifier=identifier,
           message=f"Linked tag \u2026{identifier[-8:]} to {reel.code}")
     record_event(reel, ReelEvent.Action.TAGGED, user, source="printers", after={"tag": f"{namespace}:{identifier}"})
@@ -2036,6 +2039,94 @@ def reader_dismiss_unknown(plugin, user, code, data):
 
     scope = FilamentScope(plugin)
     reel = reels.dismiss_unknown_alert(scope, user, code=code, source="pi_reader")
+    reel.refresh_from_db()
+    return _reader_reel_response(scope, reel)
+
+
+@transaction.atomic
+def set_no_rfid(user, code, *, no_rfid=True, reason="", source="dashboard"):
+    reel = lock_reel(code)
+    flag = bool(no_rfid)
+    if flag and ReelTag.objects.filter(reel=reel, active=True).exists():
+        raise ReelConflict(f"Reel {reel.code} already has an RFID tag linked.")
+    before = {"no_rfid_tag": bool(reel.no_rfid_tag_at)}
+    new_val = timezone.now() if flag else None
+    if (reel.no_rfid_tag_at is not None) != flag:
+        reel.no_rfid_tag_at = new_val
+        reel.save(update_fields=["no_rfid_tag_at"])
+        record_event(
+            reel,
+            ReelEvent.Action.NO_RFID,
+            user,
+            source=str(source or "dashboard")[:30],
+            reason=str(reason or "")[:250],
+            before=before,
+            after={"no_rfid_tag": flag},
+        )
+    return reel
+
+
+def reader_set_no_rfid(plugin, user, code, data):
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    raw_flag = data.get("no_rfid", True)
+    flag = raw_flag if isinstance(raw_flag, bool) else str(raw_flag).strip().lower() not in ("0", "false", "no", "off")
+    reason = str(data.get("reason") or "")[:250]
+    reel = set_no_rfid(user, code, no_rfid=flag, reason=reason, source="pi_reader")
+    reel.refresh_from_db()
+    return _reader_reel_response(scope, reel)
+
+
+@transaction.atomic
+def link_supplier_barcode(user, code, barcode_data, *, supplier_part_pk=None):
+    from company.models import SupplierPart
+    from InvenTree.helpers import hash_barcode
+
+    raw_bc = str(barcode_data or "").strip()
+    if len(raw_bc) < 4 or len(raw_bc) > 128:
+        raise ValidationError({"barcode": "Scan a valid supplier barcode (4–128 characters)."})
+    if raw_bc.startswith("{") or raw_bc.upper().startswith(("REEL:", "LOC:", "SI:", "STK:")):
+        raise ValidationError({"barcode": "Scan the supplier UPC/EAN barcode on the box, not an internal reel or location label."})
+
+    reel = lock_reel(code)
+    sp = None
+    if supplier_part_pk not in (None, "", 0, "0"):
+        try:
+            sp = SupplierPart.objects.select_for_update().filter(pk=int(supplier_part_pk), part_id=reel.part_pk).first()
+        except (TypeError, ValueError):
+            sp = None
+        if sp is None:
+            raise ValidationError({"supplier_part": "Supplier part does not match this reel's filament part."})
+    if sp is None and reel.stock_item is not None and getattr(reel.stock_item, "supplier_part_id", None):
+        sp = SupplierPart.objects.select_for_update().filter(pk=reel.stock_item.supplier_part_id).first()
+    if sp is None and reel.part_pk:
+        sp = SupplierPart.objects.select_for_update().filter(part_id=reel.part_pk, active=True).order_by("-primary", "pk").first()
+    if sp is None:
+        raise NotFound(f"No supplier part is configured for reel {reel.code}.")
+
+    bc_hash = hash_barcode(raw_bc)
+    existing = SupplierPart.lookup_barcode(bc_hash)
+    if existing is not None and existing.pk != sp.pk:
+        raise ReelConflict(f"Barcode '{raw_bc}' is already assigned to supplier part {existing.SKU or existing.pk}.")
+
+    if sp.barcode_hash != bc_hash or sp.barcode_data != raw_bc:
+        sp.barcode_data = raw_bc
+        sp.barcode_hash = bc_hash
+        sp.save(update_fields=["barcode_data", "barcode_hash"])
+    return reel, sp
+
+
+def reader_link_supplier_barcode(plugin, user, code, data):
+    from .scope import FilamentScope
+
+    scope = FilamentScope(plugin)
+    reel, _sp = link_supplier_barcode(
+        user,
+        code,
+        data.get("barcode"),
+        supplier_part_pk=data.get("supplier_part_pk"),
+    )
     reel.refresh_from_db()
     return _reader_reel_response(scope, reel)
 

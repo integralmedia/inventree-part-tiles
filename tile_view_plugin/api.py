@@ -287,6 +287,15 @@ class DismissUnknownView(FilamentChangeView):
         return self.reel_response(reel)
 
 
+class NoRfidView(FilamentChangeView):
+    def post(self, request, code):
+        raw_flag = request.data.get("no_rfid", True)
+        flag = raw_flag if isinstance(raw_flag, bool) else str(raw_flag).strip().lower() not in ("0", "false", "no", "off")
+        reason = str(request.data.get("reason") or "")[:250]
+        reel = printers.set_no_rfid(request.user, code, no_rfid=flag, reason=reason, source="dashboard")
+        return self.reel_response(reel)
+
+
 class RelinkView(FilamentChangeView):
     staff_only = True
 
@@ -459,6 +468,22 @@ class CollectorReaderDismissUnknownView(CollectorView):
         if key is None or key.status != key.Status.APPROVED:
             raise PermissionDenied("The collector key is not approved.")
         return Response(printers.reader_dismiss_unknown(self.plugin, request.user, code, request.data))
+
+
+class CollectorReaderNoRfidView(CollectorView):
+    def post(self, request, code):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_set_no_rfid(self.plugin, request.user, code, request.data))
+
+
+class CollectorReaderSupplierBarcodeView(CollectorView):
+    def post(self, request, code):
+        key = self.collector_key(request)
+        if key is None or key.status != key.Status.APPROVED:
+            raise PermissionDenied("The collector key is not approved.")
+        return Response(printers.reader_link_supplier_barcode(self.plugin, request.user, code, request.data))
 
 
 class CollectorReaderAcceptQuantityView(CollectorView):
@@ -966,6 +991,7 @@ VIEWS = {
     "remaining": RemainingView,
     "dismiss": DismissView,
     "dismiss-unknown": DismissUnknownView,
+    "no-rfid": NoRfidView,
     "relink": RelinkView,
     "void": VoidView,
     "reverse": ReverseView,
@@ -1015,6 +1041,8 @@ VIEWS = {
     "collector-reader-open-sealed": CollectorReaderOpenSealedView,
     "collector-reader-mark-sealed": CollectorReaderMarkSealedView,
     "collector-reader-dismiss-unknown": CollectorReaderDismissUnknownView,
+    "collector-reader-no-rfid": CollectorReaderNoRfidView,
+    "collector-reader-supplier-barcode": CollectorReaderSupplierBarcodeView,
     "collector-reader-accept-quantity": CollectorReaderAcceptQuantityView,
     "collector-reader-unlinked-tags": CollectorReaderUnlinkedTagsView,
     "collector-reader-link-tag": CollectorReaderLinkTagView,

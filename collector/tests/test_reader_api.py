@@ -700,6 +700,80 @@ class ReaderAPITests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_reel_no_rfid_endpoint_routes_cleanly(self):
+        from bambu_collector.reader_api import REEL_ACTION_RE
+
+        m = REEL_ACTION_RE.match("/api/v1/reels/M2SX/no-rfid")
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "M2SX")
+        self.assertEqual(m.group(2), "no-rfid")
+
+        seen = []
+        self.collector.api.reader_action = lambda subpath, payload: (
+            seen.append((subpath, payload)) or {"match_state": "code", "reel": {"code": "M2SX", "no_rfid_tag": True}}
+        )
+        row, token = self.registry.create_preissued("NoRFID Pi", "pi-norfid-1")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.collector, self.registry))
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/reels/m2sx/no-rfid",
+                data=json.dumps({"no_rfid": True, "reason": "skipped_no_rfid_on_print"}).encode(),
+                method="POST",
+            )
+            req.add_header("Content-Type", "application/json")
+            req.add_header("Authorization", f"Bearer {token}")
+            req.add_header("X-Reader-Id", row["reader_id"])
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                body = json.loads(resp.read().decode())
+                self.assertTrue(body["reel"]["no_rfid_tag"])
+            self.assertEqual(seen, [("reels/M2SX/no-rfid/", {"no_rfid": True, "reason": "skipped_no_rfid_on_print"})])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_reel_supplier_barcode_endpoint_routes_and_preserves_payload(self):
+        from bambu_collector.reader_api import REEL_ACTION_RE
+
+        m = REEL_ACTION_RE.match("/api/v1/reels/M2SX/supplier-barcode")
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(2), "supplier-barcode")
+
+        seen = []
+        self.collector.api.reader_action = lambda subpath, payload: (
+            seen.append((subpath, payload)) or {
+                "match_state": "code",
+                "reel": {
+                    "code": "M2SX",
+                    "supplier_part": {"pk": 904, "sku": "10402-REFILL", "barcode_data": "6975337035817", "has_barcode": True},
+                },
+            }
+        )
+        row, token = self.registry.create_preissued("UPC Pi", "pi-upc-1")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.collector, self.registry))
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/reels/m2sx/supplier-barcode",
+                data=json.dumps({"barcode": "6975337035817"}).encode(),
+                method="POST",
+            )
+            req.add_header("Content-Type", "application/json")
+            req.add_header("Authorization", f"Bearer {token}")
+            req.add_header("X-Reader-Id", row["reader_id"])
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                body = json.loads(resp.read().decode())
+                self.assertTrue(body["reel"]["supplier_part"]["has_barcode"])
+                self.assertEqual(body["reel"]["supplier_part"]["barcode_data"], "6975337035817")
+            self.assertEqual(seen, [("reels/M2SX/supplier-barcode/", {"barcode": "6975337035817"})])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

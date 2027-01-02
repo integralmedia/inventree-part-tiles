@@ -81,6 +81,8 @@ class FilamentReel(models.Model):
     unloaded_notified_at = models.DateTimeField(null=True, blank=True)
     # When a user explicitly cleared the "Unknown Remaining" alert while the reel had no readings.
     unknown_alert_dismissed_at = models.DateTimeField(null=True, blank=True)
+    # Set when a user explicitly records that this reel has no RFID tag associated with it.
+    no_rfid_tag_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["code"]
@@ -122,6 +124,7 @@ class ReelEvent(AppendOnly):
         SHELVED = "shelved", "Shelved"
         SEALED = "sealed", "Marked sealed"
         QTY_ACCEPTED = "qty_accepted", "Quantity change accepted"
+        NO_RFID = "no_rfid", "No RFID tag marked"
 
     reel = models.ForeignKey(FilamentReel, on_delete=models.PROTECT, related_name="events")
     action = models.CharField(max_length=12, choices=Action.choices)

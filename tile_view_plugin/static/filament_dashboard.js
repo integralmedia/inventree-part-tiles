@@ -3682,7 +3682,9 @@ class FilamentDashboard {
     }
     meta.appendChild(placement
       ? this.slotLink(placement, { className: 'fd-rfid' })
-      : fdEl('span', 'fd-rfid', reel.rfid_uuid ? `RFID ${fdTagShort(reel.rfid_uuid)}` : 'RFID not linked'));
+      : (!reel.rfid_uuid && reel.no_rfid_tag)
+        ? fdBadge('No RFID tag', 'fd-badge-variant', `Marked no RFID tag${reel.no_rfid_tag_at ? ` ${fdDate(reel.no_rfid_tag_at)}` : ''}`)
+        : fdEl('span', 'fd-rfid', reel.rfid_uuid ? `RFID ${fdTagShort(reel.rfid_uuid)}` : 'RFID not linked'));
     if (head && missingParams?.length) {
       const labels = missingParams.map(key => ({ brand: 'Brand', colour: 'Colour', hex: 'HEX' }[key] || key));
       meta.appendChild(fdButton('Missing params', () => this.editFilamentParameters(head), {
@@ -3771,7 +3773,10 @@ class FilamentDashboard {
     };
     item('Details & history', () => this.showReel(reel.code));
     item('Print label\u2026', () => this.openPrintDialog([reel], { context: reel.sealed ? 'sealed' : 'opened' }));
-    if (reel.status === 'active' && !reel.rfid_uuid) item('Link RFID tag\u2026', () => this.linkRfidModal({ reelCode: reel.code }));
+    if (reel.status === 'active' && !reel.rfid_uuid) {
+      item('Link RFID tag\u2026', () => this.linkRfidModal({ reelCode: reel.code }));
+      item(reel.no_rfid_tag ? "Clear 'No RFID tag'" : 'Mark as no RFID tag', () => this.setNoRfid(reel, !reel.no_rfid_tag));
+    }
     item('Copy reel ID', () => fdCopy(reel.code));
     if (reel.alert === 'open') item('Dismiss almost-empty alert', () => this.dismissAlert(reel));
     if (reel.unknown_remaining_alert === 'open') item('Clear unknown-remaining alert', () => this.dismissUnknownAlert(reel));
@@ -4372,6 +4377,20 @@ class FilamentDashboard {
     }
   }
 
+  async setNoRfid(reel, noRfid, onDone) {
+    try {
+      await fdSend(`${FD_API}reels/${reel.code}/no-rfid/`, 'POST', {
+        no_rfid: Boolean(noRfid),
+        reason: noRfid ? 'manual_dashboard' : 'manual_clear_dashboard',
+      });
+      fdToast(noRfid ? `Marked ${reel.code} as no RFID tag` : `Cleared 'No RFID tag' for ${reel.code}`);
+      await this.afterChange();
+      await onDone?.();
+    } catch (error) {
+      fdToast(error.message, true);
+    }
+  }
+
   reasonModal(reel, { title, intro, fields = [], submitLabel, danger, url, payload, message, onDone }) {
     const modal = this.reelModal(reel, title);
     const form = fdEl('form', 'fd-form');
@@ -4814,6 +4833,7 @@ class FilamentDashboard {
       }
       if (reel.alert === 'open') actions.appendChild(fdButton('Dismiss alert', () => this.dismissAlert(reel, refresh), { variant: 'fd-btn-subtle' }));
       if (reel.unknown_remaining_alert === 'open') actions.appendChild(fdButton('Clear unknown alert', () => this.dismissUnknownAlert(reel, refresh), { variant: 'fd-btn-subtle' }));
+      if (!reel.rfid_uuid) actions.appendChild(fdButton(reel.no_rfid_tag ? "Clear 'No RFID tag'" : 'Mark no RFID', () => this.setNoRfid(reel, !reel.no_rfid_tag, refresh), { variant: 'fd-btn-subtle' }));
       if (fdCanSplit(reel)) actions.appendChild(fdButton('Split reel\u2026', () => { modal.close(); this.splitReel(reel, () => this.showReel(reel.code)); }, { variant: reel.exceptions.length ? 'fd-btn-warn' : 'fd-btn-subtle' }));
       if (fdCanConfirmSingle(reel)) actions.appendChild(fdButton('Confirm one reel\u2026', () => { modal.close(); this.confirmSingle(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-subtle' }));
       if (fdCanAcceptQuantity(reel)) actions.appendChild(fdButton('Accept quantity\u2026', () => { modal.close(); this.acceptQuantity(reel, () => this.showReel(reel.code)); }, { variant: 'fd-btn-warn' }));

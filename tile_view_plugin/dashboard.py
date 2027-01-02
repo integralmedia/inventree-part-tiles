@@ -839,6 +839,23 @@ def retirement_payload(record):
     }
 
 
+def _reel_supplier_part(reel, item):
+    from company.models import SupplierPart
+
+    if item is not None and getattr(item, "supplier_part_id", None):
+        sp = item.supplier_part
+        if sp is not None:
+            return sp
+    part_pk = getattr(reel, "part_pk", None) or (item.part_id if item is not None else None)
+    if part_pk:
+        return (
+            SupplierPart.objects.filter(part_id=part_pk, active=True)
+            .order_by("-primary", "pk")
+            .first()
+        )
+    return None
+
+
 def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None, printer=None, history=False, hex_colour=None):
     item = reel.stock_item
     if printer is None:
@@ -853,6 +870,7 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
     tags = printer["tags"]
     placement = printer["placement"]
     auto_rem = printer["auto_remaining"]
+    sp = _reel_supplier_part(reel, item)
     has_telemetry = bool(
         active
         and printers.auto_enabled(scope.plugin)
@@ -864,6 +882,14 @@ def reel_payload(reel, scope, *, available=None, readings=None, dismissals=None,
     payload = {
         "code": reel.code,
         "rfid_uuid": tags[0]["identifier"] if tags else None,
+        "no_rfid_tag": bool(reel.no_rfid_tag_at) and not tags,
+        "no_rfid_tag_at": stamp(reel.no_rfid_tag_at) if reel.no_rfid_tag_at else None,
+        "supplier_part": {
+            "pk": sp.pk,
+            "sku": sp.SKU or "",
+            "barcode_data": sp.barcode_data or "",
+            "has_barcode": bool(sp.barcode_hash or sp.barcode_data),
+        } if sp is not None else None,
         "printer": printer,
         "status": reel.status,
         "status_label": reel.get_status_display(),

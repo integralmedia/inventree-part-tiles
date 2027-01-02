@@ -32,7 +32,7 @@ REGISTER_WINDOW_S = 60.0
 THUMB_PATH_RE = re.compile(r"^/api/v1/thumbnails/(\d+)$")
 RELAY_ACK_RE = re.compile(r"^/api/v1/labels/jobs/([a-zA-Z0-9_-]+)/relay-ack$")
 REEL_PATH_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})$", re.IGNORECASE)
-REEL_ACTION_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})/(remaining|retire|unretire|shelve|open-sealed|mark-sealed|dismiss-unknown|accept-quantity)$", re.IGNORECASE)
+REEL_ACTION_RE = re.compile(r"^/api/v1/reels/([A-HJ-NP-Z2-9]{4})/(remaining|retire|unretire|shelve|open-sealed|mark-sealed|dismiss-unknown|accept-quantity|no-rfid|supplier-barcode)$", re.IGNORECASE)
 HEX_RE = re.compile(r"^[0-9A-F]{4,64}$")
 CODE_RE = re.compile(r"^[A-HJ-NP-Z2-9]{4}$")
 
@@ -265,6 +265,15 @@ def _compile_scan_response(upstream_data, tag_out, *, cached=False):
             } if mark_sealed_warn is not None else {"warn": False, "reasons": []},
             "has_telemetry": bool(reel_raw.get("has_telemetry")),
             "unknown_remaining_alert": reel_raw.get("unknown_remaining_alert") or "none",
+            "rfid_uuid": reel_raw.get("rfid_uuid"),
+            "no_rfid_tag": bool(reel_raw.get("no_rfid_tag")),
+            "no_rfid_tag_at": reel_raw.get("no_rfid_tag_at"),
+            "supplier_part": {
+                "pk": reel_raw["supplier_part"].get("pk"),
+                "sku": reel_raw["supplier_part"].get("sku") or "",
+                "barcode_data": reel_raw["supplier_part"].get("barcode_data") or "",
+                "has_barcode": bool(reel_raw["supplier_part"].get("has_barcode")),
+            } if isinstance(reel_raw.get("supplier_part"), dict) else None,
             "stock": {
                 "pk": stock.get("pk"),
                 "part": stock.get("part"),
